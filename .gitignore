@@ -8,6 +8,8 @@ data/
 # 本地个人历史账单导出文件与个人截图（严禁上传至公开仓库）
 *.csv
 *.xlsx
+*.zip
+AI_HANDOFF.md
 IMG_*.PNG
 IMG_*.JPG
 IMG_*.JPEG
