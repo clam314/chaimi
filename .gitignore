@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/
+.DS_Store
+
+# 本地个人历史账单导出文件与个人截图（严禁上传至公开仓库）
+*.csv
+*.xlsx
+IMG_*.PNG
+IMG_*.JPG
+IMG_*.JPEG
+IMG_*.HEIC
+IMG_*.png
+IMG_*.jpg
+

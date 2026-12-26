@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+import asyncio
+import sys
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app.config import Settings
+from app.main import create_app
+
+
+async def run_all_tests() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cfg = Settings(
+            data_dir=Path(tmpdir),
+            pair_code="2468",
+            muse_api_token="test_muse_tok",
+            family_members=["Alice", "Bob"],
+            couple_aliases=["Alice", "Bob", "老婆", "老公"],
+            gemini_api_key="",
+            fallback_api_key="",
+        )
+        cfg.ensure_dirs()
+        app = create_app(cfg)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            # 1. Static frontend & icon serving
+            r_home = await client.get("/")
+            assert r_home.status_code == 200 and "家里小账本" in r_home.text
+            r_icon = await client.get("/apple-touch-icon.png")
+            assert r_icon.status_code == 200 and r_icon.content[:4] == b"\x89PNG"
+
+            # 2. Pairing & multi-device auth
+            r_bad = await client.post("/api/v1/auth/pair", json={"pair_code": "0000", "user_name": "Bob"})
+            assert r_bad.status_code == 403
+
+            r_bob = await client.post("/api/v1/auth/pair", json={"pair_code": "2468", "user_name": "Bob"})
+            assert r_bob.status_code == 200
+            bob_tok = r_bob.json()["token"]
+            bob_hdr = {"Authorization": f"Bearer {bob_tok}"}
+
+            r_alice = await client.post("/api/v1/auth/pair", json={"pair_code": "2468", "user_name": "Alice"})
+            assert r_alice.status_code == 200
+            alice_hdr = {"Authorization": f"Bearer {r_alice.json()['token']}"}
+            muse_hdr = {"Authorization": "Bearer test_muse_tok"}
+
+            # 3. 成员手动快记 + request_id 幂等防重 + 删改恢复
+            r_man1 = await client.post(
+                "/api/v1/expenses",
+                headers=bob_hdr,
+                json={
+                    "request_id": "req_001",
+                    "amount_yuan": 41.5,
+                    "category_name": "日常吃喝",
+                    "occurred_at": "2026-12-26 12:20:00",
+                },
+            )
+            assert r_man1.status_code == 201
+            man_id = r_man1.json()["expense"]["id"]
+
+            r_man_dup = await client.post(
+                "/api/v1/expenses",
+                headers=bob_hdr,
+                json={
+                    "request_id": "req_001",
+                    "amount_yuan": 41.5,
+                    "category_name": "日常吃喝",
+                },
+            )
+            assert r_man_dup.json()["expense"]["id"] == man_id
+
+            # 4. Muse 在家语音直接批量入账
+            r_muse_add = await client.post(
+                "/api/v1/expenses",
+                headers=muse_hdr,
+                json={
+                    "items": [
+                        {
+                            "amount_yuan": 66.2,
+                            "category_name": "车与交通",
+                            "note": "汽车充电",
+                            "user_name": "Alice",
+                            "occurred_at": "2026-12-26 10:00:00",
+                        },
+                        {
+                            "amount_yuan": 620.0,
+                            "category_name": "孩子",
+                            "note": "托育餐费",
+                            "user_name": "Bob",
+                            "occurred_at": "2026-12-26 10:05:00",
+                        },
+                    ]
+                },
+            )
+            assert r_muse_add.status_code == 201 and r_muse_add.json()["count"] == 2
+
+            # 5. Gemini 与备用模型均未连通：原图安全落盘进入 waiting_retry，同图二传自动跳过，Muse 接管完结
+            fake_img = b"\xff\xd8\xff\xe0fake_jpeg_screenshot_1"
+            r_up = await client.post(
+                "/api/v1/inbox",
+                headers=bob_hdr,
+                files=[("files", ("bill1.jpg", fake_img, "image/jpeg"))],
+                data={"sync": "1"},
+            )
+            assert r_up.status_code == 200
+            up_body = r_up.json()
+            assert up_body["status"] == "waiting_retry"
+            stuck_job_id = up_body["job_id"]
+
+            # 同一张图重复上传直接拦截跳过
+            r_up_dup = await client.post(
+                "/api/v1/inbox",
+                headers=bob_hdr,
+                files=[("files", ("bill1_copy.jpg", fake_img, "image/jpeg"))],
+            )
+            assert r_up_dup.json()["status"] == "duplicate_file_skipped"
+
+            # Muse 查询滞留任务并接管回填（测试全套过滤、重叠行去重、手记撞车、陌生码、大额转账、物业小额停车规则）
+            r_pend = await client.get("/api/v1/inbox/pending", headers=muse_hdr)
+            assert len(r_pend.json()["pending_jobs"]) == 1
+
+            r_complete = await client.post(
+                f"/api/v1/inbox/{stuck_job_id}/complete",
+                headers=muse_hdr,
+                json={
+                    "items": [
+                        # (a) 退款：应被直接丢弃
+                        {
+                            "occurred_at": "2026-12-26 11:00:00",
+                            "amount_yuan": 88.0,
+                            "tx_type": "refund",
+                            "merchant": "淘宝退款",
+                            "note": "",
+                            "category_name": "服饰美妆",
+                            "confidence": "high",
+                        },
+                        # (b) 家庭成员内部互转（给 Alice 转账）：应被直接丢弃
+                        {
+                            "occurred_at": "2026-12-26 11:05:00",
+                            "amount_yuan": 1000.0,
+                            "tx_type": "transfer",
+                            "merchant": "转账给Alice",
+                            "note": "",
+                            "category_name": "居家百货",
+                            "confidence": "low",
+                        },
+                        # (c) 与 Bob 中午手记 ¥41.5 同日同金额撞车：应挂起 pending_confirm，不重复计入总额！
+                        {
+                            "occurred_at": "2026-12-26 12:18:00",
+                            "amount_yuan": 41.5,
+                            "tx_type": "expense",
+                            "merchant": "美团外卖",
+                            "note": "猪脚饭",
+                            "category_name": "日常吃喝",
+                            "confidence": "high",
+                        },
+                        # (d) 连续截图重叠行测试：同一分钟同金额同商户两条 -> 只进 1 条；不同时段同金额 -> 正常进第 2 条！
+                        {
+                            "occurred_at": "2026-12-26 14:32:00",
+                            "amount_yuan": 19.6,
+                            "tx_type": "expense",
+                            "merchant": "麦当劳城东广场...",
+                            "note": "工作餐",
+                            "category_name": "日常吃喝",
+                            "confidence": "high",
+                        },
+                        {
+                            "occurred_at": "2026-12-26 14:32:15",
+                            "amount_yuan": 19.6,
+                            "tx_type": "expense",
+                            "merchant": "麦当劳",
+                            "note": "",
+                            "category_name": "日常吃喝",
+                            "confidence": "high",
+                        },
+                        {
+                            "occurred_at": "2026-12-26 19:45:00",
+                            "amount_yuan": 19.6,
+                            "tx_type": "expense",
+                            "merchant": "麦当劳",
+                            "note": "晚餐",
+                            "category_name": "日常吃喝",
+                            "confidence": "high",
+                        },
+                        # (e) 商场物业公司 12 元 -> 命中内置规则自动归为 车与交通(停车费)！
+                        {
+                            "occurred_at": "2026-12-26 15:10:00",
+                            "amount_yuan": 12.0,
+                            "tx_type": "expense",
+                            "merchant": "示例广场物业管理有限公司",
+                            "note": "",
+                            "category_name": "固定账单",
+                            "confidence": "low",
+                        },
+                        # (f) 陌生小额个人收款码 (*强) 26 元 -> 直接入账 active，但 needs_review=True
+                        {
+                            "occurred_at": "2026-12-26 16:00:00",
+                            "amount_yuan": 26.0,
+                            "tx_type": "expense",
+                            "merchant": "二维码收款-向(*强)付款",
+                            "note": "",
+                            "category_name": "日常吃喝",
+                            "confidence": "low",
+                            "low_confidence_reason": "陌生个人收款码",
+                        },
+                        # (g) 大额陌生私人转账 500 元 -> 暂挂起 pending_confirm，不计入总额
+                        {
+                            "occurred_at": "2026-12-26 17:00:00",
+                            "amount_yuan": 500.0,
+                            "tx_type": "transfer",
+                            "merchant": "转账给王某",
+                            "note": "",
+                            "category_name": "孝亲人情",
+                            "confidence": "low",
+                        },
+                    ]
+                },
+            )
+            comp = r_complete.json()
+            assert comp["skipped_non_expense"] == 2
+            assert comp["skipped_overlap"] == 1
+            assert comp["inserted_count"] == 6
+
+            # 检查总额：应包含 手记41.5 + 充电66.2 + 托育620 + 麦当劳19.6*2 + 停车12 + (*强)26 = 804.9
+            # (撞车的41.5与大额未知转账500均处于 pending_confirm，未虚高总额！)
+            st = (await client.get("/api/v1/stats/monthly?month=2026-12", headers=alice_hdr)).json()
+            assert abs(st["total_yuan"] - 804.9) < 0.01, f"Unexpected total: {st['total_yuan']}"
+
+            # 检查示例广场物业 12 元已被记忆规则纠偏为 车与交通 + 停车费
+            exps = (await client.get("/api/v1/expenses?keyword=示例广场", headers=alice_hdr)).json()["expenses"]
+            assert len(exps) == 1
+            assert exps[0]["category_name"] == "车与交通" and exps[0]["note"] == "停车费"
+            assert exps[0]["needs_review"] is False
+
+            # 6. 核对队列裁决测试：合并撞车账单、记住 (*强) 规则、忽略私人转账
+            rq = (await client.get("/api/v1/review-queue?recent_days=2", headers=muse_hdr)).json()
+            assert rq["count"] == 3
+
+            for item in rq["items"]:
+                if item["duplicate_of_id"]:
+                    # 合并到原手记账单：原手记账单自动获得“美团外卖 / 猪脚饭”备注，总额不变
+                    res = await client.post(
+                        f"/api/v1/expenses/{item['id']}/resolve",
+                        headers=muse_hdr,
+                        json={"action": "merge_into_existing"},
+                    )
+                    assert res.status_code == 200
+                elif "*强" in item["merchant"]:
+                    res = await client.post(
+                        f"/api/v1/expenses/{item['id']}/resolve",
+                        headers=muse_hdr,
+                        json={
+                            "action": "update",
+                            "category_name": "日常吃喝",
+                            "note": "买菜",
+                            "save_merchant_rule": True,
+                            "rule_pattern": "(*强)",
+                        },
+                    )
+                    assert res.status_code == 200 and res.json()["saved_merchant_rule_id"] is not None
+                elif "王某" in item["merchant"]:
+                    res = await client.post(
+                        f"/api/v1/expenses/{item['id']}/resolve",
+                        headers=muse_hdr,
+                        json={"action": "discard"},
+                    )
+                    assert res.status_code == 200
+
+            rq_after = (await client.get("/api/v1/review-queue", headers=muse_hdr)).json()
+            assert rq_after["count"] == 0
+
+            # 验证原手记账单已被补全备注“猪脚饭”，且总金额不变
+            man_updated = (await client.get("/api/v1/expenses?keyword=猪脚饭", headers=bob_hdr)).json()["expenses"]
+            assert len(man_updated) == 1 and man_updated[0]["id"] == man_id
+
+            # 7. 测试主模型 Gemini 报错时自动降级到 Fallback 备用模型，且记住的 (*强) 直接免审入账
+            cfg.gemini_api_key = "fake_gemini_key"
+            cfg.fallback_api_key = "fake_fallback_key"
+
+            async def fail_gemini(*args, **kwargs):
+                raise RuntimeError("Simulated Gemini connection timeout")
+
+            async def ok_fallback(*args, **kwargs):
+                return {
+                    "items": [
+                        {
+                            "occurred_at": "2026-12-26 18:10:00",
+                            "amount_yuan": 31.5,
+                            "tx_type": "expense",
+                            "merchant": "二维码收款-向(*强)付款",
+                            "note": "",
+                            "raw_excerpt": "向(*强)付款 31.50",
+                            "category_name": "居家百货",
+                            "confidence": "low",
+                            "low_confidence_reason": "陌生个人收款码",
+                        }
+                    ]
+                }
+
+            with patch("app.ai._call_gemini", side_effect=fail_gemini), patch(
+                "app.ai._call_fallback_openai", side_effect=ok_fallback
+            ):
+                r_fb = await client.post(
+                    "/api/v1/inbox",
+                    headers=alice_hdr,
+                    json={"text": "向(*强)付款 31.5", "sync": True},
+                )
+                fb_body = r_fb.json()
+                assert fb_body["status"] == "done" and fb_body["provider"] == "fallback"
+                # 因为 (*强) 已被写入记忆表，不仅自动归入“日常吃喝/买菜”，而且 flagged_review == 0！
+                assert fb_body["flagged_review"] == 0
+
+            # 8. 测试在线 SQLite 热备份与 CSV 导出
+            r_csv = await client.get("/api/v1/export/csv", headers=alice_hdr)
+            assert r_csv.status_code == 200 and "猪脚饭" in r_csv.text
+            r_bak = await client.get("/api/v1/admin/backup", headers=muse_hdr)
+            assert r_bak.status_code == 200 and r_bak.content[:16] == b"SQLite format 3\x00"
+
+    print("ALL E2E TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_all_tests())

@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="家里记账" />
+  <meta name="theme-color" content="#F6F6F3" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="/icon-192.png" />
+  <title>家里小账本</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- 首次配对页 -->
+  <div id="pair-screen" class="pair-screen hidden">
+    <div class="pair-card">
+      <div class="pair-logo">📒</div>
+      <h1>家里小账本</h1>
+      <p class="pair-sub">选择你的身份并输入家庭口令，本机长期免登录</p>
+      <div id="pair-members" class="pair-members"></div>
+      <input id="pair-code-input" type="password" inputmode="numeric" placeholder="输入家庭配对码" autocomplete="off" />
+      <button id="pair-submit-btn" class="btn-primary full-width">进入账本</button>
+      <div id="pair-error" class="form-error"></div>
+    </div>
+  </div>
+
+  <!-- 主应用容器 -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Tab 1: 记账首屏 -->
+    <section id="tab-record" class="tab-page active">
+      <div class="record-layout">
+        <!-- 顶部：随手丢截图 / 一句话收件箱 -->
+        <div class="inbox-drop-bar">
+          <label class="upload-pill" for="inbox-file-input">
+            <span>📷 传截图</span>
+            <input id="inbox-file-input" type="file" accept="image/*" multiple class="sr-only" />
+          </label>
+          <form id="quick-text-form" class="quick-text-form">
+            <input id="quick-text-input" type="text" placeholder="或丢一句话：如 插排 89" autocomplete="off" />
+            <button type="submit" class="quick-send-btn">识别</button>
+          </form>
+        </div>
+
+        <!-- 中部：10 大分类网格 -->
+        <div id="record-cat-grid" class="cat-grid"></div>
+
+        <!-- 快捷备注词胶囊 + 手填备注/日期 -->
+        <div class="note-and-amount-panel">
+          <div id="quick-tags-bar" class="quick-tags-bar"></div>
+          <div class="manual-meta-row">
+            <input id="manual-note-input" type="text" placeholder="备注（选填，点上方词秒填）" autocomplete="off" />
+            <input id="manual-date-input" type="date" class="date-mini-input" />
+          </div>
+          <div class="amount-display-row">
+            <span id="selected-cat-badge" class="selected-cat-badge">🍚 日常吃喝</span>
+            <div class="amount-box">
+              <span id="calc-expr-hint" class="calc-expr-hint"></span>
+              <span class="yen-sign">¥</span>
+              <span id="calc-amount-text" class="calc-amount-text">0</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部：大按钮数字计算器键盘 -->
+        <div id="keypad" class="keypad">
+          <button type="button" data-key="7" class="key-btn">7</button>
+          <button type="button" data-key="8" class="key-btn">8</button>
+          <button type="button" data-key="9" class="key-btn">9</button>
+          <button type="button" data-key="BACK" class="key-btn key-fn">⌫</button>
+
+          <button type="button" data-key="4" class="key-btn">4</button>
+          <button type="button" data-key="5" class="key-btn">5</button>
+          <button type="button" data-key="6" class="key-btn">6</button>
+          <button type="button" data-key="+" class="key-btn key-fn">+</button>
+
+          <button type="button" data-key="1" class="key-btn">1</button>
+          <button type="button" data-key="2" class="key-btn">2</button>
+          <button type="button" data-key="3" class="key-btn">3</button>
+          <button type="button" data-key="-" class="key-btn key-fn">−</button>
+
+          <button type="button" data-key="." class="key-btn">.</button>
+          <button type="button" data-key="0" class="key-btn">0</button>
+          <button type="button" data-key="CLEAR" class="key-btn key-fn">清零</button>
+          <button type="button" data-key="SUBMIT" id="key-submit-btn" class="key-btn key-submit">记一笔</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 2: 流水与待核对 -->
+    <section id="tab-list" class="tab-page">
+      <div class="page-scroll">
+        <!-- 收件箱排队/异常状态条 -->
+        <div id="inbox-status-card" class="banner-card banner-info hidden"></div>
+
+        <!-- 待核对折叠横幅 -->
+        <div id="review-banner-wrap" class="hidden">
+          <button id="review-toggle-btn" type="button" class="banner-card banner-warn full-width">
+            <span id="review-banner-title">📋 有 0 笔账单待顺手核对</span>
+            <span id="review-chevron">展开 ▾</span>
+          </button>
+          <div id="review-list-container" class="review-list hidden"></div>
+        </div>
+
+        <!-- 筛选搜索栏 -->
+        <div class="filter-bar">
+          <div class="filter-row">
+            <select id="filter-month" class="filter-select"></select>
+            <select id="filter-user" class="filter-select"></select>
+            <select id="filter-category" class="filter-select"></select>
+          </div>
+          <div class="filter-search-row">
+            <input id="filter-keyword" type="search" placeholder="搜备注 / 商户（如 山姆、停车、奶粉）" />
+            <span id="filter-summary-pill" class="summary-pill">0 笔</span>
+          </div>
+        </div>
+
+        <!-- 按日分组流水列表 -->
+        <div id="expenses-timeline" class="timeline-list"></div>
+      </div>
+    </section>
+
+    <!-- Tab 3: 统计看板 -->
+    <section id="tab-stats" class="tab-page">
+      <div class="page-scroll">
+        <div class="stats-period-bar">
+          <div class="seg-control">
+            <button type="button" id="mode-month-btn" class="seg-btn active">按月</button>
+            <button type="button" id="mode-year-btn" class="seg-btn">按年</button>
+          </div>
+          <select id="stats-period-select" class="period-select"></select>
+        </div>
+
+        <div id="stats-hero-card" class="stats-hero-card"></div>
+
+        <div class="section-card">
+          <div class="section-header">
+            <h3>分类支出占比</h3>
+            <span class="hint-text">点击分类展开具体明细</span>
+          </div>
+          <div id="stats-category-list" class="stats-cat-list"></div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-header">
+            <h3>大额单笔 Top 10</h3>
+          </div>
+          <div id="stats-top-expenses" class="top-exp-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: 设置 -->
+    <section id="tab-settings" class="tab-page">
+      <div class="page-scroll">
+        <div class="section-card">
+          <div class="section-header">
+            <h3>当前手机身份</h3>
+          </div>
+          <div class="identity-row">
+            <div>
+              <strong id="current-actor-name">-</strong>
+              <p class="hint-text">记账与上传截图默认记在该成员名下</p>
+            </div>
+            <button type="button" id="switch-user-btn" class="btn-outline">切换身份</button>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-header">
+            <h3>商户与收款人记忆表</h3>
+            <button type="button" id="add-rule-open-btn" class="btn-mini">+ 新增规则</button>
+          </div>
+          <p class="hint-text mb-8">命中关键词的账单直接按此规则自动归类，不再询问</p>
+          <div id="rules-list" class="rules-list"></div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-header">
+            <h3>分类与快捷词管理</h3>
+            <button type="button" id="add-cat-open-btn" class="btn-mini">+ 新增分类</button>
+          </div>
+          <div id="settings-cat-list" class="settings-cat-list"></div>
+          <div class="mt-12">
+            <button type="button" id="reclassify-btn" class="btn-outline full-width">✨ 按最新分类规则 AI 重新整理历史账单</button>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-header">
+            <h3>数据备份与导出</h3>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="export-csv-btn" class="btn-outline">导出全部账单 CSV</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 底部导航栏 -->
+    <nav class="tab-bar">
+      <button type="button" data-tab="tab-record" class="tab-btn active">
+        <span class="tab-icon">✍️</span>
+        <span class="tab-label">记账</span>
+      </button>
+      <button type="button" data-tab="tab-list" class="tab-btn">
+        <span class="tab-icon-wrap">
+          <span class="tab-icon">📋</span>
+          <span id="nav-review-dot" class="nav-badge hidden">0</span>
+        </span>
+        <span class="tab-label">流水</span>
+      </button>
+      <button type="button" data-tab="tab-stats" class="tab-btn">
+        <span class="tab-icon">📊</span>
+        <span class="tab-label">统计</span>
+      </button>
+      <button type="button" data-tab="tab-settings" class="tab-btn">
+        <span class="tab-icon">⚙️</span>
+        <span class="tab-label">设置</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- 通用弹窗遮罩 -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-sheet" class="modal-sheet"></div>
+  </div>
+
+  <!-- 轻提示 Toast -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
