@@ -1,4 +1,5 @@
 import { prepareImageFile } from "./compress.js";
+import { UI_ICONS, getCategoryVisual } from "./icons.js";
 
 const TOKEN_KEY = "jz_auth_token";
 const LAST_CAT_KEY = "jz_last_cat_id";
@@ -12,6 +13,7 @@ const state = {
   selectedCatId: Number(localStorage.getItem(LAST_CAT_KEY)) || null,
   calcExpr: "",
   reviewOpen: false,
+  rulesExpanded: false,
   statsMode: "month", // "month" | "year"
   statsPeriod: "",
   availableMonths: [],
@@ -35,6 +37,22 @@ function todayStr() {
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
+}
+
+function formatDayLabel(dayStr) {
+  const curYear = todayStr().slice(0, 4);
+  const [y, m, d] = dayStr.split("-");
+  const datePart = y === curYear ? `${Number(m)}月${Number(d)}日` : `${y}年${Number(m)}月${Number(d)}日`;
+  return datePart;
+}
+
+function formatAmountHtml(yuan, prefix = "", decClass = "amt-dec") {
+  const fixed = Number(yuan || 0).toLocaleString("zh-CN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const [intPart, decPart] = fixed.split(".");
+  return `${prefix}¥${intPart}<span class="${decClass}">.${decPart}</span>`;
 }
 
 function showToast(msg, actionText = "", onAction = null, duration = 3200) {
@@ -118,7 +136,7 @@ async function showPairScreen() {
   $("pair-screen").classList.remove("hidden");
   const res = await fetch("/api/v1/auth/members").then((r) => r.json()).catch(() => ({ members: [] }));
   const members = res.members || [];
-  let chosen = members[0]?.name || "";
+  let chosen = state.actor?.user_name || members[0]?.name || "";
   const container = $("pair-members");
 
   const renderChoices = () => {
@@ -137,9 +155,11 @@ async function showPairScreen() {
   };
   renderChoices();
 
-  $("pair-submit-btn").onclick = async () => {
+  const submitPair = async () => {
     $("pair-error").textContent = "";
-    const code = $("pair-code-input").value.trim();
+    const code = $("pair-code-input")
+      .value.trim()
+      .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
     if (!chosen || !code) {
       $("pair-error").textContent = "请选择成员并输入家庭口令";
       return;
@@ -155,6 +175,14 @@ async function showPairScreen() {
       await bootApp();
     } catch (err) {
       $("pair-error").textContent = err.message;
+    }
+  };
+
+  $("pair-submit-btn").onclick = submitPair;
+  $("pair-code-input").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitPair();
     }
   };
 }
@@ -176,7 +204,14 @@ async function refreshMeta() {
   }
 
   updateBadgeCount(meta.counts.review_queue_count + meta.counts.waiting_inbox_count);
-  $("current-actor-name").textContent = state.actor.user_name;
+  const uname = state.actor.user_name || "-";
+  $("current-actor-name").textContent = uname;
+  if ($("current-actor-avatar")) {
+    $("current-actor-avatar").textContent = uname.slice(0, 1).toUpperCase();
+  }
+  if ($("record-actor-chip")) {
+    $("record-actor-chip").textContent = uname;
+  }
   return meta;
 }
 
@@ -225,7 +260,11 @@ function resetManualDate() {
 
 function markBackdated() {
   const val = $("manual-date-input").value;
-  $("manual-date-input").classList.toggle("backdated", Boolean(val) && val !== todayStr());
+  const isBack = Boolean(val) && val !== todayStr();
+  $("date-capsule-wrap")?.classList.toggle("backdated", isBack);
+  if ($("date-display-text")) {
+    $("date-display-text").textContent = isBack ? `补记 ${val.slice(5)}` : "今天";
+  }
 }
 
 $("manual-date-input").addEventListener("change", markBackdated);
@@ -268,17 +307,22 @@ function renderRecordCategories() {
   const sel = getSelectedCategory();
   if (sel) {
     state.selectedCatId = sel.id;
-    $("selected-cat-badge").textContent = `${sel.icon} ${sel.name}`;
+    const selVis = getCategoryVisual(sel.name, sel.icon);
+    $("selected-cat-badge").innerHTML = `
+      <span class="mini-cat-dot">${selVis.html}</span>
+      <span>${escapeHtml(sel.name)}</span>
+    `;
   }
 
   $("record-cat-grid").innerHTML = activeCats
-    .map(
-      (c) => `
+    .map((c) => {
+      const vis = getCategoryVisual(c.name, c.icon);
+      return `
       <button type="button" class="cat-cell ${c.id === state.selectedCatId ? "selected" : ""}" data-id="${c.id}">
-        <span class="cat-cell-icon">${escapeHtml(c.icon)}</span>
+        <span class="cat-squircle">${vis.html}</span>
         <span class="cat-cell-name">${escapeHtml(c.name)}</span>
-      </button>`
-    )
+      </button>`;
+    })
     .join("");
 
   $("record-cat-grid").querySelectorAll(".cat-cell").forEach((el) => {
@@ -294,14 +338,17 @@ function renderRecordCategories() {
 
 function renderQuickTags(tags) {
   const curNote = $("manual-note-input").value.trim();
-  $("quick-tags-bar").innerHTML = (tags || [])
+  const bar = $("quick-tags-bar");
+  const list = tags || [];
+  bar.classList.toggle("hidden", list.length === 0);
+  bar.innerHTML = list
     .map(
       (t) =>
         `<button type="button" class="tag-chip ${curNote === t ? "active" : ""}" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`
     )
     .join("");
 
-  $("quick-tags-bar").querySelectorAll(".tag-chip").forEach((chip) => {
+  bar.querySelectorAll(".tag-chip").forEach((chip) => {
     chip.onclick = () => {
       const t = chip.dataset.tag;
       const input = $("manual-note-input");
@@ -331,17 +378,38 @@ function updateCalcDisplay() {
   const expr = state.calcExpr;
   const hasOp = /[+-]/.test(expr.slice(1));
   const val = evalExpression(expr);
+  const amtEl = $("calc-amount-text");
+  const clearBtn = $("amount-clear-btn");
+  const submitBtn = $("key-submit-btn");
+
   if (!expr) {
     $("calc-expr-hint").textContent = "";
-    $("calc-amount-text").textContent = "0";
+    amtEl.textContent = "0";
+    amtEl.classList.add("is-zero");
+    clearBtn?.classList.add("hidden");
   } else if (hasOp) {
-    $("calc-expr-hint").textContent = expr + " =";
-    $("calc-amount-text").textContent = val.toFixed(2).replace(/\.00$/, "");
+    $("calc-expr-hint").textContent = expr.replace(/-/g, " − ").replace(/\+/g, " + ") + " =";
+    amtEl.textContent = val.toFixed(2).replace(/\.00$/, "");
+    amtEl.classList.remove("is-zero");
+    clearBtn?.classList.remove("hidden");
   } else {
     $("calc-expr-hint").textContent = "";
-    $("calc-amount-text").textContent = expr;
+    amtEl.textContent = expr;
+    amtEl.classList.remove("is-zero");
+    clearBtn?.classList.remove("hidden");
   }
+
+  submitBtn?.classList.toggle("is-ready", val > 0);
 }
+
+$("amount-clear-btn")?.addEventListener("click", () => {
+  state.calcExpr = "";
+  updateCalcDisplay();
+});
+
+$("quick-text-input")?.addEventListener("input", () => {
+  $("quick-text-form")?.classList.toggle("has-text", Boolean($("quick-text-input").value.trim()));
+});
 
 $("keypad").addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-key]");
@@ -434,11 +502,11 @@ async function submitManualExpense() {
       showToast("已撤销刚才那笔记录");
     });
     const dayHint = dateVal === todayStr() ? "" : `（${dateVal.slice(5)}）`;
-    const saved = `✅ 已记${dayHint}：${cat.icon} ${cat.name} ¥${res.expense.amount_yuan.toFixed(2)}`;
+    const saved = `已记${dayHint} · ${cat.name} ¥${res.expense.amount_yuan.toFixed(2)}`;
     const dup = res.expense.possible_duplicates?.[0];
     if (dup) {
       const what = dup.note || dup.merchant || dup.category_name;
-      showToast(`${saved}\n⚠️ 当天已有一笔同额「${what}」，重复了可撤销`, "撤销", undo, 8000);
+      showToast(`${saved}\n当天已有一笔同额「${what}」，重复可撤销`, "撤销", undo, 8000);
     } else {
       showToast(saved, "撤销", undo);
     }
@@ -483,6 +551,7 @@ $("quick-text-form").addEventListener("submit", async (e) => {
   const txt = $("quick-text-input").value.trim();
   if (!txt) return;
   $("quick-text-input").value = "";
+  $("quick-text-form")?.classList.remove("has-text");
   const requestId = lastFailedText?.text === txt ? lastFailedText.requestId : newRequestId("txt");
   try {
     const res = await api("/api/v1/inbox", { method: "POST", json: { text: txt, request_id: requestId } });
@@ -490,7 +559,7 @@ $("quick-text-form").addEventListener("submit", async (e) => {
     showToast(res.message || "已收进收件箱，后台识别归类中");
     watchInboxJob(res.job_id);
   } catch (err) {
-    lastFailedText = { text: txt, requestId };
+    lastFailedText = { text, requestId };
     $("quick-text-input").value = txt;
     showToast(err.message);
   }
@@ -533,12 +602,12 @@ function announceFinishedJobs(jobs) {
     if (s.skipped_overlap) skipped.push(`重复 ${s.skipped_overlap}`);
     if (s.skipped_non_expense) skipped.push(`非消费 ${s.skipped_non_expense}`);
     const parts = [];
-    if (s.inserted_count) parts.push(`识别到 ${s.inserted_count} 笔`);
+    if (s.inserted_count) parts.push(`识别入账 ${s.inserted_count} 笔`);
     if (s.flagged_review) parts.push(`${s.flagged_review} 笔待核对`);
-    if (s.refunds_matched) parts.push(`${s.refunds_matched} 笔疑似已退款待确认`);
-    if (skipped.length) parts.push(`已跳过${skipped.join("、")}`);
+    if (s.refunds_matched) parts.push(`${s.refunds_matched} 笔疑似已退款`);
+    if (skipped.length) parts.push(`跳过${skipped.join("、")}`);
     showToast(
-      parts.length ? `📥 ${parts.join("，")}` : "没有识别到账单，可以换张清晰的图或手动记一笔",
+      parts.length ? parts.join("，") : "未识别到有效账单，可换张清晰的图或手动记一笔",
       s.inserted_count || s.refunds_matched ? "查看" : "",
       () => switchTab("tab-list"),
       6000
@@ -561,7 +630,7 @@ function populateFilterSelects() {
   const catSel = $("filter-category");
   catSel.innerHTML =
     `<option value="">全部分类</option>` +
-    state.categories.map((c) => `<option value="${c.id}">${escapeHtml(c.icon)} ${escapeHtml(c.name)}</option>`).join("");
+    state.categories.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("");
 }
 
 async function loadMonthFilterOptions() {
@@ -600,12 +669,12 @@ async function loadInboxStatus() {
     return;
   }
   const lines = [];
-  if (running.length) lines.push(`⏳ ${running.length} 条素材正在识别中…`);
+  if (running.length) lines.push(`${running.length} 条收件箱素材正在后台识别…`);
   if (stuck.length) {
     const waiting = {
-      model: `⚠️ ${stuck.length} 条素材识别未成功，原图已保存`,
-      assistant: `⏳ ${stuck.length} 条素材等${escapeHtml(state.ai.assistant.name)}识别，最早 ${stuck.at(-1).created_at.slice(5, 16)} 提交`,
-      none: `⚠️ ${stuck.length} 条素材没人识别：没有接入 AI 模型或助理`,
+      model: `${stuck.length} 条素材识别暂未成功，原图已安全保存`,
+      assistant: `${stuck.length} 条素材等待 ${escapeHtml(state.ai.assistant.name)} 识别（最早 ${stuck.at(-1).created_at.slice(5, 16)}）`,
+      none: `${stuck.length} 条素材待处理：尚未接入 AI 模型或助理`,
     };
     lines.push(waiting[state.ai.recognizer]);
   }
@@ -627,16 +696,17 @@ async function loadInboxStatus() {
   `;
   if (!stuck.length) return;
   const retryBtn = $("retry-inbox-now-btn");
-  if (retryBtn) retryBtn.onclick = guarded(async () => {
-    retryBtn.disabled = true;
-    retryBtn.textContent = "重试中…";
-    try {
-      for (const j of stuck) await api(`/api/v1/inbox/${j.id}/retry`, { method: "POST" });
-    } finally {
-      await refreshMeta();
-      await refreshListTab();
-    }
-  });
+  if (retryBtn)
+    retryBtn.onclick = guarded(async () => {
+      retryBtn.disabled = true;
+      retryBtn.textContent = "重试中…";
+      try {
+        for (const j of stuck) await api(`/api/v1/inbox/${j.id}/retry`, { method: "POST" });
+      } finally {
+        await refreshMeta();
+        await refreshListTab();
+      }
+    });
   $("discard-inbox-btn").onclick = guarded(async () => {
     if (!window.confirm(`放弃这 ${stuck.length} 条还没识别的素材？已经入账的部分不受影响。`)) return;
     for (const j of stuck) await api(`/api/v1/inbox/${j.id}/discard`, { method: "POST" });
@@ -663,7 +733,7 @@ async function loadReviewQueue() {
   }
 
   wrap.classList.remove("hidden");
-  $("review-banner-title").textContent = `📋 有 ${data.count} 笔账单待顺手核对`;
+  $("review-banner-title").textContent = `有 ${data.count} 笔账单待顺手核对`;
   list.classList.toggle("hidden", !state.reviewOpen);
   $("review-chevron").textContent = state.reviewOpen ? "收起 ▴" : "展开 ▾";
 
@@ -673,46 +743,48 @@ async function loadReviewQueue() {
       const isDup = it.review_kind === "duplicate" && it.duplicate_target;
       const isRefund = it.review_kind === "refund";
       const target = it.duplicate_target;
+      const vis = getCategoryVisual(it.category_name, it.category_icon);
       const pill = isHeld
-        ? `<span class="status-pill pill-held">暂挂起未计入总额</span>`
-        : `<span class="status-pill pill-counted">已暂按[${escapeHtml(it.category_name)}]计入</span>`;
+        ? `<span class="status-pill pill-held">暂未计入总额</span>`
+        : `<span class="status-pill pill-counted">已按 ${escapeHtml(it.category_name)} 计入</span>`;
       const title = it.note || it.merchant || it.category_name;
 
       return `
-        <div class="review-item-card" data-id="${it.id}">
+        <div class="review-item-card ${isHeld ? "is-held" : ""}" data-id="${it.id}">
           <div class="review-top">
-            <div>
-              ${pill}
-              <span class="review-title">${escapeHtml(it.category_icon)} ${escapeHtml(title)}</span>
-              <div style="font-size:12px;color:var(--text-sub);margin-top:2px;">
-                ${escapeHtml(it.occurred_at.slice(0, 16))} · ${escapeHtml(it.user_name)}
+            <div class="review-head-left">
+              <div class="exp-badge" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+              <div>
+                ${pill}
+                <div class="review-title">${escapeHtml(title)}</div>
+                <div class="review-meta">${escapeHtml(it.occurred_at.slice(0, 16))} · ${escapeHtml(it.user_name)}</div>
               </div>
             </div>
-            <span class="review-amt">¥${it.amount_yuan.toFixed(2)}</span>
+            <span class="review-amt">${formatAmountHtml(it.amount_yuan)}</span>
           </div>
-          <div class="review-reason">${escapeHtml(it.review_reason || "请顺手核对")}</div>
+          <div class="review-reason">${escapeHtml(it.review_reason || "请顺手核对分类或用途")}</div>
           ${
             isDup
-              ? `<div class="dup-target">原记录：${escapeHtml(target.category_icon)} ${escapeHtml(
+              ? `<div class="dup-target">对照已有记录：${escapeHtml(
                   [target.note, target.merchant].filter(Boolean).join(" · ") || target.category_name
-                )}<br />${escapeHtml(target.occurred_at.slice(0, 16))} · ${escapeHtml(target.user_name)}${
+                )}（${escapeHtml(target.occurred_at.slice(0, 16))} · ${escapeHtml(target.user_name)}${
                   target.status === "deleted" ? " · 已删除" : ""
-                }</div>`
+                }）</div>`
               : ""
           }
           <div class="review-actions">
             ${
               isRefund
-                ? `<button type="button" class="btn-mini primary" data-act="discard" data-id="${it.id}">确认已退款·移除</button>
-                   <button type="button" class="btn-mini" data-act="confirm" data-id="${it.id}">没退·正常计入</button>`
+                ? `<button type="button" class="btn-mini primary" data-act="discard" data-id="${it.id}">确认已退·移除</button>
+                   <button type="button" class="btn-mini" data-act="confirm" data-id="${it.id}">未退款·保留</button>`
                 : isDup
-                ? `<button type="button" class="btn-mini primary" data-act="merge" data-id="${it.id}">确认重复·合并删重</button>
-                   <button type="button" class="btn-mini" data-act="confirm" data-id="${it.id}">不是重复·保留两笔</button>`
-                : `<button type="button" class="btn-mini primary" data-act="confirm" data-id="${it.id}">${isHeld ? "计入家庭支出" : "没问题"}</button>
-                   <button type="button" class="btn-mini" data-act="edit" data-id="${it.id}">改分类/备注</button>
+                ? `<button type="button" class="btn-mini primary" data-act="merge" data-id="${it.id}">确认重复·合并</button>
+                   <button type="button" class="btn-mini" data-act="confirm" data-id="${it.id}">非重复·留两笔</button>`
+                : `<button type="button" class="btn-mini primary" data-act="confirm" data-id="${it.id}">${isHeld ? "计入支出" : "确认无误"}</button>
+                   <button type="button" class="btn-mini" data-act="edit" data-id="${it.id}">修改分类</button>
                    <button type="button" class="btn-mini danger" data-act="discard" data-id="${it.id}">忽略删除</button>`
             }
-            ${it.image_url ? `<button type="button" class="btn-mini" data-act="img" data-url="${escapeHtml(it.image_url)}">看原图</button>` : ""}
+            ${it.image_url ? `<button type="button" class="btn-mini" data-act="img" data-url="${escapeHtml(it.image_url)}">原图</button>` : ""}
           </div>
         </div>
       `;
@@ -742,7 +814,7 @@ async function loadReviewQueue() {
           method: "POST",
           json: { action: actionMap[act] },
         });
-        showToast("已处理");
+        showToast("已核对处理");
       } finally {
         // 即使失败（如另一半刚处理过同一条）也刷新，别让人对着过期的卡片反复点
         await refreshMeta();
@@ -753,7 +825,7 @@ async function loadReviewQueue() {
 }
 
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const SOURCE_LABELS = { ai_image: "📷识图", ai_text: "🤖快记", assistant: "🗣️助理" };
+const SOURCE_LABELS = { ai_image: "识图", ai_text: "快记", assistant: "助理" };
 
 const LIST_PAGE_SIZE = 200;
 let listedExpenses = [];
@@ -772,14 +844,18 @@ async function loadExpensesList(append = false) {
   if ($("filter-keyword").value.trim()) params.set("keyword", $("filter-keyword").value.trim());
 
   const data = await api(`/api/v1/expenses?${params.toString()}`);
-  $("filter-summary-pill").textContent = `${data.total_count} 笔 · ¥${data.active_sum_yuan.toFixed(0)}`;
+  $("filter-summary-pill").textContent = `${data.total_count} 笔 · ¥${data.active_sum_yuan.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}`;
 
   listedExpenses = append ? listedExpenses.concat(data.expenses) : data.expenses;
   const hasMore = listedExpenses.length < data.total_count;
 
   const listEl = $("expenses-timeline");
   if (!listedExpenses.length) {
-    listEl.innerHTML = `<div style="text-align:center;color:var(--text-sub);padding:40px 0;">暂无匹配的支出记录</div>`;
+    listEl.innerHTML = `
+      <div class="empty-state">
+        ${UI_ICONS.emptyLedger}
+        <p>暂无符合筛选条件的支出记录</p>
+      </div>`;
     return;
   }
 
@@ -799,12 +875,13 @@ async function loadExpensesList(append = false) {
     html += `
       <div class="day-group">
         <div class="day-header">
-          <span>${day} ${wk}</span>
-          <span>支出 ¥${daySum.toFixed(2)}</span>
+          <span>${formatDayLabel(day)} · ${wk}</span>
+          <span>¥${daySum.toFixed(2)}</span>
         </div>
         <div class="day-card">
           ${items
             .map((it) => {
+              const vis = getCategoryVisual(it.category_name, it.category_icon);
               const title = it.note
                 ? `${it.category_name} · ${it.note}`
                 : it.merchant
@@ -813,23 +890,26 @@ async function loadExpensesList(append = false) {
               const srcTag = SOURCE_LABELS[it.source]
                 ? `<span class="mini-tag">${SOURCE_LABELS[it.source]}</span>`
                 : "";
-              const qMark = it.needs_review ? `<span class="mini-tag" style="background:#FEF3C7;color:#92400E;">❓待核对</span>` : "";
+              const qMark = it.needs_review
+                ? `<span class="mini-tag tag-warn">待核对</span>`
+                : "";
               return `
                 <div class="exp-row" data-exp-id="${it.id}">
-                  <div class="exp-icon">${escapeHtml(it.category_icon)}</div>
+                  <div class="exp-badge" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
                   <div class="exp-main">
                     <div class="exp-title-line">
                       <span class="exp-title">${escapeHtml(title)}</span>
                     </div>
                     <div class="exp-sub">
                       <span>${it.occurred_at.slice(11, 16)}</span>
+                      <span>·</span>
                       <span>${escapeHtml(it.user_name)}</span>
-                      ${it.merchant && it.note ? `<span>${escapeHtml(it.merchant)}</span>` : ""}
+                      ${it.merchant && it.note ? `<span>· ${escapeHtml(it.merchant)}</span>` : ""}
                       ${srcTag}
                       ${qMark}
                     </div>
                   </div>
-                  <div class="exp-amt">-¥${it.amount_yuan.toFixed(2)}</div>
+                  <div class="exp-amt">${formatAmountHtml(it.amount_yuan, "−")}</div>
                 </div>
               `;
             })
@@ -874,7 +954,7 @@ function openImageModal(url) {
   openModal(`
     <h3>原始账单凭证</h3>
     <img src="${escapeHtml(url)}" class="receipt-preview-img" alt="凭证原图" />
-    <button type="button" class="btn-outline full-width" id="close-img-modal">关闭</button>
+    <button type="button" class="btn-outline full-width" id="close-img-modal">关闭预览</button>
   `);
   $("close-img-modal").onclick = closeModal;
 }
@@ -884,7 +964,7 @@ function openEditExpenseModal(exp, isResolving = false) {
     .filter((c) => c.is_active || c.id === exp.category_id)
     .map(
       (c) =>
-        `<option value="${c.id}" ${c.id === exp.category_id ? "selected" : ""}>${escapeHtml(c.icon)} ${escapeHtml(c.name)}</option>`
+        `<option value="${c.id}" ${c.id === exp.category_id ? "selected" : ""}>${escapeHtml(c.name)}</option>`
     )
     .join("");
   // 只有核对“陌生商户/收款人”时才默认勾选记住；平时改个金额不应顺带教会一条规则
@@ -894,26 +974,26 @@ function openEditExpenseModal(exp, isResolving = false) {
     .join("");
 
   openModal(`
-    <h3>${isResolving ? "核对并入账" : "编辑账单明细"}</h3>
+    <h3>${isResolving ? "核对并入账" : "账单详情"}</h3>
     ${exp.image_url ? `<img src="${escapeHtml(exp.image_url)}" class="receipt-preview-img" alt="凭证原图" />` : ""}
     <div class="field-group">
-      <label>金额 (元)</label>
+      <label>支出金额 (元)</label>
       <input id="edit-amt" type="number" step="0.01" value="${exp.amount_yuan}" />
     </div>
     <div class="field-group">
-      <label>分类</label>
+      <label>所属分类</label>
       <select id="edit-cat">${catOpts}</select>
     </div>
     <div class="field-group">
-      <label>物品 / 用途备注</label>
+      <label>物品或用途备注</label>
       <input id="edit-note" type="text" value="${escapeHtml(exp.note)}" placeholder="如：插排、停车费、托育餐费" />
     </div>
     <div class="field-group">
-      <label>商户 / 收款方</label>
+      <label>商户或收款方</label>
       <input id="edit-merchant" type="text" value="${escapeHtml(exp.merchant)}" placeholder="选填" />
     </div>
     <div class="field-group">
-      <label>日期时间</label>
+      <label>消费时间</label>
       <input id="edit-date" type="datetime-local" value="${escapeHtml(exp.occurred_at.slice(0, 16).replace(" ", "T"))}" />
     </div>
     <div class="field-group">
@@ -922,14 +1002,14 @@ function openEditExpenseModal(exp, isResolving = false) {
     </div>
     ${
       exp.merchant
-        ? `<label style="display:flex;align-items:center;gap:6px;font-size:13px;margin-bottom:14px;">
-             <input id="edit-save-rule" type="checkbox" ${suggestRemember ? "checked" : ""} style="width:auto;" />
-             记住「${escapeHtml(exp.merchant)}」以后自动归入所选分类
+        ? `<label class="check-line">
+             <input id="edit-save-rule" type="checkbox" ${suggestRemember ? "checked" : ""} />
+             <span>记住「${escapeHtml(exp.merchant)}」，今后自动归入所选分类</span>
            </label>`
         : ""
     }
     <div class="btn-row">
-      <button type="button" id="edit-save-btn" class="btn-primary" style="flex:1;">保存</button>
+      <button type="button" id="edit-save-btn" class="btn-primary" style="flex:1;">保存修改</button>
       <button type="button" id="edit-del-btn" class="btn-outline" style="color:var(--danger);">删除</button>
       <button type="button" id="edit-cancel-btn" class="btn-outline">取消</button>
     </div>
@@ -959,8 +1039,8 @@ function openEditExpenseModal(exp, isResolving = false) {
     closeModal();
     showToast(
       wantRule && !res.saved_merchant_rule_id
-        ? "已保存。该商户是综合平台，品类不固定，没有记成规则"
-        : "已保存更新"
+        ? "已保存（综合电商平台品类不固定，未写入固定规则）"
+        : "已保存修改"
     );
     await refreshMeta();
     await Promise.all([loadReviewQueue(), loadExpensesList()]);
@@ -1030,27 +1110,54 @@ async function loadStatsPage() {
   const data = await api(`/api/v1/stats/monthly?month=${encodeURIComponent(state.statsPeriod)}`);
 
   const prevLabel = data.is_partial ? `${data.prev_period} 同期` : data.prev_period;
-  let diffText = `${prevLabel}无记录`;
+  let diffText = `${prevLabel} 无记录`;
+  let diffClass = "";
   if (data.compare_total_yuan > 0) {
-    const sign = data.diff_yuan >= 0 ? "+" : "-";
-    diffText = `较 ${prevLabel} ${sign}¥${Math.abs(data.diff_yuan).toFixed(0)} (${sign}${Math.abs(data.diff_pct)}%)`;
+    const isUp = data.diff_yuan >= 0;
+    const arrow = isUp ? "↑" : "↓";
+    diffClass = isUp ? "up" : "down";
+    diffText = `较 ${prevLabel} ${arrow} ¥${Math.abs(data.diff_yuan).toFixed(0)} (${Math.abs(data.diff_pct)}%)`;
   }
 
+  const spectrumHtml = data.by_category.length
+    ? `<div class="spectrum-bar">
+         ${data.by_category
+           .map((c) => {
+             const vis = getCategoryVisual(c.category_name, c.icon);
+             return `<span class="spectrum-seg" style="width:${Math.max(1.5, c.share_pct)}%;background:${vis.color}" title="${escapeHtml(c.category_name)} ${c.share_pct}%"></span>`;
+           })
+           .join("")}
+       </div>`
+    : "";
+
   $("stats-hero-card").innerHTML = `
-    <div class="hero-label">${escapeHtml(data.period)} 总支出</div>
-    <div class="hero-total">¥${data.total_yuan.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</div>
-    <div class="hero-meta">
-      <span>共 ${data.total_count} 笔支出</span>
-      <span>${escapeHtml(diffText)}</span>
+    <div class="hero-top-row">
+      <span class="hero-label">${escapeHtml(data.period)} 支出总计</span>
+      <span class="hero-diff-pill ${diffClass}">${escapeHtml(diffText)}</span>
     </div>
+    <div class="hero-total">${formatAmountHtml(data.total_yuan, "", "hero-dec")}</div>
+    <div class="hero-subcount">共 ${data.total_count} 笔正式入账支出</div>
+    ${spectrumHtml}
     ${
       data.pending_count
-        ? `<button type="button" id="hero-pending-btn" class="hero-pending">另有 ${data.pending_count} 笔 ¥${data.pending_yuan.toFixed(2)} 待确认，未计入 →</button>`
+        ? `<button type="button" id="hero-pending-btn" class="hero-pending">
+             <span>另有 ${data.pending_count} 笔（¥${data.pending_yuan.toFixed(2)}）待确认未计入</span>
+             <span>去处理 →</span>
+           </button>`
         : ""
     }
     <div class="hero-users">
       ${data.by_user
-        .map((u) => `<span>${escapeHtml(u.user_name)}：¥${u.amount_yuan.toFixed(0)} (${u.share_pct}%)</span>`)
+        .map(
+          (u) => `
+          <div class="hero-user-chip">
+            <span class="hero-user-dot">${escapeHtml((u.user_name || "?").slice(0, 1).toUpperCase())}</span>
+            <div class="hero-user-meta">
+              <strong>${escapeHtml(u.user_name)} · ¥${u.amount_yuan.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</strong>
+              <small>${u.count} 笔 · 占 ${u.share_pct}%</small>
+            </div>
+          </div>`
+        )
         .join("")}
     </div>
   `;
@@ -1067,41 +1174,51 @@ async function loadStatsPage() {
     catList.innerHTML = `<p class="hint-text">本期暂无支出记录</p>`;
   } else {
     catList.innerHTML = data.by_category
-      .map(
-        (c) => `
-        <div class="stat-cat-item">
+      .map((c) => {
+        const vis = getCategoryVisual(c.category_name, c.icon);
+        return `
+        <div class="stat-cat-item" id="stat-item-${c.category_id}">
           <div class="stat-cat-head" data-cid="${c.category_id}">
-            <div>
-              <strong>${escapeHtml(c.icon)} ${escapeHtml(c.category_name)}</strong>
-              <span class="hint-text" style="margin-left:6px;">${c.count} 笔 · ${c.share_pct}%</span>
+            <div class="stat-cat-left">
+              <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+              <div>
+                <div class="stat-cat-title">${escapeHtml(c.category_name)}</div>
+                <div class="stat-cat-sub">${c.count} 笔 · ${c.share_pct}%</div>
+              </div>
             </div>
-            <strong>¥${c.amount_yuan.toFixed(2)}</strong>
+            <div class="stat-cat-right">
+              <span class="stat-cat-amt">${formatAmountHtml(c.amount_yuan)}</span>
+              <span class="stat-chevron">${UI_ICONS.chevronDown}</span>
+            </div>
           </div>
           <div class="stat-bar-track">
-            <div class="stat-bar-fill" style="width:${Math.max(2, c.share_pct)}%"></div>
+            <div class="stat-bar-fill" style="width:${Math.max(2, c.share_pct)}%;background:${vis.color}"></div>
           </div>
           <div class="stat-cat-detail hidden" id="cat-detail-${c.category_id}">
             ${c.top_items
               .map(
                 (t) => `
                 <div class="sub-item-row">
-                  <span>${escapeHtml(t.label)} (${t.count}笔)</span>
-                  <span>¥${t.amount_yuan.toFixed(2)}</span>
+                  <span><span class="sub-item-name">${escapeHtml(t.label)}</span><span class="sub-item-cnt">${t.count}笔</span></span>
+                  <span class="sub-item-amt">¥${t.amount_yuan.toFixed(2)}</span>
                 </div>`
               )
               .join("")}
-            <div style="margin-top:8px;text-align:right;">
+            <div style="margin-top:10px;text-align:right;">
               <button type="button" class="btn-mini" data-jump-cat="${c.category_id}">查看该类全部流水 →</button>
             </div>
           </div>
-        </div>`
-      )
+        </div>`;
+      })
       .join("");
 
     catList.querySelectorAll(".stat-cat-head").forEach((head) => {
       head.onclick = () => {
-        const det = $(`cat-detail-${head.dataset.cid}`);
+        const cid = head.dataset.cid;
+        const det = $(`cat-detail-${cid}`);
+        const wrapItem = $(`stat-item-${cid}`);
         det.classList.toggle("hidden");
+        wrapItem?.classList.toggle("expanded", !det.classList.contains("hidden"));
       };
     });
 
@@ -1119,16 +1236,20 @@ async function loadStatsPage() {
 
   $("stats-top-expenses").innerHTML = data.top_expenses.length
     ? data.top_expenses
-        .map(
-          (e) => `
-          <div class="rule-row">
-            <div>
-              <strong>${escapeHtml(e.category_icon)} ${escapeHtml(e.note || e.merchant || e.category_name)}</strong>
-              <div class="hint-text">${e.occurred_at.slice(0, 10)} · ${escapeHtml(e.user_name)}</div>
+        .map((e, idx) => {
+          const vis = getCategoryVisual(e.category_name, e.category_icon);
+          const rankCls = idx < 3 ? `top-${idx + 1}` : "";
+          return `
+          <div class="top-rank-row">
+            <span class="rank-num ${rankCls}">${idx + 1}</span>
+            <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+            <div style="flex:1;min-width:0;">
+              <div class="exp-title">${escapeHtml(e.note || e.merchant || e.category_name)}</div>
+              <div class="hint-text">${e.occurred_at.slice(0, 10)} · ${escapeHtml(e.user_name)} · ${escapeHtml(e.category_name)}</div>
             </div>
-            <strong>¥${e.amount_yuan.toFixed(2)}</strong>
-          </div>`
-        )
+            <strong style="font-size:15px;">${formatAmountHtml(e.amount_yuan)}</strong>
+          </div>`;
+        })
         .join("")
     : `<p class="hint-text">暂无数据</p>`;
 }
@@ -1157,18 +1278,21 @@ $("export-csv-btn").onclick = guarded(async () => {
 
 function renderAiStatus() {
   const { recognizer, models, problems, assistant } = state.ai;
-  const row = (title, value) =>
-    `<div class="rule-row"><strong>${escapeHtml(title)}</strong><span class="hint-text">${escapeHtml(value)}</span></div>`;
+  const row = (title, value, isOn) =>
+    `<div class="rule-row">
+       <strong><span class="status-dot ${isOn ? "on" : "off"}"></span>${escapeHtml(title)}</strong>
+       <span class="hint-text">${escapeHtml(value)}</span>
+     </div>`;
   const summary = {
-    model: assistant.enabled ? `截图和一句话由模型识别，模型都连不上时${assistant.name}可接手` : "截图和一句话由模型识别",
-    assistant: `没配模型，截图和一句话由${assistant.name}识别`,
-    none: "没接 AI，截图和一句话入口已收起，手动记账不受影响",
+    model: assistant.enabled ? `截图和一句话由模型自动识别，模型断联时 ${assistant.name} 可接手` : "截图和一句话由服务端模型自动识别",
+    assistant: `未配置内置模型，截图和一句话交由 ${assistant.name} 识别`,
+    none: "暂未配置 AI，截图与一句话入口已自动隐藏，纯手动记账正常使用",
   };
   $("ai-status-list").innerHTML = [
     `<p class="hint-text mb-8">${escapeHtml(summary[recognizer])}</p>`,
-    ...models.map((m) => row(m.role, `${m.model} · ${m.host}`)),
-    models.length ? "" : row("识别模型", "未配置"),
-    row("外部助理", assistant.enabled ? assistant.name : "未接入"),
+    ...models.map((m) => row(m.role, `${m.model} · ${m.host}`, true)),
+    models.length ? "" : row("内置识别模型", "未配置", false),
+    row("外部助理接口", assistant.enabled ? `${assistant.name}（已启用）` : "未接入", assistant.enabled),
     ...problems.map((p) => `<p class="form-error">${escapeHtml(p)}</p>`),
   ].join("");
 }
@@ -1178,20 +1302,39 @@ async function loadSettingsPage() {
   renderAiStatus();
   const rulesData = await api("/api/v1/merchant-rules");
 
-  $("rules-list").innerHTML = (rulesData.rules || [])
-    .map(
-      (r) => `
-      <div class="rule-row">
-        <div>
-          <strong>${escapeHtml(r.pattern)}</strong>
-          <span> → ${escapeHtml(r.category_icon)} ${escapeHtml(r.category_name)}</span>
-          ${r.default_note ? `<span class="hint-text">(${escapeHtml(r.default_note)})</span>` : ""}
-          ${r.max_amount_cents ? `<span class="mini-tag">≤¥${r.max_amount_cents / 100}</span>` : ""}
-        </div>
-        <button type="button" class="btn-mini danger" data-del-rule="${r.id}">删</button>
-      </div>`
-    )
-    .join("");
+  const allRules = rulesData.rules || [];
+  const visibleRules = state.rulesExpanded ? allRules : allRules.slice(0, 6);
+
+  $("rules-list").innerHTML =
+    visibleRules
+      .map((r) => {
+        const vis = getCategoryVisual(r.category_name, r.category_icon);
+        return `
+        <div class="rule-row">
+          <div style="min-width:0;">
+            <strong>${escapeHtml(r.pattern)}</strong>
+            <span style="color:var(--ink-3);margin:0 4px;">→</span>
+            <span class="mini-tag" style="background:${vis.bg};color:${vis.color};">${escapeHtml(r.category_name)}</span>
+            ${r.default_note ? `<span class="hint-text" style="display:inline;margin-left:4px;">(${escapeHtml(r.default_note)})</span>` : ""}
+            ${r.max_amount_cents ? `<span class="mini-tag" style="margin-left:4px;">≤¥${r.max_amount_cents / 100}</span>` : ""}
+          </div>
+          <button type="button" class="btn-mini danger" data-del-rule="${r.id}">移除</button>
+        </div>`;
+      })
+      .join("") +
+    (allRules.length > 6
+      ? `<button type="button" id="toggle-rules-more-btn" class="btn-ghost full-width mt-8" style="font-size:13px;">
+           ${state.rulesExpanded ? "收起规则列表 ▴" : `展开全部 ${allRules.length} 条记忆规则 ▾`}
+         </button>`
+      : "");
+
+  const toggleRulesBtn = $("toggle-rules-more-btn");
+  if (toggleRulesBtn) {
+    toggleRulesBtn.onclick = () => {
+      state.rulesExpanded = !state.rulesExpanded;
+      loadSettingsPage();
+    };
+  }
 
   $("rules-list").querySelectorAll("[data-del-rule]").forEach((btn) => {
     btn.onclick = guarded(async () => {
@@ -1201,17 +1344,25 @@ async function loadSettingsPage() {
   });
 
   $("settings-cat-list").innerHTML = state.categories
-    .map(
-      (c) => `
+    .map((c) => {
+      const vis = getCategoryVisual(c.name, c.icon);
+      return `
       <div class="set-cat-row">
-        <div>
-          <strong>${escapeHtml(c.icon)} ${escapeHtml(c.name)}</strong>
-          ${c.is_active ? "" : `<span class="mini-tag">已停用</span>`}
-          <div class="hint-text">快捷词：${escapeHtml((c.quick_tags || []).join(" / ") || "无")}</div>
+        <div class="set-cat-left">
+          <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+          <div style="min-width:0;">
+            <div>
+              <strong>${escapeHtml(c.name)}</strong>
+              ${c.is_active ? "" : `<span class="mini-tag" style="margin-left:6px;">已停用</span>`}
+            </div>
+            <div class="hint-text" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              ${escapeHtml((c.quick_tags || []).join(" · ") || "暂无快捷标签")}
+            </div>
+          </div>
         </div>
         <button type="button" class="btn-mini" data-edit-cat="${c.id}">编辑</button>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 
   $("settings-cat-list").querySelectorAll("[data-edit-cat]").forEach((btn) => {
@@ -1225,10 +1376,10 @@ async function loadSettingsPage() {
 $("add-rule-open-btn").onclick = () => {
   const catOpts = state.categories
     .filter((c) => c.is_active)
-    .map((c) => `<option value="${c.id}">${escapeHtml(c.icon)} ${escapeHtml(c.name)}</option>`)
+    .map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
     .join("");
   openModal(`
-    <h3>新增商户/收款人自动归类</h3>
+    <h3>新增自动归类记忆</h3>
     <div class="field-group">
       <label>商户或收款人关键词（如：(*强)、李老师、特来电）</label>
       <input id="rule-pat" type="text" placeholder="输入包含的文字" />
@@ -1239,7 +1390,7 @@ $("add-rule-open-btn").onclick = () => {
     </div>
     <div class="field-group">
       <label>默认补充备注（选填，如：买菜、托育）</label>
-      <input id="rule-note" type="text" />
+      <input id="rule-note" type="text" placeholder="选填" />
     </div>
     <div class="btn-row">
       <button type="button" id="rule-save-btn" class="btn-primary" style="flex:1;">保存规则</button>
@@ -1270,31 +1421,31 @@ function openCategoryModal(cat) {
   openModal(`
     <h3>${cat ? "编辑分类" : "新增分类"}</h3>
     <div class="field-group">
-      <label>图标 (Emoji)</label>
-      <input id="cat-icon" type="text" value="${escapeHtml(cat?.icon || "🐱")}" />
-    </div>
-    <div class="field-group">
       <label>分类名称</label>
       <input id="cat-name" type="text" value="${escapeHtml(cat?.name || "")}" placeholder="如：宠物" />
     </div>
     <div class="field-group">
-      <label>手填快捷词（逗号分隔）</label>
-      <input id="cat-tags" type="text" value="${escapeHtml((cat?.quick_tags || []).join(","))}" placeholder="如：猫粮,猫砂,看病" />
+      <label>自定义符号 / Emoji（内置分类留默认即可显示矢量图标）</label>
+      <input id="cat-icon" type="text" value="${escapeHtml(cat?.icon || "🐱")}" />
     </div>
     <div class="field-group">
-      <label>AI 判定说明（告诉 AI 什么账单归入此类）</label>
+      <label>手填快捷标签（用逗号分隔）</label>
+      <input id="cat-tags" type="text" value="${escapeHtml((cat?.quick_tags || []).join(", "))}" placeholder="如：猫粮, 猫砂, 看病" />
+    </div>
+    <div class="field-group">
+      <label>AI 归类说明（告诉 AI 哪些消费归入此类）</label>
       <textarea id="cat-hint" rows="3">${escapeHtml(cat?.ai_hint || "")}</textarea>
     </div>
     ${
       cat
         ? `<label class="check-line">
              <input id="cat-active" type="checkbox" ${cat.is_active ? "checked" : ""} />
-             启用（停用后不再出现在记账页，历史账单不受影响）
+             <span>启用此分类（停用后不在记账页展示，历史账单保留）</span>
            </label>`
         : ""
     }
     <div class="btn-row">
-      <button type="button" id="cat-save-btn" class="btn-primary" style="flex:1;">保存</button>
+      <button type="button" id="cat-save-btn" class="btn-primary" style="flex:1;">保存分类</button>
       <button type="button" id="cat-cancel-btn" class="btn-outline">取消</button>
     </div>
   `);
@@ -1327,11 +1478,11 @@ $("reclassify-btn").onclick = guarded(async () => {
   const btn = $("reclassify-btn");
   const label = btn.textContent;
   btn.disabled = true;
-  btn.textContent = "AI 正在逐笔查看，约需一两分钟…";
+  btn.textContent = "AI 正在逐笔检查，约需一两分钟…";
   try {
     const res = await api("/api/v1/categories/reclassify", { method: "POST", json: {} });
     if (!res.changes.length) {
-      showToast(`看过 ${res.scanned_count} 笔，没有需要调整的`);
+      showToast(`已检查 ${res.scanned_count} 笔，无需调整`);
     } else {
       openReclassifyModal(res);
     }
@@ -1344,7 +1495,7 @@ $("reclassify-btn").onclick = guarded(async () => {
 /** AI 只提建议，勾选确认后才真正改分类，改完还能一键撤销。 */
 function openReclassifyModal(res) {
   openModal(`
-    <h3>建议调整 ${res.changes.length} 笔（共看过 ${res.scanned_count} 笔）</h3>
+    <h3>建议调整 ${res.changes.length} 笔（共检查 ${res.scanned_count} 笔）</h3>
     <div class="reclass-list">
       ${res.changes
         .map(

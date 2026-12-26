@@ -26,7 +26,8 @@ jizhang/
 │   └── main.py                 # Starlette ASGI 应用工厂、全部 /api/v1/* 路由处理器与静态 Web 资源挂载
 ├── web/                        # 移动端全屏 WebApp 前端（原生 ES Modules，无打包构建步骤）
 │   ├── index.html              # 单页应用骨架（配对页 + 记账/流水/统计/设置 4 个 Tab 页 + 通用底部弹窗）
-│   ├── styles.css              # iOS 安全区适配、防双击缩放数字盘样式、响应式卡片布局
+│   ├── styles.css              # 暖曜石手账视觉系统、iOS 安全区适配、立体计算器按键与毛玻璃导航样式
+│   ├── icons.js                # 定制线性 SVG 矢量图标库与 10 大分类专属柔和色彩映射
 │   ├── compress.js             # 浏览器端 Canvas 图片等比压缩模块（大图压至 <=1600px JPEG，长截图切片）
 │   ├── app.js                  # 前端交互主逻辑（配对、加减法计算器、收件箱上传轮询、待核对裁决、统计钻取、设置）
 │   └── manifest.json           # PWA / 主屏幕独立全屏窗口配置（图标由 scripts/generate_icons.py 生成）
@@ -213,7 +214,7 @@ jizhang/
 6. **不绑定厂商守则**：模型与外部助理都是可选、可替换的。代码、数据库、页面里不要出现某家模型或某个助理的专属判断；新增接口差异优先用“被拒绝就降级重试”处理，确需新协议时在 `_call_model` 增加一种 `protocol`。任何依赖 AI 的功能都要先看 `settings.recognizer`，在 `none` 时收起入口。
 7. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例：
    ```bash
-   node --check web/compress.js && node --check web/app.js
+   node --input-type=module --check < web/icons.js && node --input-type=module --check < web/compress.js && node --input-type=module --check < web/app.js
    .venv/bin/python tests/test_e2e.py
    .venv/bin/python tests/test_business_rules.py
    .venv/bin/python tests/test_ai_setup.py

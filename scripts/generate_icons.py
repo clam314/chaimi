@@ -8,13 +8,33 @@ from pathlib import Path
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
-def _make_png(width: int, height: int, pixel_fn) -> bytes:
+def _make_png_aa(width: int, height: int, sample_fn, samples: int = 3) -> bytes:
+    """3x3 超采样抗锯齿 PNG 渲染器，确保 iOS 桌面图标边缘平滑锐利。"""
     raw_rows = bytearray()
+    inv_s2 = 1.0 / (samples * samples)
+    offsets = [(i + 0.5) / samples for i in range(samples)]
+
     for y in range(height):
-        raw_rows.append(0)  # Filter type 0 (None)
+        raw_rows.append(0)
         for x in range(width):
-            r, g, b, a = pixel_fn(x, y, width, height)
-            raw_rows.extend((r, g, b, a))
+            sr = sg = sb = sa = 0.0
+            for oy in offsets:
+                ny = (y + oy) / height
+                for ox in offsets:
+                    nx = (x + ox) / width
+                    r, g, b, a = sample_fn(nx, ny)
+                    sr += r
+                    sg += g
+                    sb += b
+                    sa += a
+            raw_rows.extend(
+                (
+                    int(sr * inv_s2 + 0.5),
+                    int(sg * inv_s2 + 0.5),
+                    int(sb * inv_s2 + 0.5),
+                    int(sa * inv_s2 + 0.5),
+                )
+            )
 
     def chunk(tag: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
@@ -25,57 +45,59 @@ def _make_png(width: int, height: int, pixel_fn) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
-def _icon_pixel(x: int, y: int, w: int, h: int) -> tuple[int, int, int, int]:
-    nx = (x + 0.5) / w
-    ny = (y + 0.5) / h
+def _dist_seg(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    vx, vy = bx - ax, by - ay
+    wx, wy = px - ax, py - ay
+    c1 = vx * wx + vy * wy
+    if c1 <= 0:
+        return math.hypot(px - ax, py - ay)
+    c2 = vx * vx + vy * vy
+    if c2 <= c1:
+        return math.hypot(px - bx, py - by)
+    t = c1 / c2
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
 
-    # Warm emerald gradient background (#0F766E -> #064E3B)
-    t = 0.6 * ny + 0.4 * nx
-    bg_r = int(16 * (1 - t) + 7 * t)
-    bg_g = int(130 * (1 - t) + 84 * t)
-    bg_b = int(112 * (1 - t) + 68 * t)
 
-    # Rounded card inner motif (cream ledger card + warm gold coin accent)
-    cx, cy = abs(nx - 0.5), abs(ny - 0.5)
-    # Ledger card bounds [0.22..0.78, 0.18..0.82] with rounded corner r=0.08
-    in_card = False
-    card_hw, card_hh, rad = 0.27, 0.31, 0.07
-    dx = max(cx - (card_hw - rad), 0.0)
-    dy = max(cy - (card_hh - rad), 0.0)
-    dist = math.hypot(dx, dy)
-    if dist <= rad:
-        in_card = True
+def _icon_sample(nx: float, ny: float) -> tuple[int, int, int, int]:
+    # 暖曜石底色 + 右上角琥珀暖光晕 (#1C1917 -> #2C2520)
+    glow = max(0.0, 1.0 - math.hypot(nx - 0.82, ny - 0.14) * 1.35)
+    t = 0.55 * ny + 0.45 * nx
+    bg_r = int(28 * (1 - t) + 42 * t + 52 * (glow ** 1.8))
+    bg_g = int(25 * (1 - t) + 35 * t + 26 * (glow ** 1.8))
+    bg_b = int(23 * (1 - t) + 31 * t + 12 * (glow ** 1.8))
 
-    if in_card:
-        # Gold coin badge near top center of card
-        coin_d = math.hypot(nx - 0.5, ny - 0.37)
-        if coin_d <= 0.115:
-            # ¥ symbol cutout inside gold circle
-            in_y_top = abs(ny - 0.345) < 0.045 and abs( abs(nx - 0.5) - (0.375 - ny) * 0.75 ) < 0.014 and ny < 0.375
-            in_y_stem = abs(nx - 0.5) < 0.013 and 0.365 <= ny <= 0.435
-            in_y_bar1 = abs(ny - 0.388) < 0.010 and abs(nx - 0.5) < 0.042
-            in_y_bar2 = abs(ny - 0.412) < 0.010 and abs(nx - 0.5) < 0.042
-            if in_y_top or in_y_stem or in_y_bar1 or in_y_bar2:
-                return (255, 251, 235, 255)
-            return (245, 158, 11, 255)
+    # 中心暖琥珀金圆章 (r = 0.23, center = (0.5, 0.42))
+    coin_d = math.hypot(nx - 0.5, ny - 0.41)
+    if coin_d <= 0.225:
+        # 白色 ¥ 矢量线段
+        d_v1 = _dist_seg(nx, ny, 0.425, 0.315, 0.50, 0.405)
+        d_v2 = _dist_seg(nx, ny, 0.575, 0.315, 0.50, 0.405)
+        d_stem = _dist_seg(nx, ny, 0.50, 0.395, 0.50, 0.515)
+        d_b1 = _dist_seg(nx, ny, 0.435, 0.432, 0.565, 0.432)
+        d_b2 = _dist_seg(nx, ny, 0.435, 0.474, 0.565, 0.474)
+        if min(d_v1, d_v2, d_stem, d_b1, d_b2) <= 0.021:
+            return (255, 250, 244, 255)
+        ct = (ny - 0.18) / 0.46
+        cr = int(232 * (1 - ct) + 204 * ct)
+        cg = int(130 * (1 - ct) + 92 * ct)
+        cb = int(62 * (1 - ct) + 24 * ct)
+        return (cr, cg, cb, 255)
 
-        # Two clean ledger lines below coin
-        if 0.55 <= ny <= 0.585 and abs(nx - 0.5) <= 0.16:
-            return (15, 118, 110, 210)
-        if 0.64 <= ny <= 0.675 and -0.16 <= (nx - 0.5) <= 0.08:
-            return (15, 118, 110, 145)
+    # 底部两条圆角账本摘要线
+    if _dist_seg(nx, ny, 0.31, 0.72, 0.69, 0.72) <= 0.024:
+        return (246, 244, 239, 215)
+    if _dist_seg(nx, ny, 0.37, 0.81, 0.63, 0.81) <= 0.022:
+        return (246, 244, 239, 130)
 
-        return (250, 250, 247, 255)
-
-    return (bg_r, bg_g, bg_b, 255)
+    return (min(255, bg_r), min(255, bg_g), min(255, bg_b), 255)
 
 
 def main() -> None:
     WEB_DIR.mkdir(parents=True, exist_ok=True)
-    (WEB_DIR / "apple-touch-icon.png").write_bytes(_make_png(180, 180, _icon_pixel))
-    (WEB_DIR / "icon-192.png").write_bytes(_make_png(192, 192, _icon_pixel))
-    (WEB_DIR / "icon-512.png").write_bytes(_make_png(512, 512, _icon_pixel))
-    print("Generated iOS & PWA PNG icons in", WEB_DIR)
+    (WEB_DIR / "apple-touch-icon.png").write_bytes(_make_png_aa(180, 180, _icon_sample, samples=3))
+    (WEB_DIR / "icon-192.png").write_bytes(_make_png_aa(192, 192, _icon_sample, samples=3))
+    (WEB_DIR / "icon-512.png").write_bytes(_make_png_aa(512, 512, _icon_sample, samples=2))
+    print("Generated anti-aliased iOS & PWA PNG icons in", WEB_DIR)
 
 
 if __name__ == "__main__":

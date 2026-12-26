@@ -6,25 +6,35 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <meta name="apple-mobile-web-app-title" content="家里记账" />
-  <meta name="theme-color" content="#F6F6F3" />
+  <meta name="apple-mobile-web-app-title" content="柴米记账" />
+  <meta name="theme-color" content="#F6F4EF" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/png" href="/icon-192.png" />
-  <title>家里小账本</title>
+  <title>柴米 · 家里小账本</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <!-- 首次配对页 -->
   <div id="pair-screen" class="pair-screen hidden">
     <div class="pair-card">
-      <div class="pair-logo">📒</div>
-      <h1>家里小账本</h1>
+      <div class="pair-brand-mark">
+        <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
+          <rect width="48" height="48" rx="15" fill="#1C1917" />
+          <circle cx="24" cy="19.5" r="8" fill="#E07A38" />
+          <path d="M21.2 16.2 24 19.4l2.8-3.2M24 19.4v5.2M21.3 20.8h5.4M21.3 23h5.4" stroke="#FFF9F2" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M15 32.5h18M18 37h12" stroke="#F5F3EE" stroke-opacity="0.5" stroke-width="2.2" stroke-linecap="round" />
+        </svg>
+      </div>
+      <div class="pair-eyebrow">CHAIMI LEDGER</div>
+      <h1>柴米 · 家里小账本</h1>
       <p class="pair-sub">选择你的身份并输入家庭口令，本机长期免登录</p>
       <div id="pair-members" class="pair-members"></div>
-      <input id="pair-code-input" type="password" inputmode="numeric" placeholder="输入家庭配对码" autocomplete="off" />
-      <button id="pair-submit-btn" class="btn-primary full-width">进入账本</button>
-      <button id="pair-cancel-btn" type="button" class="btn-outline full-width mt-12 hidden">返回</button>
+      <div class="pair-input-wrap">
+        <input id="pair-code-input" type="password" inputmode="numeric" placeholder="输入家庭配对口令" autocomplete="off" />
+      </div>
+      <button id="pair-submit-btn" type="button" class="btn-primary full-width">进入账本</button>
+      <button id="pair-cancel-btn" type="button" class="btn-ghost full-width mt-8 hidden">返回账本</button>
       <div id="pair-error" class="form-error"></div>
     </div>
   </div>
@@ -34,59 +44,103 @@
     <!-- Tab 1: 记账首屏 -->
     <section id="tab-record" class="tab-page active">
       <div class="record-layout">
-        <!-- 顶部：随手丢截图 / 一句话收件箱 -->
-        <div id="inbox-drop-bar" class="inbox-drop-bar hidden">
-          <label class="upload-pill" for="inbox-file-input">
-            <span>📷 传截图</span>
+        <!-- 顶部：低调内敛的 AI 快记与识图栏 -->
+        <div id="inbox-drop-bar" class="ai-bar hidden">
+          <form id="quick-text-form" class="ai-bar-form">
+            <svg class="ai-bar-spark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3.5l1.7 4.6 4.6 1.7-4.6 1.7L12 16.1l-1.7-4.6-4.6-1.7 4.6-1.7L12 3.5Z" />
+              <path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8Z" />
+            </svg>
+            <input id="quick-text-input" type="text" placeholder="AI 快记：如 插排 89，停车 10" autocomplete="off" />
+            <button type="submit" id="quick-send-btn" class="ai-send-chip" aria-label="发送快记">发送</button>
+          </form>
+          <label class="ai-cam-chip" for="inbox-file-input" title="上传账单或订单截图">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14.5 4h-5L7.5 6.5H4.8A2.3 2.3 0 0 0 2.5 8.8v8.9A2.3 2.3 0 0 0 4.8 20h14.4a2.3 2.3 0 0 0 2.3-2.3V8.8a2.3 2.3 0 0 0-2.3-2.3h-2.7L14.5 4Z" />
+              <circle cx="12" cy="13" r="3.3" />
+            </svg>
+            <span>识图</span>
             <input id="inbox-file-input" type="file" accept="image/*" multiple class="sr-only" />
           </label>
-          <form id="quick-text-form" class="quick-text-form">
-            <input id="quick-text-input" type="text" placeholder="或丢一句话：如 插排 89" autocomplete="off" />
-            <button type="submit" class="quick-send-btn">识别</button>
-          </form>
         </div>
 
-        <!-- 中部：10 大分类网格 -->
-        <div id="record-cat-grid" class="cat-grid"></div>
-
-        <!-- 快捷备注词胶囊 + 手填备注/日期 -->
-        <div class="note-and-amount-panel">
-          <div id="quick-tags-bar" class="quick-tags-bar"></div>
-          <div class="manual-meta-row">
-            <input id="manual-note-input" type="text" placeholder="备注（选填，点上方词秒填）" autocomplete="off" />
-            <input id="manual-date-input" type="date" class="date-mini-input" />
+        <!-- 金额主视觉区 -->
+        <div class="amount-hero-bar">
+          <div class="amount-meta-col">
+            <div id="selected-cat-badge" class="selected-cat-pill">日常吃喝</div>
+            <div class="meta-pills-row">
+              <label class="date-capsule" id="date-capsule-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3.5" y="5" width="17" height="15.5" rx="3.2" />
+                  <path d="M8 3.2v3.3M16 3.2v3.3M3.5 9.8h17" />
+                </svg>
+                <span id="date-display-text">今天</span>
+                <input id="manual-date-input" type="date" class="date-native-overlay" />
+              </label>
+              <span id="record-actor-chip" class="actor-mini-chip"></span>
+            </div>
           </div>
-          <div class="amount-display-row">
-            <span id="selected-cat-badge" class="selected-cat-badge">🍚 日常吃喝</span>
-            <div class="amount-box">
-              <span id="calc-expr-hint" class="calc-expr-hint"></span>
+          <div class="amount-num-col">
+            <div id="calc-expr-hint" class="calc-expr-hint"></div>
+            <div class="amount-hero-num">
               <span class="yen-sign">¥</span>
-              <span id="calc-amount-text" class="calc-amount-text">0</span>
+              <span id="calc-amount-text" class="calc-amount-text is-zero">0</span>
+              <button type="button" id="amount-clear-btn" class="amount-clear-btn hidden" aria-label="清零">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <path d="M6 6l8 8M14 6l-8 8" />
+                </svg>
+              </button>
             </div>
           </div>
         </div>
 
-        <!-- 底部：大按钮数字计算器键盘 -->
-        <div id="keypad" class="keypad">
-          <button type="button" data-key="7" class="key-btn">7</button>
-          <button type="button" data-key="8" class="key-btn">8</button>
-          <button type="button" data-key="9" class="key-btn">9</button>
-          <button type="button" data-key="BACK" class="key-btn key-fn">⌫</button>
+        <!-- 中部：纯净极简 10 分类白卡 -->
+        <div class="cat-panel-card">
+          <div id="record-cat-grid" class="cat-grid"></div>
+        </div>
 
-          <button type="button" data-key="4" class="key-btn">4</button>
-          <button type="button" data-key="5" class="key-btn">5</button>
-          <button type="button" data-key="6" class="key-btn">6</button>
-          <button type="button" data-key="+" class="key-btn key-fn">+</button>
+        <!-- 底部：一体化备注与精密数字键盘操控台 -->
+        <div class="console-dock-card">
+          <div class="note-strip">
+            <div id="quick-tags-bar" class="quick-tags-bar"></div>
+            <div class="note-input-row">
+              <svg class="note-pen-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z" />
+              </svg>
+              <input id="manual-note-input" type="text" placeholder="添加备注（选填）" autocomplete="off" />
+            </div>
+          </div>
 
-          <button type="button" data-key="1" class="key-btn">1</button>
-          <button type="button" data-key="2" class="key-btn">2</button>
-          <button type="button" data-key="3" class="key-btn">3</button>
-          <button type="button" data-key="-" class="key-btn key-fn">−</button>
+          <div id="keypad" class="keypad">
+            <button type="button" data-key="7" class="key-btn">7</button>
+            <button type="button" data-key="8" class="key-btn">8</button>
+            <button type="button" data-key="9" class="key-btn">9</button>
+            <button type="button" data-key="+" class="key-btn key-fn key-op">+</button>
 
-          <button type="button" data-key="." class="key-btn">.</button>
-          <button type="button" data-key="0" class="key-btn">0</button>
-          <button type="button" data-key="CLEAR" class="key-btn key-fn">清零</button>
-          <button type="button" data-key="SUBMIT" id="key-submit-btn" class="key-btn key-submit">记一笔</button>
+            <button type="button" data-key="4" class="key-btn">4</button>
+            <button type="button" data-key="5" class="key-btn">5</button>
+            <button type="button" data-key="6" class="key-btn">6</button>
+            <button type="button" data-key="-" class="key-btn key-fn key-op">−</button>
+
+            <button type="button" data-key="1" class="key-btn">1</button>
+            <button type="button" data-key="2" class="key-btn">2</button>
+            <button type="button" data-key="3" class="key-btn">3</button>
+            <button type="button" data-key="SUBMIT" id="key-submit-btn" class="key-btn key-submit">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" class="submit-check-svg">
+                <path d="M5 12.5l4.5 4.5L19 7.5" />
+              </svg>
+              <span>入账</span>
+            </button>
+
+            <button type="button" data-key="." class="key-btn">.</button>
+            <button type="button" data-key="0" class="key-btn">0</button>
+            <button type="button" data-key="BACK" class="key-btn" aria-label="退格">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="key-svg">
+                <path d="M20 6H9.2a2 2 0 0 0-1.5.7L3.3 12l4.4 5.3a2 2 0 0 0 1.5.7H20a1.8 1.8 0 0 0 1.8-1.8V7.8A1.8 1.8 0 0 0 20 6Z" />
+                <path d="m15.5 9.8-4.4 4.4M11.1 9.8l4.4 4.4" />
+              </svg>
+            </button>
+          </div>
         </div>
       </div>
     </section>
@@ -94,28 +148,42 @@
     <!-- Tab 2: 流水与待核对 -->
     <section id="tab-list" class="tab-page">
       <div class="page-scroll">
+        <header class="page-header">
+          <div>
+            <h2>账单流水</h2>
+            <p class="page-subtitle">家庭共同日常开支记录</p>
+          </div>
+          <span id="filter-summary-pill" class="summary-pill">0 笔</span>
+        </header>
+
         <!-- 收件箱排队/异常状态条 -->
         <div id="inbox-status-card" class="banner-card banner-info hidden"></div>
 
         <!-- 待核对折叠横幅 -->
-        <div id="review-banner-wrap" class="hidden">
+        <div id="review-banner-wrap" class="review-wrap hidden">
           <button id="review-toggle-btn" type="button" class="banner-card banner-warn full-width">
-            <span id="review-banner-title">📋 有 0 笔账单待顺手核对</span>
-            <span id="review-chevron">展开 ▾</span>
+            <span class="banner-left">
+              <span class="warn-dot"></span>
+              <span id="review-banner-title">有 0 笔账单待顺手核对</span>
+            </span>
+            <span id="review-chevron" class="banner-chevron">展开</span>
           </button>
           <div id="review-list-container" class="review-list hidden"></div>
         </div>
 
-        <!-- 筛选搜索栏 -->
-        <div class="filter-bar">
+        <!-- 筛选搜索舱 -->
+        <div class="filter-card">
           <div class="filter-row">
-            <select id="filter-month" class="filter-select"></select>
-            <select id="filter-user" class="filter-select"></select>
-            <select id="filter-category" class="filter-select"></select>
+            <select id="filter-month" class="pill-select"></select>
+            <select id="filter-user" class="pill-select"></select>
+            <select id="filter-category" class="pill-select"></select>
           </div>
-          <div class="filter-search-row">
-            <input id="filter-keyword" type="search" placeholder="搜备注 / 商户（如 山姆、停车、奶粉）" />
-            <span id="filter-summary-pill" class="summary-pill">0 笔</span>
+          <div class="search-capsule">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="6.8" />
+              <path d="m20 20-3.9-3.9" />
+            </svg>
+            <input id="filter-keyword" type="search" placeholder="搜索备注或商户，如 山姆、停车、奶粉…" />
           </div>
         </div>
 
@@ -127,27 +195,32 @@
     <!-- Tab 3: 统计看板 -->
     <section id="tab-stats" class="tab-page">
       <div class="page-scroll">
-        <div class="stats-period-bar">
+        <div class="stats-topbar">
           <div class="seg-control">
-            <button type="button" id="mode-month-btn" class="seg-btn active">按月</button>
-            <button type="button" id="mode-year-btn" class="seg-btn">按年</button>
+            <button type="button" id="mode-month-btn" class="seg-btn active">月度</button>
+            <button type="button" id="mode-year-btn" class="seg-btn">年度</button>
           </div>
-          <select id="stats-period-select" class="period-select"></select>
+          <select id="stats-period-select" class="pill-select period-pill"></select>
         </div>
 
         <div id="stats-hero-card" class="stats-hero-card"></div>
 
         <div class="section-card">
           <div class="section-header">
-            <h3>分类支出占比</h3>
-            <span class="hint-text">点击分类展开具体明细</span>
+            <div>
+              <h3>分类构成</h3>
+              <p class="hint-text">轻点任意分类展开类内明细</p>
+            </div>
           </div>
           <div id="stats-category-list" class="stats-cat-list"></div>
         </div>
 
         <div class="section-card">
           <div class="section-header">
-            <h3>大额单笔 Top 10</h3>
+            <div>
+              <h3>大额支出排行</h3>
+              <p class="hint-text">本期单笔金额最高的前 10 项</p>
+            </div>
           </div>
           <div id="stats-top-expenses" class="top-exp-list"></div>
         </div>
@@ -157,82 +230,124 @@
     <!-- Tab 4: 设置 -->
     <section id="tab-settings" class="tab-page">
       <div class="page-scroll">
-        <div class="section-card">
-          <div class="section-header">
-            <h3>当前手机身份</h3>
+        <header class="page-header">
+          <div>
+            <h2>偏好与管理</h2>
+            <p class="page-subtitle">身份、自动归类记忆与分类设置</p>
           </div>
+        </header>
+
+        <div class="section-card identity-card">
           <div class="identity-row">
-            <div>
-              <strong id="current-actor-name">-</strong>
-              <p class="hint-text">记账与上传截图默认记在该成员名下</p>
+            <div class="identity-info">
+              <div id="current-actor-avatar" class="member-avatar">A</div>
+              <div>
+                <div class="identity-label">当前记账身份</div>
+                <strong id="current-actor-name" class="identity-name">-</strong>
+              </div>
             </div>
-            <button type="button" id="switch-user-btn" class="btn-outline">切换身份</button>
+            <button type="button" id="switch-user-btn" class="btn-outline">切换成员</button>
           </div>
         </div>
 
         <div class="section-card">
           <div class="section-header">
-            <h3>商户与收款人记忆表</h3>
-            <button type="button" id="add-rule-open-btn" class="btn-mini">+ 新增规则</button>
+            <div>
+              <h3>商户与收款人记忆</h3>
+              <p class="hint-text">命中关键词自动归入对应分类，无需重复确认</p>
+            </div>
+            <button type="button" id="add-rule-open-btn" class="btn-pill-action">+ 新增</button>
           </div>
-          <p class="hint-text mb-8">命中关键词的账单直接按此规则自动归类，不再询问</p>
           <div id="rules-list" class="rules-list"></div>
         </div>
 
         <div class="section-card">
           <div class="section-header">
-            <h3>分类与快捷词管理</h3>
-            <button type="button" id="add-cat-open-btn" class="btn-mini">+ 新增分类</button>
+            <div>
+              <h3>分类与快捷标签</h3>
+              <p class="hint-text">管理记账分类、手填胶囊词与 AI 判定边界</p>
+            </div>
+            <button type="button" id="add-cat-open-btn" class="btn-pill-action">+ 新增</button>
           </div>
           <div id="settings-cat-list" class="settings-cat-list"></div>
-          <div id="reclassify-wrap" class="mt-12 hidden">
-            <button type="button" id="reclassify-btn" class="btn-outline full-width">✨ 让 AI 按最新分类检查历史账单（先预览再改）</button>
+          <div id="reclassify-wrap" class="mt-14 hidden">
+            <button type="button" id="reclassify-btn" class="btn-soft-accent full-width">
+              让 AI 按最新分类复查历史账单（先预览后修改）
+            </button>
           </div>
         </div>
 
         <div class="section-card">
           <div class="section-header">
-            <h3>AI 接入情况</h3>
+            <div>
+              <h3>AI 识别与外部助理</h3>
+              <p class="hint-text">当前服务端模型与外部助理连通状态</p>
+            </div>
           </div>
           <div id="ai-status-list" class="rules-list"></div>
         </div>
 
         <div class="section-card">
           <div class="section-header">
-            <h3>数据备份与导出</h3>
+            <div>
+              <h3>数据导出</h3>
+              <p class="hint-text">导出标准 UTF-8 CSV 表格供本地存档或分析</p>
+            </div>
           </div>
-          <div class="btn-row">
-            <button type="button" id="export-csv-btn" class="btn-outline">导出全部账单 CSV</button>
-          </div>
+          <button type="button" id="export-csv-btn" class="btn-outline full-width icon-inline-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 4v11m0 0-4-4m4 4 4-4M4.5 18.5h15" />
+            </svg>
+            <span>导出全部账单 CSV</span>
+          </button>
         </div>
       </div>
     </section>
 
-    <!-- 底部导航栏 -->
+    <!-- 底部毛玻璃导航栏 -->
     <nav class="tab-bar">
       <button type="button" data-tab="tab-record" class="tab-btn active">
-        <span class="tab-icon">✍️</span>
-        <span class="tab-label">记账</span>
+        <span class="tab-pill">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5.5v13M5.5 12h13" />
+          </svg>
+        </span>
+        <span class="tab-label">记一笔</span>
       </button>
       <button type="button" data-tab="tab-list" class="tab-btn">
-        <span class="tab-icon-wrap">
-          <span class="tab-icon">📋</span>
+        <span class="tab-pill">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 7h11M8 12h11M8 17h7" />
+            <circle cx="4.5" cy="7" r="1.1" fill="currentColor" stroke="none" />
+            <circle cx="4.5" cy="12" r="1.1" fill="currentColor" stroke="none" />
+            <circle cx="4.5" cy="17" r="1.1" fill="currentColor" stroke="none" />
+          </svg>
           <span id="nav-review-dot" class="nav-badge hidden">0</span>
         </span>
         <span class="tab-label">流水</span>
       </button>
       <button type="button" data-tab="tab-stats" class="tab-btn">
-        <span class="tab-icon">📊</span>
+        <span class="tab-pill">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 19v-7M12 19V5M18 19v-10" />
+          </svg>
+        </span>
         <span class="tab-label">统计</span>
       </button>
       <button type="button" data-tab="tab-settings" class="tab-btn">
-        <span class="tab-icon">⚙️</span>
+        <span class="tab-pill">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 7.5h9.5M17.5 7.5H20M4 16.5h3.5M11.5 16.5H20" />
+            <circle cx="15.5" cy="7.5" r="2.2" />
+            <circle cx="9.5" cy="16.5" r="2.2" />
+          </svg>
+        </span>
         <span class="tab-label">设置</span>
       </button>
     </nav>
   </div>
 
-  <!-- 通用弹窗遮罩 -->
+  <!-- 通用底部抽屉弹窗 -->
   <div id="modal-backdrop" class="modal-backdrop hidden">
     <div id="modal-sheet" class="modal-sheet"></div>
   </div>

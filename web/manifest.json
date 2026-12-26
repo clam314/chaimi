@@ -1,12 +1,12 @@
 {
-  "name": "家里小账本",
-  "short_name": "记账",
+  "name": "柴米 · 家里小账本",
+  "short_name": "柴米记账",
   "description": "家庭共同支出随手记与 AI 账单收件箱",
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#F6F6F3",
-  "theme_color": "#0F766E",
+  "background_color": "#F6F4EF",
+  "theme_color": "#F6F4EF",
   "icons": [
     {
       "src": "/icon-192.png",
