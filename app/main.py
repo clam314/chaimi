@@ -5,11 +5,14 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import mimetypes
+import re
 import tempfile
+import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -22,27 +25,63 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from app.ai import AIUnavailableError, ParsedBillItem, reclassify_expenses_with_ai
+from app.ai import (
+    AIUnavailableError,
+    build_extraction_prompt,
+    default_category_name,
+    normalize_parsed_items,
+    reclassify_expenses_with_ai,
+)
 from app.auth import COOKIE_NAME, Actor, create_user_session, resolve_actor
 from app.config import Settings, get_settings
 from app.db import CST, Database, now_cst_str
-from app.pipeline import InboxProcessor, ingest_parsed_items
+from app.ledger import (
+    EXPENSE_SELECT,
+    VALID_SOURCES,
+    LedgerError,
+    amount_from_body,
+    delete_expense,
+    find_same_day_same_amount,
+    get_expense,
+    learn_rule_from_expense,
+    merge_expense,
+    normalize_occurred_at,
+    restore_expense,
+    save_merchant_rule,
+    yuan_to_cents,
+)
+from app.pipeline import EMPTY_SUMMARY, InboxProcessor, add_summary, ingest_parsed_items
+
+logger = logging.getLogger("jizhang")
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+MAX_UPLOAD_FILES = 60
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 
 
 def _yuan(cents: int | None) -> float:
     return round((cents or 0) / 100.0, 2)
 
 
-def _to_cents(val: Any) -> int:
+def _source_text(val: Any) -> str:
+    """账单来源。旧版接口把助理来源写作 muse，已接入的助理可能还在传，等同 assistant。"""
+    text = str(val or "").strip()
+    return "assistant" if text == "muse" else text
+
+
+def _as_int(val: Any, label: str) -> int:
     try:
-        c = int(round(float(val) * 100))
+        return int(val)
     except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail=f"无效金额: {val}")
-    if c <= 0:
-        raise HTTPException(status_code=400, detail="金额必须大于 0")
-    return c
+        raise HTTPException(status_code=400, detail=f"{label} 必须是整数")
+
+
+def _period_param(raw: str, default: str = "") -> str:
+    """校验 YYYY 或 YYYY-MM。"""
+    period = raw.strip() or default
+    if period and not re.fullmatch(r"\d{4}(-(0[1-9]|1[0-2]))?", period):
+        raise HTTPException(status_code=400, detail="月份格式应为 YYYY-MM 或 YYYY")
+    return period
 
 
 def _require_actor(request: Request) -> Actor:
@@ -56,14 +95,19 @@ def _require_actor(request: Request) -> Actor:
 
 async def _json_body(request: Request) -> dict[str, Any]:
     try:
-        return await request.json()
+        body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="请求体不是合法的 JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
+    return body
 
 
 def _resolve_category_id(conn: Any, category_id: Any = None, category_name: Any = None) -> int:
     if category_id is not None and str(category_id).strip() != "":
-        row = conn.execute("SELECT id FROM categories WHERE id = ?", (int(category_id),)).fetchone()
+        row = conn.execute(
+            "SELECT id FROM categories WHERE id = ?", (_as_int(category_id, "category_id"),)
+        ).fetchone()
         if row:
             return row["id"]
     if category_name:
@@ -73,8 +117,11 @@ def _resolve_category_id(conn: Any, category_id: Any = None, category_name: Any 
             return row["id"]
         # Fuzzy contains fallback for voice input (e.g. "吃喝" -> "日常吃喝", "交通" -> "车与交通")
         row = conn.execute(
-            "SELECT id FROM categories WHERE name LIKE ? ORDER BY sort_order ASC LIMIT 1",
-            (f"%{cname}%",),
+            """
+            SELECT id FROM categories WHERE instr(name, ?) > 0 AND is_active = 1
+            ORDER BY sort_order ASC LIMIT 1
+            """,
+            (cname,),
         ).fetchone()
         if row:
             return row["id"]
@@ -82,14 +129,19 @@ def _resolve_category_id(conn: Any, category_id: Any = None, category_name: Any 
 
 
 def _resolve_user_id(conn: Any, default_user_id: int, user_id: Any = None, user_name: Any = None) -> int:
+    """未指定成员时用当前身份；指定了却找不到必须报错，不能悄悄记到别人名下。"""
     if user_id is not None and str(user_id).strip() != "":
-        row = conn.execute("SELECT id FROM users WHERE id = ?", (int(user_id),)).fetchone()
-        if row:
-            return row["id"]
-    if user_name:
-        row = conn.execute("SELECT id FROM users WHERE name = ?", (str(user_name).strip(),)).fetchone()
-        if row:
-            return row["id"]
+        row = conn.execute("SELECT id FROM users WHERE id = ?", (_as_int(user_id, "user_id"),)).fetchone()
+        if not row:
+            raise HTTPException(status_code=400, detail=f"找不到家庭成员 ID: {user_id}")
+        return row["id"]
+    if user_name and str(user_name).strip():
+        name = str(user_name).strip()
+        row = conn.execute("SELECT id FROM users WHERE name = ?", (name,)).fetchone()
+        if not row:
+            members = "、".join(r["name"] for r in conn.execute("SELECT name FROM users ORDER BY id").fetchall())
+            raise HTTPException(status_code=400, detail=f"找不到家庭成员「{name}」，可选：{members}")
+        return row["id"]
     return default_user_id
 
 
@@ -115,6 +167,7 @@ def _serialize_expense(row: Any) -> dict[str, Any]:
         "image_url": f"/api/v1/uploads/{img}" if img else "",
         "status": d["status"],
         "needs_review": bool(d["needs_review"]),
+        "review_kind": d["review_kind"],
         "review_reason": d["review_reason"],
         "duplicate_of_id": d["duplicate_of_id"],
         "created_at": d["created_at"],
@@ -122,48 +175,76 @@ def _serialize_expense(row: Any) -> dict[str, Any]:
     }
 
 
-def _upsert_merchant_rule(
-    conn: Any, pattern: str, category_id: int, default_note: str = ""
-) -> int | None:
-    pat = (pattern or "").strip()
-    if not pat or pat in {"拼多多", "京东", "京东商城", "淘宝", "美团", "抖音", "微信转账", "二维码收款"}:
-        # 通用电商大平台不能一刀切绑定到单一分类，避免后续误伤
-        return None
-    existing = conn.execute(
-        "SELECT id FROM merchant_rules WHERE lower(pattern) = lower(?) AND min_amount_cents IS NULL AND max_amount_cents IS NULL",
-        (pat,),
-    ).fetchone()
-    now = now_cst_str()
-    if existing:
-        conn.execute(
-            "UPDATE merchant_rules SET category_id = ?, default_note = ? WHERE id = ?",
-            (category_id, default_note[:80], existing["id"]),
+def _collect_field_updates(conn: Any, existing: Any, body: dict[str, Any]) -> dict[str, Any]:
+    """从请求体收集账单字段修改，编辑 (PATCH) 与核对 (resolve) 共用。"""
+    updates: dict[str, Any] = {}
+    if "amount_yuan" in body or "amount_cents" in body:
+        updates["amount_cents"] = amount_from_body(body)
+    if "category_id" in body or "category_name" in body:
+        updates["category_id"] = _resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
+    if "user_id" in body or "user_name" in body:
+        updates["user_id"] = _resolve_user_id(
+            conn, existing["user_id"], body.get("user_id"), body.get("user_name")
         )
-        rule_id = existing["id"]
-    else:
-        cur = conn.execute(
-            """
-            INSERT INTO merchant_rules (match_type, pattern, category_id, default_note, created_at)
-            VALUES ('contains', ?, ?, ?, ?)
-            """,
-            (pat, category_id, default_note[:80], now),
-        )
-        rule_id = cur.lastrowid
+    if "occurred_at" in body:
+        updates["occurred_at"] = normalize_occurred_at(body["occurred_at"], existing["occurred_at"][11:])
+    if "merchant" in body:
+        updates["merchant"] = str(body["merchant"] or "").strip()[:100]
+    if "note" in body:
+        updates["note"] = str(body["note"] or "").strip()[:150]
+    return updates
 
-    # 顺手把队列中同商户的其他待核对已入账记录一并更新并消掉问号
-    conn.execute(
-        """
-        UPDATE expenses
-        SET category_id = ?,
-            note = CASE WHEN note = '' AND ? != '' THEN ? ELSE note END,
-            needs_review = 0,
-            review_reason = '',
-            updated_at = ?
-        WHERE status = 'active' AND needs_review = 1 AND lower(merchant) LIKE '%' || lower(?) || '%'
-        """,
-        (category_id, default_note[:80], default_note[:80], now, pat),
+
+def _write_expense(conn: Any, expense_id: int, updates: dict[str, Any]) -> None:
+    updates = {**updates, "updated_at": now_cst_str()}
+    cols = ", ".join(f"{k} = ?" for k in updates)
+    conn.execute(f"UPDATE expenses SET {cols} WHERE id = ?", [*updates.values(), expense_id])
+
+
+def _maybe_learn_rule(conn: Any, expense_id: int, body: dict[str, Any]) -> int | None:
+    if not body.get("save_merchant_rule"):
+        return None
+    exp = get_expense(conn, expense_id)
+    return learn_rule_from_expense(
+        conn,
+        merchant=exp["merchant"],
+        category_id=exp["category_id"],
+        default_note=exp["note"],
+        amount_cents=exp["amount_cents"],
+        pattern=str(body.get("rule_pattern") or ""),
     )
-    return rule_id
+
+
+class PairThrottle:
+    """
+    家庭口令防爆破。服务会暴露在公网，而口令往往只有几位数字：
+    连续错 5 次后开始锁定，每再错一次锁定时间翻倍，最长 6 小时；24 小时没有失败则清零。
+    """
+
+    FREE_ATTEMPTS = 5
+    MAX_LOCK_SECONDS = 6 * 3600
+    RESET_AFTER_SECONDS = 24 * 3600
+
+    def __init__(self) -> None:
+        self.failures = 0
+        self.last_failure = 0.0
+        self.locked_until = 0.0
+
+    def remaining_lock(self) -> int:
+        return max(0, int(self.locked_until - time.monotonic() + 0.999))
+
+    def record_failure(self) -> None:
+        now = time.monotonic()
+        if now - self.last_failure > self.RESET_AFTER_SECONDS:
+            self.failures = 0
+        self.failures += 1
+        self.last_failure = now
+        if self.failures >= self.FREE_ATTEMPTS:
+            self.locked_until = now + min(60 * 2 ** (self.failures - self.FREE_ATTEMPTS), self.MAX_LOCK_SECONDS)
+
+    def reset(self) -> None:
+        self.failures = 0
+        self.locked_until = 0.0
 
 
 # === Route Handlers ===
@@ -174,8 +255,7 @@ async def api_health(request: Request) -> JSONResponse:
     return JSONResponse(
         {
             "ok": True,
-            "gemini_configured": bool(settings.gemini_api_key),
-            "fallback_configured": bool(settings.fallback_api_key),
+            "recognizer": settings.recognizer,
         }
     )
 
@@ -195,8 +275,14 @@ async def api_auth_pair(request: Request) -> JSONResponse:
     user_name = str(body.get("user_name") or "").strip()
     device_label = str(body.get("device_label") or request.headers.get("User-Agent", ""))[:100]
 
-    if not settings.pair_code or not hmac.compare_digest(code, settings.pair_code):
+    throttle: PairThrottle = request.app.state.pair_throttle
+    wait = throttle.remaining_lock()
+    if wait:
+        raise HTTPException(status_code=429, detail=f"口令错误次数过多，请 {max(1, round(wait / 60))} 分钟后再试")
+    if not settings.pair_code or not hmac.compare_digest(code.encode(), settings.pair_code.encode()):
+        throttle.record_failure()
         raise HTTPException(status_code=403, detail="家庭配对口令不正确")
+    throttle.reset()
 
     with db.session() as conn:
         user = conn.execute("SELECT id, name FROM users WHERE name = ?", (user_name,)).fetchone()
@@ -209,7 +295,8 @@ async def api_auth_pair(request: Request) -> JSONResponse:
         key=COOKIE_NAME,
         value=token,
         max_age=400 * 86400,
-        httponly=False,
+        httponly=True,
+        secure=request.headers.get("X-Forwarded-Proto", request.url.scheme) == "https",
         samesite="lax",
         path="/",
     )
@@ -265,12 +352,37 @@ async def api_meta(request: Request) -> JSONResponse:
                 "review_queue_count": review_cnt,
                 "waiting_inbox_count": waiting_inbox_cnt,
             },
-            "ai_status": {
-                "gemini_configured": bool(settings.gemini_api_key),
-                "fallback_configured": bool(settings.fallback_api_key),
+            "ai": {
+                "recognizer": settings.recognizer,
+                "models": [{"role": m.role, "model": m.model, "host": m.host} for m in settings.ai_models],
+                "problems": settings.ai_problems,
+                "assistant": {"enabled": settings.assistant_enabled, "name": settings.assistant_name},
             },
         }
     )
+
+
+def _processed_image_hashes(db: Database, user_id: int) -> set[str]:
+    """
+    同一成员已处理过（或正在排队）的图片哈希，用于拦截重复上传。
+    识别失败、已放弃、或识别出 0 笔的图片不算，允许重新上传再试。
+    """
+    hashes: set[str] = set()
+    with db.session() as conn:
+        rows = conn.execute(
+            "SELECT status, parsed_count, files_json FROM inbox_jobs WHERE user_id = ? AND input_type = 'images'",
+            (user_id,),
+        ).fetchall()
+    for row in rows:
+        queued = row["status"] in ("pending", "processing", "waiting_retry")
+        for f in json.loads(row["files_json"] or "[]"):
+            if "item_count" in f:
+                handled = f["item_count"] > 0
+            else:  # 外部助理接管完成的、或旧版本留下的任务没有逐图计数
+                handled = row["status"] == "done" and row["parsed_count"] > 0
+            if f.get("sha256") and (queued or handled):
+                hashes.add(f["sha256"])
+    return hashes
 
 
 async def api_inbox_submit(request: Request) -> JSONResponse:
@@ -278,12 +390,16 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
     db: Database = request.app.state.db
     settings: Settings = request.app.state.settings
     processor: InboxProcessor = request.app.state.processor
+    if settings.recognizer == "none":
+        # 没有任何一方能识别，收下只会永远排队，必须当场说清楚
+        raise HTTPException(status_code=409, detail="还没接入 AI 模型或 AI 助理，不能识别截图和文字，请直接手动记账")
 
     ctype = request.headers.get("Content-Type", "")
     saved_files: list[dict[str, str]] = []
     skipped_dup_files: list[str] = []
     raw_text = ""
     wait_sync = False
+    request_id: str | None = None
     target_user_id = actor.user_id
 
     if "multipart/form-data" in ctype:
@@ -296,20 +412,13 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
                 target_user_id = _resolve_user_id(conn, actor.user_id, user_name=user_name)
 
         upload_items = form.getlist("files")
+        if len(upload_items) > MAX_UPLOAD_FILES:
+            raise HTTPException(status_code=400, detail=f"一次最多上传 {MAX_UPLOAD_FILES} 张，请分批上传")
         month_folder = datetime.now(CST).strftime("%Y-%m")
         target_dir = settings.uploads_dir / month_folder
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        # Gather existing image hashes for this user to block exact duplicate file re-uploads
-        existing_hashes: set[str] = set()
-        with db.session() as conn:
-            for jrow in conn.execute(
-                "SELECT files_json FROM inbox_jobs WHERE user_id = ? AND status != 'failed'",
-                (target_user_id,),
-            ).fetchall():
-                for fm in json.loads(jrow["files_json"] or "[]"):
-                    if fm.get("sha256"):
-                        existing_hashes.add(fm["sha256"])
+        existing_hashes = _processed_image_hashes(db, target_user_id)
 
         for up in upload_items:
             if not hasattr(up, "read"):
@@ -317,6 +426,8 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
             data = await up.read()
             if not data:
                 continue
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="单张图片不能超过 15MB")
             sha = hashlib.sha256(data).hexdigest()
             orig_name = getattr(up, "filename", "image.jpg") or "image.jpg"
             if sha in existing_hashes:
@@ -343,7 +454,16 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
         body = await _json_body(request)
         raw_text = str(body.get("text") or "").strip()
         wait_sync = bool(body.get("sync", False))
+        request_id = str(body.get("request_id") or "").strip()[:100] or None
         with db.session() as conn:
+            if request_id:
+                prior = conn.execute(
+                    "SELECT id, status FROM inbox_jobs WHERE request_id = ?", (request_id,)
+                ).fetchone()
+                if prior:
+                    return JSONResponse(
+                        {"job_id": prior["id"], "status": prior["status"], "message": "这句话已经收到过了"}
+                    )
             target_user_id = _resolve_user_id(
                 conn, actor.user_id, body.get("user_id"), body.get("user_name")
             )
@@ -365,14 +485,16 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
     with db.session() as conn:
         cur = conn.execute(
             """
-            INSERT INTO inbox_jobs (user_id, input_type, files_json, raw_text_input, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            INSERT INTO inbox_jobs
+                (user_id, input_type, files_json, raw_text_input, status, request_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)
             """,
             (
                 target_user_id,
                 input_type,
                 json.dumps(saved_files, ensure_ascii=False),
                 raw_text,
+                request_id,
                 now,
                 now,
             ),
@@ -383,14 +505,18 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
         result = await processor.process_job(job_id)
         return JSONResponse({"job_id": job_id, "skipped_files": skipped_dup_files, **result})
 
-    processor.trigger_job(job_id)
+    by_model = settings.recognizer == "model"
+    if by_model:
+        processor.trigger_job(job_id)
     return JSONResponse(
         {
             "job_id": job_id,
             "status": "queued",
             "saved_files_count": len(saved_files),
             "skipped_files": skipped_dup_files,
-            "message": "已收进收件箱，后台自动识别中",
+            "message": (
+                "已收进收件箱，后台自动识别中" if by_model else f"已收进收件箱，等{settings.assistant_name}识别后入账"
+            ),
         },
         status_code=202,
     )
@@ -408,8 +534,10 @@ def _serialize_inbox_job(row: Any) -> dict[str, Any]:
                 "orig_name": f.get("orig_name", ""),
                 "url": f"/api/v1/uploads/{f['rel_path']}",
                 "mime_type": f.get("mime_type", "image/jpeg"),
+                "file_index": i,
+                "done": bool(f.get("done")),
             }
-            for f in files
+            for i, f in enumerate(files)
             if f.get("rel_path")
         ],
         "raw_text_input": row["raw_text_input"],
@@ -418,6 +546,7 @@ def _serialize_inbox_job(row: Any) -> dict[str, Any]:
         "parsed_count": row["parsed_count"],
         "retry_count": row["retry_count"],
         "error_msg": row["error_msg"],
+        "summary": {**EMPTY_SUMMARY, **json.loads(row["result_json"] or "{}")},
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -432,7 +561,7 @@ async def api_inbox_recent(request: Request) -> JSONResponse:
             SELECT j.*, u.name AS user_name
             FROM inbox_jobs j
             JOIN users u ON u.id = j.user_id
-            ORDER BY CASE WHEN j.status IN ('pending', 'processing', 'waiting_retry') THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN j.status IN ('pending', 'processing', 'waiting_retry', 'failed') THEN 0 ELSE 1 END,
                      j.id DESC
             LIMIT 25
             """
@@ -441,91 +570,144 @@ async def api_inbox_recent(request: Request) -> JSONResponse:
 
 
 async def api_inbox_pending(request: Request) -> JSONResponse:
-    """供 Muse 在主备模型均断联时拉取滞留收件箱任务接管识别。"""
+    """
+    供外部助理拉取待识别的素材：没配模型时由它负责全部识别，配了模型时只在模型断联时接管。
+
+    每条任务附带与服务端模型完全相同的识别要求 (instructions)，因此换哪个助理、用什么模型，口径都一致。
+    """
     _require_actor(request)
     db: Database = request.app.state.db
+    settings: Settings = request.app.state.settings
     with db.session() as conn:
+        categories = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT name, ai_hint FROM categories WHERE is_active = 1 ORDER BY sort_order ASC"
+            ).fetchall()
+        ]
         rows = conn.execute(
             """
             SELECT j.*, u.name AS user_name
             FROM inbox_jobs j
             JOIN users u ON u.id = j.user_id
-            WHERE j.status IN ('pending', 'waiting_retry')
+            WHERE j.status IN ('pending', 'waiting_retry', 'failed')
             ORDER BY j.id ASC
             """
         ).fetchall()
-    return JSONResponse({"pending_jobs": [_serialize_inbox_job(r) for r in rows]})
+    jobs = []
+    for r in rows:
+        job = _serialize_inbox_job(r)
+        job["instructions"] = build_extraction_prompt(
+            reference_time=job["created_at"],
+            categories=categories,
+            couple_aliases=settings.couple_aliases,
+            extra_user_text=job["raw_text_input"],
+            has_image=bool(job["files"]),
+        )
+        jobs.append(job)
+    return JSONResponse({"recognizer": settings.recognizer, "pending_jobs": jobs})
 
 
 async def api_inbox_retry(request: Request) -> JSONResponse:
     _require_actor(request)
+    settings: Settings = request.app.state.settings
+    if settings.recognizer != "model":
+        raise HTTPException(status_code=409, detail="没有配置 AI 模型，无法由服务端重试")
     processor: InboxProcessor = request.app.state.processor
     job_id = int(request.path_params["job_id"])
     res = await processor.process_job(job_id)
+    if res["status"] == "not_found":
+        raise HTTPException(status_code=404, detail="收件箱任务不存在")
     return JSONResponse({"job_id": job_id, **res})
 
 
-async def api_inbox_complete_by_muse(request: Request) -> JSONResponse:
-    """当 Gemini 与备用模型都不可用时，允许 Muse 自行识图后将结构化结果回填完结该收件箱任务。"""
+async def api_inbox_discard(request: Request) -> JSONResponse:
+    """放弃一条识别不了的素材（如误传的照片），不再重试。已入账的部分不受影响。"""
+    _require_actor(request)
+    db: Database = request.app.state.db
+    job_id = int(request.path_params["job_id"])
+    with db.session() as conn:
+        cur = conn.execute(
+            """
+            UPDATE inbox_jobs SET status = 'discarded', error_msg = '', updated_at = ?
+            WHERE id = ? AND status IN ('pending', 'waiting_retry', 'failed')
+            """,
+            (now_cst_str(), job_id),
+        )
+        if not cur.rowcount:
+            raise HTTPException(status_code=409, detail="任务不存在、正在识别或已经完成")
+    return JSONResponse({"ok": True, "job_id": job_id, "status": "discarded"})
+
+
+async def api_inbox_complete(request: Request) -> JSONResponse:
+    """外部助理自行识图后，把结构化结果回填并完结该收件箱任务。"""
     _require_actor(request)
     db: Database = request.app.state.db
     settings: Settings = request.app.state.settings
     job_id = int(request.path_params["job_id"])
     body = await _json_body(request)
+    raw_items = body.get("items")
+    if not isinstance(raw_items, list):
+        raise HTTPException(status_code=400, detail="缺少 items 数组")
 
     with db.session() as conn:
         job = conn.execute("SELECT * FROM inbox_jobs WHERE id = ?", (job_id,)).fetchone()
         if not job:
             raise HTTPException(status_code=404, detail="收件箱任务不存在")
-        if job["status"] == "done":
+        if job["status"] in ("done", "discarded"):
             return JSONResponse({"job_id": job_id, "status": "already_done"})
-        valid_cats = {
-            r["name"] for r in conn.execute("SELECT name FROM categories WHERE is_active = 1").fetchall()
-        }
+        if job["status"] == "processing":
+            raise HTTPException(status_code=409, detail="该任务正在识别中，请稍后再试")
+        names = [
+            r["name"]
+            for r in conn.execute("SELECT name FROM categories WHERE is_active = 1 ORDER BY sort_order").fetchall()
+        ]
+        files = json.loads(job["files_json"] or "[]")
 
-    files = json.loads(job["files_json"] or "[]")
-    primary_rel = files[0]["rel_path"] if files and files[0].get("rel_path") else ""
-    default_cat = "日常吃喝" if "日常吃喝" in valid_cats else next(iter(valid_cats))
+        # 按 file_index 分组，每张图各自去重并关联到正确的原图；未标注且有多张图时归为一组
+        groups: dict[int | None, list[dict[str, Any]]] = {}
+        for i, raw in enumerate(raw_items):
+            if not isinstance(raw, dict):
+                raise HTTPException(status_code=400, detail=f"items[{i}] 必须是对象")
+            amount_from_body(raw)  # 外部助理提交的金额不合法要明确报错，而不是悄悄丢掉
+            if "amount_yuan" not in raw:
+                raw = {**raw, "amount_yuan": raw["amount_cents"] / 100}
+            idx = raw.get("file_index")
+            if idx is None:
+                idx = 0 if len(files) == 1 else None
+            elif not isinstance(idx, int) or not 0 <= idx < len(files):
+                raise HTTPException(status_code=400, detail=f"items[{i}].file_index 超出范围")
+            if idx is not None and files[idx].get("done"):
+                continue  # 这张图之前已由服务端识别入账
+            groups.setdefault(idx, []).append(raw)
 
-    parsed_items: list[ParsedBillItem] = []
-    for raw in body.get("items") or []:
-        cname = str(raw.get("category_name") or default_cat).strip()
-        if cname not in valid_cats:
-            cname = default_cat
-        parsed_items.append(
-            ParsedBillItem(
-                occurred_at=str(raw.get("occurred_at") or job["created_at"]).strip(),
-                amount_cents=_to_cents(raw.get("amount_yuan")),
-                tx_type=str(raw.get("tx_type") or "expense").strip(),
-                merchant=str(raw.get("merchant") or "").strip(),
-                note=str(raw.get("note") or "").strip(),
-                raw_excerpt=str(raw.get("raw_excerpt") or "").strip(),
-                category_name=cname,
-                confidence=str(raw.get("confidence") or "high").strip(),
-                low_confidence_reason=str(raw.get("low_confidence_reason") or "").strip(),
+        run = dict(EMPTY_SUMMARY)
+        inserted_ids: list[int] = []
+        for idx, group in sorted(groups.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
+            part = ingest_parsed_items(
+                conn,
+                settings,
+                user_id=job["user_id"],
+                source="ai_image" if files else "ai_text",
+                items=normalize_parsed_items(group, job["created_at"], set(names), default_category_name(names)),
+                inbox_job_id=job_id,
+                image_path=files[idx]["rel_path"] if idx is not None and files else "",
+                collapse_identical=bool(files) and idx is None,
             )
-        )
-
-    source = "ai_image" if files else "ai_text"
-    summary = ingest_parsed_items(
-        db=db,
-        settings=settings,
-        user_id=job["user_id"],
-        source=source,
-        items=parsed_items,
-        inbox_job_id=job_id,
-        primary_image_path=primary_rel,
-    )
-    with db.session() as conn:
+            inserted_ids += part["inserted_ids"]
+            run = add_summary(run, part)
+        total = add_summary(json.loads(job["result_json"] or "{}"), run)
         conn.execute(
             """
             UPDATE inbox_jobs
-            SET status = 'done', provider_used = 'muse', parsed_count = ?, error_msg = '', updated_at = ?
+            SET status = 'done', provider_used = 'assistant', parsed_count = ?, result_json = ?, error_msg = '', updated_at = ?
             WHERE id = ?
             """,
-            (summary["inserted_count"], now_cst_str(), job_id),
+            (total["inserted_count"], json.dumps(total), now_cst_str(), job_id),
         )
-    return JSONResponse({"job_id": job_id, "status": "done", "provider": "muse", **summary})
+    return JSONResponse(
+        {"job_id": job_id, "status": "done", "provider": "assistant", "inserted_ids": inserted_ids, **run}
+    )
 
 
 async def api_expenses_create(request: Request) -> JSONResponse:
@@ -533,7 +715,10 @@ async def api_expenses_create(request: Request) -> JSONResponse:
     db: Database = request.app.state.db
     body = await _json_body(request)
 
-    raw_list = body.get("items") if isinstance(body.get("items"), list) else [body]
+    is_batch = "items" in body
+    raw_list = body["items"] if is_batch else [body]
+    if not isinstance(raw_list, list) or not raw_list or not all(isinstance(x, dict) for x in raw_list):
+        raise HTTPException(status_code=400, detail="items 必须是非空的账单数组")
     now = now_cst_str()
     created: list[dict[str, Any]] = []
 
@@ -541,60 +726,42 @@ async def api_expenses_create(request: Request) -> JSONResponse:
         for entry in raw_list:
             ext_id = str(entry.get("request_id") or entry.get("external_id") or "").strip() or None
             if ext_id:
-                existing = conn.execute(
-                    """
-                    SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-                    FROM expenses e
-                    JOIN users u ON u.id = e.user_id
-                    JOIN categories c ON c.id = e.category_id
-                    WHERE e.external_id = ?
-                    """,
-                    (ext_id,),
-                ).fetchone()
+                existing = conn.execute(EXPENSE_SELECT + " WHERE e.external_id = ?", (ext_id,)).fetchone()
                 if existing:
                     created.append(_serialize_expense(existing))
                     continue
 
-            amount_cents = (
-                int(entry["amount_cents"])
-                if "amount_cents" in entry
-                else _to_cents(entry.get("amount_yuan"))
-            )
+            amount_cents = amount_from_body(entry)
             cat_id = _resolve_category_id(conn, entry.get("category_id"), entry.get("category_name"))
             uid = _resolve_user_id(conn, actor.user_id, entry.get("user_id"), entry.get("user_name"))
-            occ = str(entry.get("occurred_at") or now).strip()
-            if len(occ) == 10:
-                occ = occ + " " + now[11:]
-            elif len(occ) == 16:
-                occ = occ + ":00"
-
-            source = str(entry.get("source") or ("muse" if actor.kind == "muse" else "manual")).strip()
-            merchant = str(entry.get("merchant") or "").strip()[:100]
-            note = str(entry.get("note") or "").strip()[:150]
+            occ = normalize_occurred_at(entry.get("occurred_at") or now, now[11:])
+            source = _source_text(entry.get("source")) or ("assistant" if actor.kind == "assistant" else "manual")
+            if source not in VALID_SOURCES:
+                raise HTTPException(status_code=400, detail=f"不支持的 source: {source}")
 
             cur = conn.execute(
                 """
                 INSERT INTO expenses (
                     external_id, user_id, amount_cents, occurred_at, category_id,
-                    merchant, note, raw_excerpt, source, status, needs_review,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
+                    merchant, note, source, status, needs_review, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
                 """,
-                (ext_id, uid, amount_cents, occ, cat_id, merchant, note, "", source, now, now),
+                (
+                    ext_id, uid, amount_cents, occ, cat_id,
+                    str(entry.get("merchant") or "").strip()[:100],
+                    str(entry.get("note") or "").strip()[:150],
+                    source, now, now,
+                ),
             )
-            row = conn.execute(
-                """
-                SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-                FROM expenses e
-                JOIN users u ON u.id = e.user_id
-                JOIN categories c ON c.id = e.category_id
-                WHERE e.id = ?
-                """,
-                (cur.lastrowid,),
-            ).fetchone()
-            created.append(_serialize_expense(row))
+            ser = _serialize_expense(get_expense(conn, cur.lastrowid))
+            # 先传了截图、又随手补记同一笔：人主动记的不拦截，但要提醒
+            batch_ids = [cur.lastrowid, *(c["id"] for c in created)]
+            ser["possible_duplicates"] = [
+                _serialize_expense(r) for r in find_same_day_same_amount(conn, uid, amount_cents, occ, batch_ids)
+            ]
+            created.append(ser)
 
-    if "items" in body:
+    if is_batch:
         return JSONResponse({"expenses": created, "count": len(created)}, status_code=201)
     return JSONResponse({"expense": created[0]}, status_code=201)
 
@@ -616,7 +783,7 @@ async def api_expenses_list(request: Request) -> JSONResponse:
         where.append("e.status = ?")
         params.append(status_filter)
 
-    month = qp.get("month", "").strip()
+    month = _period_param(qp.get("month", ""))
     if month:
         where.append("e.occurred_at LIKE ?")
         params.append(f"{month}%")
@@ -633,21 +800,21 @@ async def api_expenses_list(request: Request) -> JSONResponse:
 
     if qp.get("category_id"):
         where.append("e.category_id = ?")
-        params.append(int(qp["category_id"]))
+        params.append(_as_int(qp["category_id"], "category_id"))
     elif qp.get("category_name"):
         where.append("c.name = ?")
         params.append(qp["category_name"].strip())
 
     if qp.get("user_id"):
         where.append("e.user_id = ?")
-        params.append(int(qp["user_id"]))
+        params.append(_as_int(qp["user_id"], "user_id"))
     elif qp.get("user_name"):
         where.append("u.name = ?")
         params.append(qp["user_name"].strip())
 
     if qp.get("source"):
         where.append("e.source = ?")
-        params.append(qp["source"].strip())
+        params.append(_source_text(qp["source"]))
 
     if qp.get("needs_review") in {"1", "true"}:
         where.append("e.needs_review = 1")
@@ -659,8 +826,8 @@ async def api_expenses_list(request: Request) -> JSONResponse:
         params.extend([like_kw, like_kw, like_kw, like_kw])
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-    limit = min(500, max(1, int(qp.get("limit", "100"))))
-    offset = max(0, int(qp.get("offset", "0")))
+    limit = min(500, max(1, _as_int(qp.get("limit", "100"), "limit")))
+    offset = max(0, _as_int(qp.get("offset", "0"), "offset"))
 
     with db.session() as conn:
         agg = conn.execute(
@@ -674,11 +841,7 @@ async def api_expenses_list(request: Request) -> JSONResponse:
             params,
         ).fetchone()
         rows = conn.execute(
-            f"""
-            SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-            FROM expenses e
-            JOIN users u ON u.id = e.user_id
-            JOIN categories c ON c.id = e.category_id
+            EXPENSE_SELECT + f"""
             {where_sql}
             ORDER BY e.occurred_at DESC, e.id DESC
             LIMIT ? OFFSET ?
@@ -696,92 +859,38 @@ async def api_expenses_list(request: Request) -> JSONResponse:
 
 
 async def api_expense_update(request: Request) -> JSONResponse:
-    actor = _require_actor(request)
+    _require_actor(request)
     db: Database = request.app.state.db
     eid = int(request.path_params["expense_id"])
     body = await _json_body(request)
+    new_status = body.get("status")
+    if new_status is not None and new_status not in {"active", "pending_confirm", "deleted"}:
+        raise HTTPException(status_code=400, detail=f"不支持的 status: {new_status}")
 
     with db.session() as conn:
-        existing = conn.execute("SELECT * FROM expenses WHERE id = ?", (eid,)).fetchone()
-        if not existing:
-            raise HTTPException(status_code=404, detail="账单不存在")
+        existing = get_expense(conn, eid)
+        updates = _collect_field_updates(conn, existing, body)
+        if new_status in {"active", "pending_confirm"}:
+            updates["status"] = new_status
+        final_status = updates.get("status", existing["status"])
+        if final_status == "pending_confirm" and existing["status"] != "pending_confirm":
+            updates.update(needs_review=1, review_kind=existing["review_kind"] or "transfer")
+        elif "needs_review" in body and final_status != "pending_confirm":
+            if body["needs_review"]:
+                updates.update(
+                    needs_review=1,
+                    review_kind=existing["review_kind"] or "category",
+                    review_reason=str(body.get("review_reason") or existing["review_reason"] or "").strip()[:150],
+                )
+            else:
+                updates.update(needs_review=0, review_kind="", review_reason="")
+        _write_expense(conn, eid, updates)
+        if new_status == "deleted":
+            delete_expense(conn, eid)
+        saved_rule_id = _maybe_learn_rule(conn, eid, body)
+        updated = _serialize_expense(get_expense(conn, eid))
 
-        fields: list[str] = []
-        params: list[Any] = []
-
-        if "amount_yuan" in body or "amount_cents" in body:
-            cents = (
-                int(body["amount_cents"])
-                if "amount_cents" in body
-                else _to_cents(body["amount_yuan"])
-            )
-            fields.append("amount_cents = ?")
-            params.append(cents)
-
-        new_cat_id = existing["category_id"]
-        if "category_id" in body or "category_name" in body:
-            new_cat_id = _resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
-            fields.append("category_id = ?")
-            params.append(new_cat_id)
-
-        if "user_id" in body or "user_name" in body:
-            uid = _resolve_user_id(conn, actor.user_id, body.get("user_id"), body.get("user_name"))
-            fields.append("user_id = ?")
-            params.append(uid)
-
-        if "occurred_at" in body:
-            occ = str(body["occurred_at"]).strip()
-            if len(occ) == 10:
-                occ += " " + existing["occurred_at"][11:]
-            elif len(occ) == 16:
-                occ += ":00"
-            fields.append("occurred_at = ?")
-            params.append(occ)
-
-        new_merchant = existing["merchant"]
-        if "merchant" in body:
-            new_merchant = str(body["merchant"] or "").strip()[:100]
-            fields.append("merchant = ?")
-            params.append(new_merchant)
-
-        new_note = existing["note"]
-        if "note" in body:
-            new_note = str(body["note"] or "").strip()[:150]
-            fields.append("note = ?")
-            params.append(new_note)
-
-        if "status" in body and body["status"] in {"active", "pending_confirm", "deleted"}:
-            fields.append("status = ?")
-            params.append(body["status"])
-
-        if "needs_review" in body:
-            nr = 1 if body["needs_review"] else 0
-            fields.append("needs_review = ?")
-            params.append(nr)
-            if nr == 0:
-                fields.append("review_reason = ''")
-
-        fields.append("updated_at = ?")
-        params.append(now_cst_str())
-        params.append(eid)
-
-        conn.execute(f"UPDATE expenses SET {', '.join(fields)} WHERE id = ?", params)
-
-        if body.get("save_merchant_rule") and new_merchant:
-            _upsert_merchant_rule(conn, new_merchant, new_cat_id, new_note)
-
-        updated = conn.execute(
-            """
-            SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-            FROM expenses e
-            JOIN users u ON u.id = e.user_id
-            JOIN categories c ON c.id = e.category_id
-            WHERE e.id = ?
-            """,
-            (eid,),
-        ).fetchone()
-
-    return JSONResponse({"expense": _serialize_expense(updated)})
+    return JSONResponse({"expense": updated, "saved_merchant_rule_id": saved_rule_id})
 
 
 async def api_expense_delete(request: Request) -> JSONResponse:
@@ -789,12 +898,7 @@ async def api_expense_delete(request: Request) -> JSONResponse:
     db: Database = request.app.state.db
     eid = int(request.path_params["expense_id"])
     with db.session() as conn:
-        cur = conn.execute(
-            "UPDATE expenses SET status = 'deleted', needs_review = 0, updated_at = ? WHERE id = ?",
-            (now_cst_str(), eid),
-        )
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="账单不存在")
+        delete_expense(conn, eid)
     return JSONResponse({"ok": True, "id": eid, "status": "deleted"})
 
 
@@ -803,43 +907,25 @@ async def api_expense_restore(request: Request) -> JSONResponse:
     db: Database = request.app.state.db
     eid = int(request.path_params["expense_id"])
     with db.session() as conn:
-        cur = conn.execute(
-            "UPDATE expenses SET status = 'active', updated_at = ? WHERE id = ?",
-            (now_cst_str(), eid),
-        )
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="账单不存在")
-        row = conn.execute(
-            """
-            SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-            FROM expenses e
-            JOIN users u ON u.id = e.user_id
-            JOIN categories c ON c.id = e.category_id
-            WHERE e.id = ?
-            """,
-            (eid,),
-        ).fetchone()
+        restore_expense(conn, eid)
+        row = get_expense(conn, eid)
     return JSONResponse({"expense": _serialize_expense(row)})
 
 
 async def api_review_queue(request: Request) -> JSONResponse:
     """
     返回当前所有待核对条目（已入账但分类存疑 + 暂挂起未入账的疑似重复/大额未知转账）。
-    若传入 ?recent_days=2，同时附带近 N 天全部已入账流水供 Muse 做晚间全局跨账单复核。
+    若传入 ?recent_days=2，同时附带近 N 天全部已入账流水供外部助理做晚间全局跨账单复核。
     """
     _require_actor(request)
     db: Database = request.app.state.db
     db.auto_expire_stale_review_flags(hours=72)
 
-    recent_days = int(request.query_params.get("recent_days", "0"))
+    recent_days = min(31, _as_int(request.query_params.get("recent_days", "0"), "recent_days"))
 
     with db.session() as conn:
         rows = conn.execute(
-            """
-            SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-            FROM expenses e
-            JOIN users u ON u.id = e.user_id
-            JOIN categories c ON c.id = e.category_id
+            EXPENSE_SELECT + """
             WHERE (e.status = 'active' AND e.needs_review = 1)
                OR e.status = 'pending_confirm'
             ORDER BY CASE WHEN e.status = 'pending_confirm' THEN 0 ELSE 1 END,
@@ -852,11 +938,7 @@ async def api_review_queue(request: Request) -> JSONResponse:
             ser = _serialize_expense(r)
             if r["duplicate_of_id"]:
                 orig = conn.execute(
-                    """
-                    SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-                    FROM expenses e
-                    JOIN users u ON u.id = e.user_id
-                    JOIN categories c ON c.id = e.category_id
+                    EXPENSE_SELECT + """
                     WHERE e.id = ?
                     """,
                     (r["duplicate_of_id"],),
@@ -867,17 +949,15 @@ async def api_review_queue(request: Request) -> JSONResponse:
 
         recent_context: list[dict[str, Any]] = []
         if recent_days > 0:
+            # 同时看“最近发生”和“最近录入”：周末集中补传的往往是一周前的消费，只按消费时间筛会全部漏掉
+            since = (datetime.now(CST) - timedelta(days=recent_days)).strftime("%Y-%m-%d %H:%M:%S")
             recent_rows = conn.execute(
-                """
-                SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-                FROM expenses e
-                JOIN users u ON u.id = e.user_id
-                JOIN categories c ON c.id = e.category_id
+                EXPENSE_SELECT + """
                 WHERE e.status = 'active'
-                  AND e.occurred_at >= datetime('now', '+8 hours', ?)
+                  AND (e.occurred_at >= ? OR e.created_at >= ?)
                 ORDER BY e.occurred_at DESC
                 """,
-                (f"-{recent_days} days",),
+                (since, since),
             ).fetchall()
             recent_context = [_serialize_expense(x) for x in recent_rows]
 
@@ -891,10 +971,9 @@ async def api_expense_resolve(request: Request) -> JSONResponse:
     """
     裁决存疑账单：
     action:
-      - "confirm": 保持/设为正式入账(active)，消除待核对问号
-      - "update": 更新分类/备注/金额并设为正式入账(active)，消除问号
-      - "merge_into_existing": 确认是单方重提，将本条的商户/备注/截图补全到原手记账单上，并软删除本条
-      - "discard": 非家庭支出或确认多余，软删除本条
+      - "confirm" / "update": 计入总支出(active)并消除问号；可同时修改金额/分类/备注/商户/时间/成员
+      - "merge_into_existing": 确认是重复记录，将本条的信息补全到原账单上，并软删除本条
+      - "discard": 非家庭支出、确认已退款或确认多余，软删除本条
     save_merchant_rule: bool (可选记住该商户归类规则)
     """
     _require_actor(request)
@@ -902,81 +981,30 @@ async def api_expense_resolve(request: Request) -> JSONResponse:
     eid = int(request.path_params["expense_id"])
     body = await _json_body(request)
     action = str(body.get("action") or "confirm").strip()
-    now = now_cst_str()
 
     with db.session() as conn:
-        exp = conn.execute("SELECT * FROM expenses WHERE id = ?", (eid,)).fetchone()
-        if not exp:
-            raise HTTPException(status_code=404, detail="账单不存在")
+        exp = get_expense(conn, eid)
+        if exp["status"] == "deleted":
+            # 两个人先后处理同一条时，后来的“确认”不能把已忽略的账单重新计入
+            raise HTTPException(status_code=409, detail="这笔已经被处理过了，请刷新查看")
 
         saved_rule_id = None
         if action in {"confirm", "update"}:
-            cat_id = exp["category_id"]
-            if "category_id" in body or "category_name" in body:
-                cat_id = _resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
-            note = str(body["note"]).strip()[:150] if "note" in body else exp["note"]
-            merchant = str(body["merchant"]).strip()[:100] if "merchant" in body else exp["merchant"]
-            cents = (
-                _to_cents(body["amount_yuan"])
-                if "amount_yuan" in body
-                else exp["amount_cents"]
-            )
-            conn.execute(
-                """
-                UPDATE expenses
-                SET category_id = ?, note = ?, merchant = ?, amount_cents = ?,
-                    status = 'active', needs_review = 0, review_reason = '',
-                    reviewed_by_muse = 1, updated_at = ?
-                WHERE id = ?
-                """,
-                (cat_id, note, merchant, cents, now, eid),
-            )
-            if body.get("save_merchant_rule"):
-                pat = str(body.get("rule_pattern") or merchant).strip()
-                saved_rule_id = _upsert_merchant_rule(conn, pat, cat_id, note)
-
+            updates = _collect_field_updates(conn, exp, body)
+            updates.update(status="active", needs_review=0, review_kind="", review_reason="", reviewed=1)
+            _write_expense(conn, eid, updates)
+            saved_rule_id = _maybe_learn_rule(conn, eid, body)
         elif action == "merge_into_existing":
             target_id = body.get("target_expense_id") or exp["duplicate_of_id"]
             if not target_id:
                 raise HTTPException(status_code=400, detail="缺少合并目标 target_expense_id")
-            target = conn.execute("SELECT * FROM expenses WHERE id = ?", (int(target_id),)).fetchone()
-            if not target:
-                raise HTTPException(status_code=404, detail="合并目标账单不存在")
-
-            merged_merchant = target["merchant"] or exp["merchant"]
-            merged_note = target["note"] or exp["note"]
-            merged_img = target["image_path"] or exp["image_path"]
-            conn.execute(
-                """
-                UPDATE expenses
-                SET merchant = ?, note = ?, image_path = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (merged_merchant, merged_note, merged_img, now, target["id"]),
-            )
-            conn.execute(
-                "UPDATE expenses SET status = 'deleted', needs_review = 0, updated_at = ? WHERE id = ?",
-                (now, eid),
-            )
-
+            merge_expense(conn, eid, _as_int(target_id, "target_expense_id"))
         elif action == "discard":
-            conn.execute(
-                "UPDATE expenses SET status = 'deleted', needs_review = 0, updated_at = ? WHERE id = ?",
-                (now, eid),
-            )
+            delete_expense(conn, eid)
         else:
             raise HTTPException(status_code=400, detail=f"不支持的裁决动作: {action}")
 
-        row = conn.execute(
-            """
-            SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-            FROM expenses e
-            JOIN users u ON u.id = e.user_id
-            JOIN categories c ON c.id = e.category_id
-            WHERE e.id = ?
-            """,
-            (eid,),
-        ).fetchone()
+        row = get_expense(conn, eid)
 
     return JSONResponse(
         {
@@ -988,11 +1016,22 @@ async def api_expense_resolve(request: Request) -> JSONResponse:
     )
 
 
-def _prev_month_str(ym: str) -> str:
-    y, m = int(ym[:4]), int(ym[5:7])
-    if m == 1:
-        return f"{y - 1:04d}-12"
-    return f"{y:04d}-{m - 1:02d}"
+def _prev_period(period: str) -> str:
+    if len(period) == 4:
+        return f"{int(period) - 1:04d}"
+    y, m = int(period[:4]), int(period[5:7])
+    return f"{y - 1:04d}-12" if m == 1 else f"{y:04d}-{m - 1:02d}"
+
+
+def _same_span_end(period: str, prev_period: str, now: datetime) -> str | None:
+    """
+    本期还没过完时，返回上期“同期”的截止日（含）；本期已结束返回 None。
+    月初拿 3 天的支出去比上个月整月，会永远显示“大幅下降”，没有意义。
+    """
+    if not now.strftime("%Y-%m-%d").startswith(period):
+        return None
+    # 31 日对应到上月可能不存在（如 2 月），按字符串比较即自然截止到月末
+    return prev_period + now.strftime("-%m-%d" if len(period) == 4 else "-%d")
 
 
 async def api_stats_monthly(request: Request) -> JSONResponse:
@@ -1001,12 +1040,10 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
     """
     _require_actor(request)
     db: Database = request.app.state.db
-    period = request.query_params.get("month", "").strip()
-    if not period:
-        period = datetime.now(CST).strftime("%Y-%m")
-
-    is_year = len(period) == 4 and period.isdigit()
-    prev_period = str(int(period) - 1) if is_year else _prev_month_str(period)
+    now_dt = datetime.now(CST)
+    period = _period_param(request.query_params.get("month", ""), now_dt.strftime("%Y-%m"))
+    prev_period = _prev_period(period)
+    span_end = _same_span_end(period, prev_period, now_dt)
 
     with db.session() as conn:
         # Available months list for UI picker
@@ -1042,6 +1079,22 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
             """,
             (f"{prev_period}%",),
         ).fetchone()[0]
+        compare_cents = prev_cents
+        if span_end:
+            compare_cents = conn.execute(
+                """
+                SELECT COALESCE(SUM(amount_cents), 0) FROM expenses
+                WHERE status = 'active' AND occurred_at LIKE ? AND substr(occurred_at, 1, 10) <= ?
+                """,
+                (f"{prev_period}%", span_end),
+            ).fetchone()[0]
+        pending = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS cents FROM expenses
+            WHERE status = 'pending_confirm' AND occurred_at LIKE ?
+            """,
+            (f"{period}%",),
+        ).fetchone()
 
         cat_rows = conn.execute(
             """
@@ -1078,6 +1131,13 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
                 """,
                 (cr["id"], f"{period}%"),
             ).fetchall()
+            top_items = [
+                {"label": nr["label"], "count": nr["cnt"], "amount_yuan": _yuan(nr["sum_cents"])} for nr in note_rows
+            ]
+            rest_count = cr["cnt"] - sum(nr["cnt"] for nr in note_rows)
+            if rest_count > 0:
+                rest_cents = cr["sum_cents"] - sum(nr["sum_cents"] for nr in note_rows)
+                top_items.append({"label": "其余明细", "count": rest_count, "amount_yuan": _yuan(rest_cents)})
             by_category.append(
                 {
                     "category_id": cr["id"],
@@ -1086,14 +1146,7 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
                     "count": cr["cnt"],
                     "amount_yuan": _yuan(cr["sum_cents"]),
                     "share_pct": round(cr["sum_cents"] / total_cents * 100, 1) if total_cents else 0.0,
-                    "top_items": [
-                        {
-                            "label": nr["label"],
-                            "count": nr["cnt"],
-                            "amount_yuan": _yuan(nr["sum_cents"]),
-                        }
-                        for nr in note_rows
-                    ],
+                    "top_items": top_items,
                 }
             )
 
@@ -1110,11 +1163,7 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
         ).fetchall()
 
         top_rows = conn.execute(
-            """
-            SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
-            FROM expenses e
-            JOIN users u ON u.id = e.user_id
-            JOIN categories c ON c.id = e.category_id
+            EXPENSE_SELECT + """
             WHERE e.status = 'active' AND e.occurred_at LIKE ?
             ORDER BY e.amount_cents DESC
             LIMIT 10
@@ -1126,8 +1175,8 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
             "SELECT COUNT(*) FROM expenses WHERE (status = 'active' AND needs_review = 1) OR status = 'pending_confirm'"
         ).fetchone()[0]
 
-    diff_cents = total_cents - prev_cents
-    diff_pct = round(diff_cents / prev_cents * 100, 1) if prev_cents else None
+    diff_cents = total_cents - compare_cents
+    diff_pct = round(diff_cents / compare_cents * 100, 1) if compare_cents else None
 
     return JSONResponse(
         {
@@ -1137,6 +1186,12 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
             "total_count": total_count,
             "prev_period": prev_period,
             "prev_total_yuan": _yuan(prev_cents),
+            # 本期未结束时，环比只和上期同期（截至 compare_until 当天）比较
+            "is_partial": span_end is not None,
+            "compare_until": span_end,
+            "compare_total_yuan": _yuan(compare_cents),
+            "pending_count": pending["cnt"],
+            "pending_yuan": _yuan(pending["cents"]),
             "diff_yuan": _yuan(diff_cents),
             "diff_pct": diff_pct,
             "review_queue_count": review_cnt,
@@ -1156,6 +1211,13 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
     )
 
 
+def _ensure_category_name_free(conn: Any, name: str, own_id: int | None = None) -> None:
+    row = conn.execute("SELECT id, is_active FROM categories WHERE name = ?", (name,)).fetchone()
+    if row and row["id"] != own_id:
+        hint = "" if row["is_active"] else "（目前已停用，可直接重新启用）"
+        raise HTTPException(status_code=409, detail=f"分类「{name}」已存在{hint}")
+
+
 async def api_categories_create(request: Request) -> JSONResponse:
     _require_actor(request)
     db: Database = request.app.state.db
@@ -1166,9 +1228,10 @@ async def api_categories_create(request: Request) -> JSONResponse:
     icon = str(body.get("icon") or "📌").strip()
     quick_tags = body.get("quick_tags") if isinstance(body.get("quick_tags"), list) else []
     ai_hint = str(body.get("ai_hint") or "").strip()
-    sort_order = int(body.get("sort_order", 100))
+    sort_order = _as_int(body.get("sort_order", 100), "sort_order")
 
     with db.session() as conn:
+        _ensure_category_name_free(conn, name)
         cur = conn.execute(
             """
             INSERT INTO categories (name, icon, sort_order, is_active, quick_tags, ai_hint)
@@ -1192,9 +1255,11 @@ async def api_categories_update(request: Request) -> JSONResponse:
         if col in body:
             fields.append(f"{col} = ?")
             params.append(str(body[col]).strip())
+    if "name" in body and not str(body["name"] or "").strip():
+        raise HTTPException(status_code=400, detail="分类名称不能为空")
     if "sort_order" in body:
         fields.append("sort_order = ?")
-        params.append(int(body["sort_order"]))
+        params.append(_as_int(body["sort_order"], "sort_order"))
     if "is_active" in body:
         fields.append("is_active = ?")
         params.append(1 if body["is_active"] else 0)
@@ -1207,20 +1272,50 @@ async def api_categories_update(request: Request) -> JSONResponse:
 
     params.append(cid)
     with db.session() as conn:
+        if not conn.execute("SELECT 1 FROM categories WHERE id = ?", (cid,)).fetchone():
+            raise HTTPException(status_code=404, detail="分类不存在")
+        if "name" in body:
+            _ensure_category_name_free(conn, str(body["name"]).strip(), cid)
+        if "is_active" in body and not body["is_active"]:
+            others = conn.execute(
+                "SELECT COUNT(*) FROM categories WHERE is_active = 1 AND id != ?", (cid,)
+            ).fetchone()[0]
+            if not others:
+                raise HTTPException(status_code=400, detail="至少要保留一个启用的分类")
         conn.execute(f"UPDATE categories SET {', '.join(fields)} WHERE id = ?", params)
     return JSONResponse({"ok": True, "id": cid})
 
 
 async def api_categories_reclassify(request: Request) -> JSONResponse:
     """
-    分类调整后的历史账单重整接口：按保留的商户名与备注重新归类。
-    可指定 {"source_category_id": 5} 仅重整某一类，或空对象重整所有带备注/商户的记录。
+    分类调整后重整历史账单，分两步，AI 只提建议、由人确认后才落库：
+    1. 预览：{} 或 {"source_category_id": 5}，返回 changes 建议列表，不修改任何数据；
+    2. 应用：{"apply": [{"id": 1, "from_category_id": 5, "to_category_id": 11}, ...]}。
+       仅当该账单当前分类仍等于 from_category_id 时才修改；把 from/to 对调再提交一次即可撤销。
     """
     _require_actor(request)
     db: Database = request.app.state.db
     settings: Settings = request.app.state.settings
     body = await _json_body(request)
-    src_cid = body.get("source_category_id")
+
+    if "apply" in body:
+        changes = body["apply"]
+        if not isinstance(changes, list) or not all(isinstance(c, dict) for c in changes):
+            raise HTTPException(status_code=400, detail="apply 必须是数组")
+        changed = 0
+        with db.session() as conn:
+            for c in changes:
+                to_id = _resolve_category_id(conn, c.get("to_category_id"))
+                changed += conn.execute(
+                    "UPDATE expenses SET category_id = ?, updated_at = ? WHERE id = ? AND category_id = ?",
+                    (
+                        to_id,
+                        now_cst_str(),
+                        _as_int(c.get("id"), "id"),
+                        _as_int(c.get("from_category_id"), "from_category_id"),
+                    ),
+                ).rowcount
+        return JSONResponse({"ok": True, "changed_count": changed})
 
     with db.session() as conn:
         cats = [
@@ -1229,45 +1324,48 @@ async def api_categories_reclassify(request: Request) -> JSONResponse:
                 "SELECT id, name, ai_hint FROM categories WHERE is_active = 1 ORDER BY sort_order ASC"
             ).fetchall()
         ]
-        cat_by_name = {c["name"]: c["id"] for c in cats}
-
         sql = """
-            SELECT e.id, e.amount_cents, e.merchant, e.note, e.raw_excerpt, c.name AS category_name
+            SELECT e.id, e.occurred_at, e.amount_cents, e.merchant, e.note, e.raw_excerpt,
+                   e.category_id, c.name AS category_name
             FROM expenses e
             JOIN categories c ON c.id = e.category_id
             WHERE e.status = 'active'
               AND (trim(e.merchant) != '' OR trim(e.note) != '' OR trim(e.raw_excerpt) != '')
         """
         q_params: list[Any] = []
-        if src_cid:
+        if body.get("source_category_id"):
             sql += " AND e.category_id = ?"
-            q_params.append(int(src_cid))
-        sql += " ORDER BY e.occurred_at DESC LIMIT 600"
+            q_params.append(_as_int(body["source_category_id"], "source_category_id"))
+        sql += " ORDER BY e.occurred_at DESC"
         target_rows = [dict(r) for r in conn.execute(sql, q_params).fetchall()]
 
+    if not settings.ai_models:
+        raise HTTPException(status_code=409, detail="没有配置 AI 模型，无法检查历史账单分类")
     try:
         mapping, provider = await reclassify_expenses_with_ai(settings, target_rows, cats)
     except AIUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
 
-    changed = 0
-    now = now_cst_str()
-    with db.session() as conn:
-        for row in target_rows:
-            new_name = mapping.get(row["id"])
-            if new_name and new_name != row["category_name"] and new_name in cat_by_name:
-                conn.execute(
-                    "UPDATE expenses SET category_id = ?, updated_at = ? WHERE id = ?",
-                    (cat_by_name[new_name], now, row["id"]),
-                )
-                changed += 1
-
+    cat_by_name = {c["name"]: c["id"] for c in cats}
     return JSONResponse(
         {
             "ok": True,
             "provider": provider,
             "scanned_count": len(target_rows),
-            "changed_count": changed,
+            "changes": [
+                {
+                    "id": r["id"],
+                    "occurred_at": r["occurred_at"],
+                    "amount_yuan": _yuan(r["amount_cents"]),
+                    "label": r["note"] or r["merchant"] or r["raw_excerpt"],
+                    "from_category_id": r["category_id"],
+                    "from_category_name": r["category_name"],
+                    "to_category_id": cat_by_name[mapping[r["id"]]],
+                    "to_category_name": mapping[r["id"]],
+                }
+                for r in target_rows
+                if r["id"] in mapping
+            ],
         }
     )
 
@@ -1295,30 +1393,16 @@ async def api_merchant_rules_create(request: Request) -> JSONResponse:
     db: Database = request.app.state.db
     body = await _json_body(request)
     pattern = str(body.get("pattern") or "").strip()
-    if not pattern:
-        raise HTTPException(status_code=400, detail="匹配关键词不能为空")
-
     with db.session() as conn:
-        cid = _resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
-        max_cents = _to_cents(body["max_amount_yuan"]) if body.get("max_amount_yuan") else None
-        min_cents = _to_cents(body["min_amount_yuan"]) if body.get("min_amount_yuan") else None
-        cur = conn.execute(
-            """
-            INSERT INTO merchant_rules
-                (match_type, pattern, min_amount_cents, max_amount_cents, category_id, default_note, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                str(body.get("match_type") or "contains"),
-                pattern,
-                min_cents,
-                max_cents,
-                cid,
-                str(body.get("default_note") or "").strip()[:80],
-                now_cst_str(),
-            ),
+        rid = save_merchant_rule(
+            conn,
+            pattern,
+            _resolve_category_id(conn, body.get("category_id"), body.get("category_name")),
+            str(body.get("default_note") or "").strip(),
+            match_type=str(body.get("match_type") or "contains"),
+            min_cents=yuan_to_cents(body["min_amount_yuan"]) if body.get("min_amount_yuan") else None,
+            max_cents=yuan_to_cents(body["max_amount_yuan"]) if body.get("max_amount_yuan") else None,
         )
-        rid = cur.lastrowid
     return JSONResponse({"id": rid, "pattern": pattern}, status_code=201)
 
 
@@ -1334,7 +1418,7 @@ async def api_merchant_rules_delete(request: Request) -> JSONResponse:
 async def api_export_csv(request: Request) -> StreamingResponse:
     _require_actor(request)
     db: Database = request.app.state.db
-    month = request.query_params.get("month", "").strip()
+    month = _period_param(request.query_params.get("month", ""))
     where = "WHERE e.status = 'active'"
     params: list[Any] = []
     if month:
@@ -1384,8 +1468,8 @@ async def api_admin_backup(request: Request) -> Response:
     """使用 SQLite 原生在线备份接口导出一致性快照，供家里 NAS 定时备份。"""
     _require_actor(request)
     db: Database = request.app.state.db
-    tmp_file = Path(tempfile.mktemp(suffix=".db"))
-    try:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_file = Path(tmp_dir) / "backup.db"
         src = db.connect()
         dst = Database(tmp_file).connect()
         try:
@@ -1394,9 +1478,6 @@ async def api_admin_backup(request: Request) -> Response:
             dst.close()
             src.close()
         content = tmp_file.read_bytes()
-    finally:
-        if tmp_file.exists():
-            tmp_file.unlink()
 
     ts = datetime.now(CST).strftime("%Y%m%d_%H%M%S")
     return Response(
@@ -1411,7 +1492,7 @@ async def api_serve_upload(request: Request) -> Response:
     settings: Settings = request.app.state.settings
     rel = request.path_params["rel_path"]
     target = (settings.uploads_dir / rel).resolve()
-    if not str(target).startswith(str(settings.uploads_dir.resolve())) or not target.is_file():
+    if not target.is_relative_to(settings.uploads_dir.resolve()) or not target.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
     return FileResponse(target)
 
@@ -1420,11 +1501,17 @@ async def http_exception_handler(request: Request, exc: HTTPException) -> JSONRe
     return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
 
 
+async def ledger_error_handler(request: Request, exc: LedgerError) -> JSONResponse:
+    return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
+
+
 def create_app(settings: Settings | None = None) -> Starlette:
     cfg = settings or get_settings()
     db = Database(cfg.db_path)
     db.init_and_seed(cfg.family_members, cfg.couple_aliases)
     processor = InboxProcessor(db, cfg)
+    for warning in cfg.config_warnings():
+        logger.warning("配置提醒：%s", warning)
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -1441,7 +1528,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/v1/inbox/recent", api_inbox_recent, methods=["GET"]),
         Route("/api/v1/inbox/pending", api_inbox_pending, methods=["GET"]),
         Route("/api/v1/inbox/{job_id:int}/retry", api_inbox_retry, methods=["POST"]),
-        Route("/api/v1/inbox/{job_id:int}/complete", api_inbox_complete_by_muse, methods=["POST"]),
+        Route("/api/v1/inbox/{job_id:int}/discard", api_inbox_discard, methods=["POST"]),
+        Route("/api/v1/inbox/{job_id:int}/complete", api_inbox_complete, methods=["POST"]),
         Route("/api/v1/expenses", api_expenses_list, methods=["GET"]),
         Route("/api/v1/expenses", api_expenses_create, methods=["POST"]),
         Route("/api/v1/expenses/{expense_id:int}", api_expense_update, methods=["PATCH"]),
@@ -1476,11 +1564,12 @@ def create_app(settings: Settings | None = None) -> Starlette:
                 allow_headers=["*"],
             )
         ],
-        exception_handlers={HTTPException: http_exception_handler},
+        exception_handlers={HTTPException: http_exception_handler, LedgerError: ledger_error_handler},
     )
     app.state.settings = cfg
     app.state.db = db
     app.state.processor = processor
+    app.state.pair_throttle = PairThrottle()
     return app
 
 

@@ -1,7 +1,7 @@
 [project]
 name = "jizhang"
 version = "0.1.0"
-description = "家庭共同支出记账服务 (WebApp + AI 收件箱 + Muse 接口)"
+description = "家庭共同支出记账服务 (WebApp + AI 收件箱 + 外部助理接口)"
 requires-python = ">=3.11"
 dependencies = [
     "starlette>=0.40.0",

@@ -167,6 +167,7 @@ CREATE TABLE IF NOT EXISTS merchant_rules (
     category_id INTEGER NOT NULL REFERENCES categories(id),
     default_note TEXT NOT NULL DEFAULT '',
     hit_count INTEGER NOT NULL DEFAULT 0,
+    origin TEXT NOT NULL DEFAULT 'user',
     created_at TEXT NOT NULL
 );
 
@@ -181,6 +182,8 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
     parsed_count INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
     error_msg TEXT NOT NULL DEFAULT '',
+    request_id TEXT,
+    result_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -202,7 +205,11 @@ CREATE TABLE IF NOT EXISTS expenses (
     needs_review INTEGER NOT NULL DEFAULT 0,
     review_reason TEXT NOT NULL DEFAULT '',
     duplicate_of_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,
-    reviewed_by_muse INTEGER NOT NULL DEFAULT 0,
+    reviewed INTEGER NOT NULL DEFAULT 0,
+    review_kind TEXT NOT NULL DEFAULT '',
+    bill_key TEXT NOT NULL DEFAULT '',
+    refund_at TEXT NOT NULL DEFAULT '',
+    status_before_delete TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -212,6 +219,78 @@ CREATE INDEX IF NOT EXISTS idx_expenses_status_review ON expenses(status, needs_
 CREATE INDEX IF NOT EXISTS idx_expenses_user_amount ON expenses(user_id, amount_cents, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_jobs(status, created_at);
 """
+
+# 旧库升级：缺列则补列。索引依赖新列，必须在补列之后再建。
+ADDED_COLUMNS: list[tuple[str, str, str]] = [
+    ("merchant_rules", "origin", "TEXT NOT NULL DEFAULT 'user'"),
+    ("inbox_jobs", "request_id", "TEXT"),
+    ("inbox_jobs", "result_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("expenses", "review_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("expenses", "bill_key", "TEXT NOT NULL DEFAULT ''"),
+    ("expenses", "refund_at", "TEXT NOT NULL DEFAULT ''"),
+    ("expenses", "status_before_delete", "TEXT NOT NULL DEFAULT ''"),
+]
+
+POST_MIGRATION_SQL = """
+CREATE INDEX IF NOT EXISTS idx_expenses_bill_key ON expenses(bill_key);
+CREATE INDEX IF NOT EXISTS idx_expenses_duplicate_of ON expenses(duplicate_of_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_request_id ON inbox_jobs(request_id) WHERE request_id IS NOT NULL;
+"""
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    added: set[tuple[str, str]] = set()
+    for table, column, ddl in ADDED_COLUMNS:
+        existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            added.add((table, column))
+
+    if ("merchant_rules", "origin") in added:
+        for rule in DEFAULT_MERCHANT_RULES:
+            conn.execute(
+                "UPDATE merchant_rules SET origin = 'builtin' WHERE pattern = ? AND default_note = ?",
+                (rule["pattern"], rule["default_note"]),
+            )
+
+    if ("expenses", "review_kind") in added:
+        # 旧版 72 小时自动消标按 created_at 计算，会把历史导入的“疑似连点重复”瞬间清掉
+        # （人工核对过的记录 review_reason 会被清空，仍有原因说明是被误清的），这里恢复提示。
+        conn.execute(
+            """
+            UPDATE expenses SET needs_review = 1
+            WHERE status = 'active' AND needs_review = 0
+              AND source = 'csv_import' AND duplicate_of_id IS NOT NULL AND review_reason != ''
+            """
+        )
+        conn.execute(
+            """
+            UPDATE expenses
+            SET review_kind = CASE
+                WHEN duplicate_of_id IS NOT NULL THEN 'duplicate'
+                WHEN status = 'pending_confirm' THEN 'transfer'
+                ELSE 'category' END
+            WHERE status = 'pending_confirm' OR (status = 'active' AND needs_review = 1)
+            """
+        )
+
+    if ("expenses", "bill_key") in added:
+        conn.execute(
+            """
+            UPDATE expenses
+            SET bill_key = user_id || '|' || substr(occurred_at, 1, 16) || '|' || amount_cents || '|' || merchant
+            WHERE source = 'ai_image'
+            """
+        )
+
+    expense_columns = {r["name"] for r in conn.execute("PRAGMA table_info(expenses)").fetchall()}
+    if "reviewed_by_muse" in expense_columns:
+        # 旧版把某个具体助理的名字写进了数据里，统一换成与品牌无关的说法
+        conn.execute("ALTER TABLE expenses RENAME COLUMN reviewed_by_muse TO reviewed")
+        conn.execute("UPDATE expenses SET source = 'assistant' WHERE source = 'muse'")
+        conn.execute("UPDATE inbox_jobs SET provider_used = 'assistant' WHERE provider_used = 'muse'")
+
+    conn.executescript(POST_MIGRATION_SQL)
 
 
 class Database:
@@ -241,12 +320,13 @@ class Database:
         now = now_cst_str()
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            _migrate(conn)
 
             # Seed users
             for name in member_names:
                 existing = conn.execute("SELECT id FROM users WHERE name = ?", (name,)).fetchone()
                 if not existing:
-                    aliases = list({name, *couple_aliases})
+                    aliases = sorted({name, *couple_aliases})
                     conn.execute(
                         "INSERT INTO users (name, payment_aliases, created_at) VALUES (?, ?, ?)",
                         (name, json.dumps(aliases, ensure_ascii=False), now),
@@ -283,8 +363,8 @@ class Database:
                         conn.execute(
                             """
                             INSERT INTO merchant_rules
-                                (match_type, pattern, min_amount_cents, max_amount_cents, category_id, default_note, created_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                                (match_type, pattern, min_amount_cents, max_amount_cents, category_id, default_note, origin, created_at)
+                            VALUES (?, ?, ?, ?, ?, ?, 'builtin', ?)
                             """,
                             (
                                 rule["match_type"],
@@ -299,49 +379,20 @@ class Database:
 
     def auto_expire_stale_review_flags(self, hours: int = 72) -> int:
         """
-        超过 72 小时未修改的已入账 (status='active') 分类待核对项，
-        自动消掉 needs_review 问号并保持原分类，避免红点无限堆积。
-        pending_confirm 挂起项不自动入账，防止重记或私人大额转账污染总额。
+        超过 72 小时未修改的“仅分类拿不准”的已入账记录，自动消掉问号并保持原分类，避免红点无限堆积。
+
+        只处理分类类疑问：疑似重复 / 疑似已退款关系到总额对不对，必须等人拍板，不能过期作废。
+        计时用 updated_at（最近一次被标记或修改的时间）而不是 created_at，否则给旧账打的问号会立刻消失。
         """
         cutoff = (datetime.now(CST) - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
         with self.session() as conn:
             cur = conn.execute(
                 """
                 UPDATE expenses
-                SET needs_review = 0, updated_at = ?
-                WHERE status = 'active' AND needs_review = 1 AND created_at < ?
+                SET needs_review = 0, review_kind = '', updated_at = ?
+                WHERE status = 'active' AND needs_review = 1 AND updated_at < ?
+                  AND review_kind IN ('', 'category', 'released')
                 """,
                 (now_cst_str(), cutoff),
             )
             return cur.rowcount
-
-    def match_merchant_rule(
-        self, conn: sqlite3.Connection, text: str, amount_cents: int
-    ) -> dict[str, Any] | None:
-        if not text:
-            return None
-        text_lower = text.lower().strip()
-        rules = conn.execute(
-            """
-            SELECT mr.*, c.name AS category_name
-            FROM merchant_rules mr
-            JOIN categories c ON c.id = mr.category_id
-            WHERE c.is_active = 1
-            ORDER BY CASE WHEN mr.match_type = 'exact' THEN 0 ELSE 1 END,
-                     LENGTH(mr.pattern) DESC,
-                     mr.id ASC
-            """
-        ).fetchall()
-        for r in rules:
-            pat = (r["pattern"] or "").lower().strip()
-            if not pat:
-                continue
-            matched = (text_lower == pat) if r["match_type"] == "exact" else (pat in text_lower)
-            if not matched:
-                continue
-            if r["min_amount_cents"] is not None and amount_cents < r["min_amount_cents"]:
-                continue
-            if r["max_amount_cents"] is not None and amount_cents > r["max_amount_cents"]:
-                continue
-            return dict(r)
-        return None

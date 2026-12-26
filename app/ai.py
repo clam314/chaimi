@@ -3,18 +3,26 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from app.config import Settings
+from app.config import AIModel, Settings
+
+
+logger = logging.getLogger("jizhang.ai")
+
+RECLASSIFY_CHUNK_SIZE = 60
+RECLASSIFY_CONCURRENCY = 4
 
 
 class AIUnavailableError(RuntimeError):
-    """Raised when both primary Gemini and fallback OpenAI-compatible providers cannot complete the request."""
+    """配置的模型全部调用失败。消息已脱敏，可直接展示给家人。"""
 
 
 @dataclass
@@ -28,27 +36,60 @@ class ParsedBillItem:
     category_name: str
     confidence: str  # high | low
     low_confidence_reason: str = ""
+    has_clock: bool = True  # 原图/原文是否真的写了具体时分；False 时 occurred_at 的时分只是占位
 
 
-def _strip_json_fences(raw: str) -> str:
-    text = raw.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    return text.strip()
+def describe_ai_error(exc: Exception) -> str:
+    """给家人看的简短失败原因。不能直接用 str(exc)：httpx 的报错会带上完整请求地址。"""
+    if isinstance(exc, httpx.TimeoutException):
+        return "请求超时"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        hint = {400: "请求被拒绝（检查模型名与密钥）", 401: "密钥无效或没填", 403: "密钥无权限或地区受限", 404: "模型不存在或已下线", 429: "额度用尽或请求过快"}
+        return f"HTTP {code} {hint.get(code, '服务异常' if code >= 500 else '')}".strip()
+    if isinstance(exc, httpx.HTTPError):
+        return f"网络连接失败 ({type(exc).__name__})"
+    return f"返回内容无法解析 ({type(exc).__name__})"
 
 
-def _build_extraction_prompt(
+def _parse_json_reply(raw: str | None) -> Any:
+    """取出回复里的 JSON。不是每个模型都支持“只输出 JSON”，有的会带代码围栏、思考过程或一句客套话。"""
+    text = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        found = re.search(r"[\[{].*[\]}]", text, re.S)
+        if not found:
+            raise
+        return json.loads(found.group())
+
+
+def _rows(reply: Any, key: str) -> list[Any]:
+    """取出 {"<key>": [...]} 里的数组。结构不对就算这个模型失败，不能当成“没有账单”悄悄放过。"""
+    rows = reply.get(key) if isinstance(reply, dict) else reply
+    if not isinstance(rows, list):
+        raise ValueError(f"missing {key}")
+    return rows
+
+
+def build_extraction_prompt(
     reference_time: str,
     categories: list[dict[str, Any]],
     couple_aliases: list[str],
     extra_user_text: str = "",
+    has_image: bool = False,
 ) -> str:
     cat_lines = "\n".join(
         f"- {c['name']}：{c.get('ai_hint') or ''}" for c in categories
     )
     alias_str = "、".join(couple_aliases) if couple_aliases else "无"
-    note_section = f"\n用户补充说明/原始文字：\n{extra_user_text.strip()}\n" if extra_user_text.strip() else ""
+    text = extra_user_text.strip()
+    if text and has_image:
+        note_section = f"\n用户对图片的补充说明（只用来辅助判断分类和备注，不要当成独立交易输出）：\n{text}\n"
+    elif text:
+        note_section = f"\n用户输入的原始文字：\n{text}\n"
+    else:
+        note_section = ""
 
     return f"""你是家庭共同支出记账系统的账单解析器。请从输入的图片或文字中提取每一笔交易记录，严格输出 JSON。
 
@@ -59,15 +100,17 @@ def _build_extraction_prompt(
 {cat_lines}
 {note_section}
 提取与判定规则：
-1. 时间换算：将图上的相对时间（如“今天 14:32”、“昨天 09:15”、“11月1日 12:34”）结合当前参考时间换算为 `YYYY-MM-DD HH:MM:SS` 格式；若只有日期无时分，时分填参考时间的时分或 `12:00:00`；若完全无时间，填当前参考时间。
+1. 时间换算：将图上的相对时间（如“今天 14:32”、“昨天 09:15”、“11月1日 12:34”）结合当前参考时间换算为 `YYYY-MM-DD HH:MM:SS` 格式；若只有日期无时分，时分填 `12:00:00`；若完全无时间，填当前参考时间。
+   - 图上没写年份时，取“不晚于参考时间的最近一次”：参考时间是 1 月而账单写“12月30日”，应为上一年。消费时间不可能晚于参考时间。
+   - `has_clock_time`：图上或文字里明确写了几点几分才为 true；只有日期、或完全没写时间一律为 false。
 2. 交易类型 (tx_type) 判定：
    - 普通商品/服务付款 -> `"expense"`
-   - 退款、已全额退款 -> `"refund"`
+   - 退款到账、或原消费行标注了“已全额退款” -> `"refund"`（部分退款的原消费行仍算 `"expense"`）
    - 收款、带 `+` 号入账、红包退回 -> `"income"`
    - 零钱提现、充值、信用卡还款、花呗还款、理财转入转出 -> `"repayment"`
    - 微信/支付宝好友转账、发红包、或向家庭内部成员({alias_str})转钱 -> `"transfer"`
    - 线下扫个人收款码（如“二维码收款-向(*强)付款”）：金额 < 200 元视为路边摊日常消费 `"expense"`（但若无商品名则 confidence 设为 `"low"`，low_confidence_reason 写 `"陌生个人收款码"`）；金额 >= 200 元设为 `"transfer"`。
-3. 多图重叠去重：如果同时提供了多张连续滚动的账单列表截图，两张图首尾拍重的同一笔交易只输出一次。
+3. 逐行如实输出：图上有几行交易就输出几条，即使两行的金额、商户、时间完全相同也都要输出；但不要把同一行输出两次。图片上下边缘被截断、看不清金额的行直接忽略。
 4. 严禁臆造商品名：
    - 如果账单列表某行只显示平台名称（如微信账单仅显示“拼多多”、“京东商城”、“美团”）且看不到具体买了什么物品，`merchant` 填平台名，`note` 必须留空 `""`，`confidence` 必须设为 `"low"`，`low_confidence_reason` 填 `"仅显示平台名无商品明细"`。
    - 如果有明确商品说明（如淘宝订单图“公牛插排”、一句话“买猫砂 68”）或行业特征极其明确的连锁商户（如“特来电”、“瑞幸咖啡”、“中国电信”），提取简短物品/用途到 `note`（不超过20字），`confidence` 设为 `"high"`。
@@ -78,6 +121,7 @@ def _build_extraction_prompt(
   "items": [
     {{
       "occurred_at": "YYYY-MM-DD HH:MM:SS",
+      "has_clock_time": true,
       "amount_yuan": 38.50,
       "tx_type": "expense",
       "merchant": "商户或收款方名称",
@@ -91,7 +135,7 @@ def _build_extraction_prompt(
 }}"""
 
 
-GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
+EXTRACT_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
         "items": {
@@ -100,6 +144,7 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
                 "type": "OBJECT",
                 "properties": {
                     "occurred_at": {"type": "STRING"},
+                    "has_clock_time": {"type": "BOOLEAN"},
                     "amount_yuan": {"type": "NUMBER"},
                     "tx_type": {
                         "type": "STRING",
@@ -114,6 +159,7 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
                 },
                 "required": [
                     "occurred_at",
+                    "has_clock_time",
                     "amount_yuan",
                     "tx_type",
                     "merchant",
@@ -129,32 +175,47 @@ GEMINI_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 
-def _normalize_parsed_json(
-    data: dict[str, Any], reference_time: str, valid_categories: set[str], default_cat: str
+def _normalize_occurred_at(raw: Any, reference_time: str) -> tuple[str, bool]:
+    """返回 (YYYY-MM-DD HH:MM:SS, 是否带有时分)。无法识别的时间退回参考时间。"""
+    text = str(raw or "").strip().replace("T", " ")[:19]
+    ref = datetime.strptime(reference_time, "%Y-%m-%d %H:%M:%S")
+    for fmt, has_clock in (("%Y-%m-%d %H:%M:%S", True), ("%Y-%m-%d %H:%M", True), ("%Y-%m-%d", False)):
+        try:
+            dt = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if not has_clock:
+            dt = datetime.combine(dt.date(), ref.time())
+        if dt > ref + timedelta(days=1):
+            # 账单不会发生在未来：多半是 1 月上传的 12 月账单被补成了今年
+            try:
+                dt = dt.replace(year=ref.year - 1 if dt.year == ref.year else ref.year)
+            except ValueError:
+                return reference_time, False
+            if dt > ref + timedelta(days=1):
+                dt = dt.replace(year=dt.year - 1)
+        return dt.strftime("%Y-%m-%d %H:%M:%S"), has_clock
+    return reference_time, False
+
+
+def normalize_parsed_items(
+    raw_items: list[Any], reference_time: str, valid_categories: set[str], default_cat: str
 ) -> list[ParsedBillItem]:
-    raw_items = data.get("items") or []
+    """把模型（或外部助理）返回的 JSON 规范成 ParsedBillItem；单条不合法则跳过该条。"""
     result: list[ParsedBillItem] = []
     for it in raw_items:
-        try:
-            amt_float = float(it.get("amount_yuan", 0))
-        except (TypeError, ValueError):
+        if not isinstance(it, dict):
             continue
-        amt_cents = int(round(abs(amt_float) * 100))
+        try:
+            amt_cents = int(round(abs(float(it.get("amount_yuan", 0))) * 100))
+        except (TypeError, ValueError, OverflowError):
+            continue
         if amt_cents <= 0:
             continue
 
-        occ = str(it.get("occurred_at") or "").strip()
-        if not re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$", occ):
-            if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$", occ):
-                occ = occ + ":00"
-            elif re.match(r"^\d{4}-\d{2}-\d{2}$", occ):
-                occ = occ + " " + reference_time[11:]
-            else:
-                occ = reference_time
-
-        cat_name = str(it.get("category_name") or "").strip()
-        if cat_name not in valid_categories:
-            cat_name = default_cat
+        occ, has_clock = _normalize_occurred_at(it.get("occurred_at"), reference_time)
+        if it.get("has_clock_time") is False:
+            has_clock = False
 
         tx_type = str(it.get("tx_type") or "expense").strip().lower()
         if tx_type not in {"expense", "refund", "income", "transfer", "repayment"}:
@@ -163,6 +224,12 @@ def _normalize_parsed_json(
         conf = str(it.get("confidence") or "high").strip().lower()
         if conf not in {"high", "low"}:
             conf = "low"
+        reason = str(it.get("low_confidence_reason") or "").strip()[:150]
+
+        cat_name = str(it.get("category_name") or "").strip()
+        if cat_name not in valid_categories:
+            # 模型给了不存在的分类：归到默认分类，但必须留个问号，不能装作有把握
+            cat_name, conf, reason = default_cat, "low", reason or "AI 没能判断分类，暂归默认分类"
 
         result.append(
             ParsedBillItem(
@@ -174,139 +241,151 @@ def _normalize_parsed_json(
                 raw_excerpt=str(it.get("raw_excerpt") or "").strip()[:240],
                 category_name=cat_name,
                 confidence=conf,
-                low_confidence_reason=str(it.get("low_confidence_reason") or "").strip()[:150],
+                low_confidence_reason=reason,
+                has_clock=has_clock,
             )
         )
     return result
 
 
+def default_category_name(names: list[str]) -> str:
+    return "日常吃喝" if "日常吃喝" in names else names[0]
+
+
 async def _call_gemini(
-    settings: Settings,
-    prompt: str,
-    images: list[tuple[bytes, str]],
-) -> dict[str, Any]:
-    url = f"{settings.gemini_base_url}/v1beta/models/{settings.gemini_model}:generateContent"
-    parts: list[dict[str, Any]] = []
-    for img_bytes, mime in images:
-        parts.append(
-            {
-                "inline_data": {
-                    "mime_type": mime or "image/jpeg",
-                    "data": base64.b64encode(img_bytes).decode("ascii"),
-                }
-            }
-        )
+    model: AIModel, timeout: float, prompt: str, images: list[tuple[bytes, str]], schema: dict[str, Any]
+) -> Any:
+    parts: list[dict[str, Any]] = [
+        {"inline_data": {"mime_type": mime or "image/jpeg", "data": base64.b64encode(data).decode("ascii")}}
+        for data, mime in images
+    ]
     parts.append({"text": prompt})
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            f"{model.base_url}/v1beta/models/{model.model}:generateContent",
+            headers={"x-goog-api-key": model.api_key},
+            json={
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": {"responseMimeType": "application/json", "responseSchema": schema},
+            },
+        )
+    resp.raise_for_status()
+    reply = resp.json()["candidates"][0]["content"]["parts"]
+    return _parse_json_reply("".join(p.get("text", "") for p in reply if not p.get("thought")))
 
-    payload = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {
-            "temperature": 0.1,
-            "responseMimeType": "application/json",
-            "responseSchema": GEMINI_RESPONSE_SCHEMA,
-        },
-    }
 
-    last_err: Exception | None = None
+# 已知不接受 response_format 的 (地址, 模型)，记住后不再每次多发一个注定失败的请求
+_NO_JSON_MODE: set[tuple[str, str]] = set()
+
+
+async def _call_openai_compatible(
+    model: AIModel, timeout: float, prompt: str, images: list[tuple[bytes, str]], schema: dict[str, Any]
+) -> Any:
+    """
+    任何兼容 OpenAI chat/completions 的服务。
+
+    各家“兼容”的程度不同，只发送大家都认的字段：不带 temperature（不少新模型只接受默认值，否则报 400）；
+    response_format 被拒绝时去掉重发一次，靠提示词约束输出 JSON。
+    """
+    content: list[dict[str, Any]] = [
+        {
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{base64.b64encode(data).decode('ascii')}"},
+        }
+        for data, mime in images
+    ]
+    content.append({"type": "text", "text": prompt})
+    payload: dict[str, Any] = {"model": model.model, "messages": [{"role": "user", "content": content}]}
+    headers = {"Authorization": f"Bearer {model.api_key}"} if model.api_key else {}
+    url = f"{model.base_url}/chat/completions"
+    key = (model.base_url, model.model)
+
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        if key not in _NO_JSON_MODE:
+            json_mode = {**payload, "response_format": {"type": "json_object"}}
+            resp = await client.post(url, headers=headers, json=json_mode)
+        if key in _NO_JSON_MODE or resp.status_code in (400, 422):
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.is_success:
+                _NO_JSON_MODE.add(key)
+    resp.raise_for_status()
+    return _parse_json_reply(resp.json()["choices"][0]["message"]["content"])
+
+
+async def _call_model(
+    model: AIModel, timeout: float, prompt: str, images: list[tuple[bytes, str]], schema: dict[str, Any]
+) -> Any:
+    """调用一个模型，瞬时故障重试一次。"""
+    call = _call_gemini if model.protocol == "gemini" else _call_openai_compatible
     for attempt in range(2):
         try:
-            async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as client:
-                resp = await client.post(
-                    url,
-                    params={"key": settings.gemini_api_key},
-                    json=payload,
-                )
-                resp.raise_for_status()
-                body = resp.json()
-                text = body["candidates"][0]["content"]["parts"][0]["text"]
-                return json.loads(_strip_json_fences(text))
+            return await call(model, timeout, prompt, images, schema)
         except Exception as exc:
-            last_err = exc
-            if attempt == 0:
-                await asyncio.sleep(1.2)
-    raise RuntimeError(f"Gemini 调用失败: {last_err}")
+            # 4xx（密钥/模型名/额度）立刻重试也不会好，直接换下一个模型
+            if attempt or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500):
+                raise
+            await asyncio.sleep(1.2)
 
 
-async def _call_fallback_openai(
-    settings: Settings,
-    prompt: str,
-    images: list[tuple[bytes, str]],
-) -> dict[str, Any]:
-    url = f"{settings.fallback_base_url}/chat/completions"
-    content: list[dict[str, Any]] = []
-    for img_bytes, mime in images:
-        b64 = base64.b64encode(img_bytes).decode("ascii")
-        content.append(
-            {
-                "type": "image_url",
-                "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{b64}"},
-            }
-        )
-    content.append({"type": "text", "text": prompt})
-
-    payload = {
-        "model": settings.fallback_model,
-        "temperature": 0.1,
-        "response_format": {"type": "json_object"},
-        "messages": [{"role": "user", "content": content}],
-    }
-    headers = {"Authorization": f"Bearer {settings.fallback_api_key}"}
-
-    async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as client:
-        resp = await client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        body = resp.json()
-        text = body["choices"][0]["message"]["content"]
-        return json.loads(_strip_json_fences(text))
+async def _ask_models(
+    settings: Settings, prompt: str, images: list[tuple[bytes, str]], schema: dict[str, Any], key: str
+) -> tuple[list[Any], str]:
+    """按配置顺序逐个尝试，返回 (key 对应的数组, 实际使用的模型名)；全部失败时抛出 AIUnavailableError。"""
+    if not settings.ai_models:
+        raise AIUnavailableError("没有配置 AI 模型")
+    errors: list[str] = []
+    for model in settings.ai_models:
+        try:
+            reply = await _call_model(model, settings.ai_timeout_seconds, prompt, images, schema)
+            return _rows(reply, key), model.model
+        except Exception as exc:
+            reason = describe_ai_error(exc)
+            logger.warning("%s (%s) call failed: %s", model.role, model.model, reason)
+            errors.append(f"{model.role}失败: {reason}")
+    raise AIUnavailableError("；".join(errors))
 
 
 async def parse_with_ai(
     settings: Settings,
     reference_time: str,
     categories: list[dict[str, Any]],
-    image_files: list[tuple[Path, str]] | None = None,
+    image_file: tuple[Path, str] | None = None,
     raw_text: str = "",
 ) -> tuple[list[ParsedBillItem], str]:
     """
-    Returns (parsed_items, provider_used).
-    Tries primary Gemini first; automatically falls back to OpenAI-compatible model if Gemini fails or is unconfigured.
-    Raises AIUnavailableError if neither succeeds.
+    识别一张截图或一句话，返回 (账单条目, 实际使用的模型)。
+
+    多张截图由调用方逐张调用：一次塞十几张图会让输出过长而必然超时，且无法得知每笔账单出自哪张图。
     """
     if not categories:
         raise ValueError("分类表为空")
-    valid_cats = {c["name"] for c in categories}
-    default_cat = "日常吃喝" if "日常吃喝" in valid_cats else categories[0]["name"]
-
-    images: list[tuple[bytes, str]] = []
-    for path, mime in image_files or []:
-        images.append((path.read_bytes(), mime))
-
-    prompt = _build_extraction_prompt(
+    names = [c["name"] for c in categories]
+    images = [(image_file[0].read_bytes(), image_file[1])] if image_file else []
+    prompt = build_extraction_prompt(
         reference_time=reference_time,
         categories=categories,
         couple_aliases=settings.couple_aliases,
         extra_user_text=raw_text,
+        has_image=bool(images),
     )
+    rows, provider = await _ask_models(settings, prompt, images, EXTRACT_RESPONSE_SCHEMA, "items")
+    return normalize_parsed_items(rows, reference_time, set(names), default_category_name(names)), provider
 
-    errors: list[str] = []
 
-    if settings.gemini_api_key:
-        try:
-            data = await _call_gemini(settings, prompt, images)
-            return _normalize_parsed_json(data, reference_time, valid_cats, default_cat), "gemini"
-        except Exception as exc:
-            errors.append(str(exc))
-
-    if settings.fallback_api_key:
-        try:
-            data = await _call_fallback_openai(settings, prompt, images)
-            return _normalize_parsed_json(data, reference_time, valid_cats, default_cat), "fallback"
-        except Exception as exc:
-            errors.append(f"备用模型失败: {exc}")
-
-    if not errors:
-        raise AIUnavailableError("未配置 GEMINI_API_KEY 或 FALLBACK_API_KEY，任务已暂存等待重试或由 Muse 接管")
-    raise AIUnavailableError("；".join(errors))
+RECLASSIFY_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "mappings": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "properties": {"id": {"type": "INTEGER"}, "category_name": {"type": "STRING"}},
+                "required": ["id", "category_name"],
+            },
+        }
+    },
+    "required": ["mappings"],
+}
 
 
 async def reclassify_expenses_with_ai(
@@ -315,20 +394,18 @@ async def reclassify_expenses_with_ai(
     categories: list[dict[str, Any]],
 ) -> tuple[dict[int, str], str]:
     """
-    Batch reclassify historical expenses based on their preserved merchant/note/raw_excerpt.
-    Returns ({expense_id: new_category_name}, provider_used).
+    按保留的商户/备注/原始摘录为历史账单建议新分类，只返回建议，不落库。
+    返回 ({expense_id: 建议分类名}, 使用的模型)，仅包含建议发生变化的账单。
     """
     if not expenses:
         return {}, "none"
 
     valid_cats = {c["name"] for c in categories}
     cat_lines = "\n".join(f"- {c['name']}：{c.get('ai_hint') or ''}" for c in categories)
-    mapping: dict[int, str] = {}
-    provider_used = ""
+    sem = asyncio.Semaphore(RECLASSIFY_CONCURRENCY)
 
-    # Process in chunks of 60 records to keep token sizes snappy
-    for i in range(0, len(expenses), 60):
-        chunk = expenses[i : i + 60]
+    async def run_chunk(chunk: list[dict[str, Any]]) -> tuple[dict[int, str], str]:
+        old_names = {r["id"]: r["category_name"] for r in chunk}
         records_desc = json.dumps(
             [
                 {
@@ -343,47 +420,34 @@ async def reclassify_expenses_with_ai(
             ],
             ensure_ascii=False,
         )
-        prompt = f"""请根据最新的家庭支出分类定义，对以下历史账单记录重新归类。
+        prompt = f"""家庭支出的分类定义有调整，请找出以下历史账单中需要改分类的记录。
 最新分类列表（category_name 必须严格从以下名称中选择）：
 {cat_lines}
 
-待重分类账单 JSON：
+判断原则：
+1. old_category 是家人当时亲手选的，本身就是重要信息（例如 old_category 为“孩子”、备注只写“衣服”，说明是童装，应保持“孩子”）。
+2. 只有当商户、备注或原始摘录明确表明另一个分类更贴切，或 old_category 已不在上面的列表里时，才建议修改。
+3. 拿不准就保持原分类。只输出需要修改的记录，不需要修改的不要输出。
+
+账单 JSON：
 {records_desc}
 
 严格输出 JSON 格式：{{"mappings": [{{"id": 1, "category_name": "日常吃喝"}}]}}"""
-
-        data: dict[str, Any] | None = None
-        errors: list[str] = []
-        if settings.gemini_api_key:
+        async with sem:
+            rows, provider = await _ask_models(settings, prompt, [], RECLASSIFY_RESPONSE_SCHEMA, "mappings")
+        found: dict[int, str] = {}
+        for item in rows:
             try:
-                url = f"{settings.gemini_base_url}/v1beta/models/{settings.gemini_model}:generateContent"
-                payload = {
-                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.0, "responseMimeType": "application/json"},
-                }
-                async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds * 2) as client:
-                    resp = await client.post(url, params={"key": settings.gemini_api_key}, json=payload)
-                    resp.raise_for_status()
-                    text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-                    data = json.loads(_strip_json_fences(text))
-                    provider_used = "gemini"
-            except Exception as exc:
-                errors.append(str(exc))
+                eid, cname = int(item["id"]), str(item["category_name"]).strip()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if eid in old_names and cname in valid_cats and cname != old_names[eid]:
+                found[eid] = cname
+        return found, provider
 
-        if data is None and settings.fallback_api_key:
-            try:
-                data = await _call_fallback_openai(settings, prompt, [])
-                provider_used = "fallback"
-            except Exception as exc:
-                errors.append(str(exc))
-
-        if data is None:
-            raise AIUnavailableError("；".join(errors) or "未配置可用的 AI 模型密钥")
-
-        for item in data.get("mappings") or []:
-            eid = int(item.get("id", 0))
-            cname = str(item.get("category_name") or "").strip()
-            if eid and cname in valid_cats:
-                mapping[eid] = cname
-
-    return mapping, provider_used
+    chunks = [expenses[i : i + RECLASSIFY_CHUNK_SIZE] for i in range(0, len(expenses), RECLASSIFY_CHUNK_SIZE)]
+    results = await asyncio.gather(*(run_chunk(c) for c in chunks))
+    mapping: dict[int, str] = {}
+    for found, _ in results:
+        mapping.update(found)
+    return mapping, results[-1][1]

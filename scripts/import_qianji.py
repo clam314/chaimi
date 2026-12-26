@@ -145,6 +145,7 @@ def import_qianji_csv(csv_path: Path) -> dict[str, int | float]:
 
             # 检测相隔 <= 15 秒的同人、同金额、同原分类连点记录（不擅自删账，仅打待核对标记）
             needs_review = 0
+            review_kind = ""
             review_reason = ""
             dup_of_id = None
             prev = recent_by_user.get(uid)
@@ -154,6 +155,7 @@ def import_qianji_csv(csv_path: Path) -> dict[str, int | float]:
                 gap_sec = abs((occ_dt - prev_dt).total_seconds())
                 if prev_cents == amt_cents and prev_old_cat == old_cat and gap_sec <= 15:
                     needs_review = 1
+                    review_kind = "duplicate"
                     dup_of_id = prev_id
                     review_reason = f"历史账单疑似手抖连点重复（相隔 {int(gap_sec)} 秒）"
                     flagged_rapid_dup += 1
@@ -171,9 +173,9 @@ def import_qianji_csv(csv_path: Path) -> dict[str, int | float]:
                 INSERT INTO expenses (
                     external_id, user_id, amount_cents, occurred_at, category_id,
                     merchant, note, raw_excerpt, source, status,
-                    needs_review, review_reason, duplicate_of_id,
+                    needs_review, review_kind, review_reason, duplicate_of_id,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, 'csv_import', 'active', ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, 'csv_import', 'active', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ext_id,
@@ -184,6 +186,7 @@ def import_qianji_csv(csv_path: Path) -> dict[str, int | float]:
                     final_note,
                     f"钱迹导入:{old_cat}/{r.get('二级分类','')}/{r.get('备注','')}".strip("/"),
                     needs_review,
+                    review_kind,
                     review_reason,
                     dup_of_id,
                     created_str,

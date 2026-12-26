@@ -1,0 +1,495 @@
+"""
+业务规则回归测试：每个用例对应一条“总支出必须算对”的规则。
+运行：.venv/bin/python tests/test_business_rules.py
+"""
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import sys
+import tempfile
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import httpx
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app import ai
+from app.config import AIModel, Settings
+from app.db import CST, Database, now_cst_str
+from app.ledger import is_family_transfer, is_generic_merchant, merchant_core, merchants_compatible
+from app.main import create_app
+
+FAKE_MODEL = AIModel("主模型", "gemini", "fake-model", "http://model.test", "fake-key")
+TODAY = datetime.now(CST).replace(hour=12, minute=0, second=0, microsecond=0)
+
+
+def at(days_ago: int, hhmm: str) -> str:
+    return (TODAY - timedelta(days=days_ago)).strftime(f"%Y-%m-%d {hhmm}:00")
+
+
+def bill(when: str, yuan: float, merchant: str = "", note: str = "", **extra: Any) -> dict[str, Any]:
+    return {
+        "occurred_at": when, "amount_yuan": yuan, "tx_type": "expense", "merchant": merchant, "note": note,
+        "raw_excerpt": "", "category_name": "日常吃喝", "confidence": "high", **extra,
+    }
+
+
+class Env:
+    def __init__(self, app: Any, cfg: Settings, client: httpx.AsyncClient):
+        self.app, self.cfg, self.client = app, cfg, client
+        self.db: Database = app.state.db
+        self.processor = app.state.processor
+        self.hdr: dict[str, str] = {}
+        self.assistant = {"Authorization": "Bearer test_assistant_tok"}
+        self._img = 0
+
+    async def req(self, method: str, path: str, expect: int | None = None, **kw: Any) -> Any:
+        kw.setdefault("headers", self.hdr)
+        r = await self.client.request(method, f"/api/v1{path}", **kw)
+        if expect is not None:
+            assert r.status_code == expect, f"{method} {path} -> {r.status_code}: {r.text}"
+        return r.json()
+
+    async def text(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        with patch("app.ai._call_gemini", return_value={"items": items}):
+            return await self.req("POST", "/inbox", json={"text": "一句话", "sync": True})
+
+    async def images(self, *per_image: Any) -> dict[str, Any]:
+        """每个参数是一张截图的识别结果；传入异常表示该张识别失败。"""
+        files, answers = [], {}
+        for result in per_image:
+            self._img += 1
+            data = f"image-{self._img}".encode()
+            answers[data] = result
+            files.append(("files", (f"{self._img}.jpg", data, "image/jpeg")))
+        with patch("app.ai._call_gemini", side_effect=self.answer_by_image(answers)):
+            return await self.req("POST", "/inbox", files=files, data={"sync": "1"})
+
+    @staticmethod
+    def answer_by_image(answers: dict[bytes, Any]) -> Any:
+        async def fake(_model: Any, _timeout: float, _prompt: str, images: list[tuple[bytes, str]], *_: Any) -> Any:
+            result = answers[images[0][0]]
+            if isinstance(result, Exception):
+                raise result
+            return {"items": result}
+
+        return fake
+
+    async def total(self) -> float:
+        return (await self.req("GET", "/expenses"))["active_sum_yuan"]
+
+    async def queue(self) -> list[dict[str, Any]]:
+        return (await self.req("GET", "/review-queue"))["items"]
+
+    async def manual(self, yuan: float, when: str, **extra: Any) -> dict[str, Any]:
+        body = {"amount_yuan": yuan, "category_name": "日常吃喝", "occurred_at": when, **extra}
+        return (await self.req("POST", "/expenses", 201, json=body))["expense"]
+
+    async def resolve(self, eid: int, action: str, expect: int = 200, **extra: Any) -> dict[str, Any]:
+        return await self.req("POST", f"/expenses/{eid}/resolve", expect, json={"action": action, **extra})
+
+
+@asynccontextmanager
+async def env():
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Settings(
+            data_dir=Path(tmp), pair_code="246810", assistant_api_token="test_assistant_tok",
+            family_members=["Alice", "小波"], couple_aliases=["老婆", "老公"],
+            ai_models=[FAKE_MODEL], ai_problems=[],
+        )
+        cfg.ensure_dirs()
+        app = create_app(cfg)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            e = Env(app, cfg, client)
+            tok = await e.req("POST", "/auth/pair", 200, json={"pair_code": "246810", "user_name": "Alice"})
+            e.hdr = {"Authorization": f"Bearer {tok['token']}"}
+            client.cookies.clear()
+            yield e
+
+
+# === 去重：不多算，也不少算 ===
+
+
+async def test_one_sentence_with_equal_amounts_keeps_both():
+    async with env() as e:
+        r = await e.text([bill(at(0, "09:00"), 15, note="早餐"), bill(at(0, "09:00"), 15, note="停车")])
+        assert r["inserted_count"] == 2 and await e.total() == 30
+
+
+async def test_overlapping_screenshots_dedupe_but_same_image_twins_are_asked():
+    async with env() as e:
+        row = bill(at(1, "14:32"), 19.6, "麦当劳城东广场...")
+        await e.images([row], [bill(at(1, "14:32"), 19.6, "麦当劳(城东广场店)"), bill(at(1, "19:45"), 19.6, "麦当劳")])
+        assert await e.total() == 39.2, "重叠行只算一次，晚餐同额另算"
+        # 同一张图里两行完全相同：可能真付了两次，不能静默丢，也不能直接多算
+        await e.images([bill(at(2, "08:00"), 3, "地铁"), bill(at(2, "08:00"), 3, "地铁")])
+        q = await e.queue()
+        assert len(q) == 1 and q[0]["review_kind"] == "duplicate" and await e.total() == 42.2
+        # 下一张重叠截图又拍到这两行：都应对上号，不再新增
+        r = await e.images([bill(at(2, "08:00"), 3, "地铁"), bill(at(2, "08:00"), 3, "地铁")])
+        assert r["skipped_overlap"] == 2 and r["inserted_count"] == 0
+
+
+async def test_edited_or_discarded_rows_do_not_come_back():
+    async with env() as e:
+        rows = [bill(at(3, "10:00"), 60, "某某店"), bill(at(3, "11:00"), 500, "转账给王某", tx_type="transfer")]
+        await e.images(rows)
+        held = [x for x in await e.queue() if x["review_kind"] == "transfer"][0]
+        await e.resolve(held["id"], "discard")
+        kept = (await e.req("GET", "/expenses"))["expenses"][0]
+        await e.req("PATCH", f"/expenses/{kept['id']}", 200, json={"merchant": "改过名的店", "amount_yuan": 58, "user_name": "小波"})
+        r = await e.images(rows)
+        assert r["skipped_overlap"] == 2 and r["inserted_count"] == 0 and await e.total() == 58
+
+
+async def test_hand_records_of_every_kind_block_double_counting():
+    async with env() as e:
+        await e.text([bill(at(0, "09:00"), 89, note="插排")])
+        r = await e.images([bill(at(0, "08:50"), 89, "淘宝", note="公牛插排")])
+        assert r["flagged_review"] == 1 and await e.total() == 89
+        dup = (await e.queue())[0]
+        assert dup["duplicate_target"]["note"] == "插排"
+        await e.resolve(dup["id"], "merge_into_existing")
+        kept = (await e.req("GET", "/expenses"))["expenses"]
+        assert len(kept) == 1 and kept[0]["merchant"] == "淘宝" and kept[0]["occurred_at"] == at(0, "08:50")
+
+
+async def test_one_hand_record_offsets_only_the_nearest_screenshot_row():
+    async with env() as e:
+        lunch = await e.manual(19.6, at(1, "12:20"))
+        await e.images([bill(at(1, "19:45"), 19.6, "麦当劳"), bill(at(1, "12:18"), 19.6, "麦当劳")])
+        q = await e.queue()
+        assert len(q) == 1 and q[0]["occurred_at"] == at(1, "12:18") and q[0]["duplicate_of_id"] == lunch["id"]
+        assert await e.total() == 39.2
+
+
+async def test_order_page_and_bill_list_are_the_same_purchase():
+    async with env() as e:
+        await e.images([bill(at(1, "20:01"), 63.9, "拼多多平台商户", confidence="low")])
+        await e.images([bill(at(1, "20:00"), 63.9, "某某旗舰店", note="猫砂", category_name="居家百货")])
+        held = [x for x in await e.queue() if x["review_kind"] == "duplicate"][0]
+        assert await e.total() == 63.9
+        await e.resolve(held["id"], "merge_into_existing")
+        kept = (await e.req("GET", "/expenses"))["expenses"][0]
+        assert kept["note"] == "猫砂" and kept["category_name"] == "居家百货" and not kept["needs_review"]
+        # 两家不同的店，几分钟内刚好同额：各算各的
+        await e.images([bill(at(5, "12:00"), 20, "瑞幸咖啡")])
+        r = await e.images([bill(at(5, "12:05"), 20, "全家便利店")])
+        assert r["flagged_review"] == 0
+
+
+async def test_manual_after_screenshot_warns_without_blocking():
+    async with env() as e:
+        await e.images([bill(at(0, "08:00"), 35, "便利店")])
+        exp = await e.manual(35, at(0, "12:00"))
+        assert exp["status"] == "active" and exp["possible_duplicates"][0]["merchant"] == "便利店"
+
+
+# === 删除 / 恢复 / 裁决 ===
+
+
+async def test_deleting_the_original_releases_the_held_duplicate():
+    async with env() as e:
+        orig = await e.manual(88, at(1, "10:00"))
+        await e.images([bill(at(1, "10:20"), 88, "童装店")])
+        held = (await e.queue())[0]
+        await e.req("DELETE", f"/expenses/{orig['id']}", 200)
+        assert await e.total() == 88, "两头都落空会丢掉这笔支出"
+        await e.req("POST", f"/expenses/{orig['id']}/restore", 200)
+        assert await e.total() == 88, "撤销删除后重复项应重新挂起"
+        await e.resolve(held["id"], "merge_into_existing", target_expense_id=held["id"], expect=400)
+
+
+async def test_restore_returns_to_previous_state_and_deleted_cannot_be_confirmed():
+    async with env() as e:
+        await e.images([bill(at(1, "10:00"), 900, "转账给李某", tx_type="transfer")])
+        held = (await e.queue())[0]
+        await e.req("DELETE", f"/expenses/{held['id']}", 200)
+        await e.resolve(held["id"], "confirm", expect=409)
+        await e.req("POST", f"/expenses/{held['id']}/restore", 200)
+        assert await e.total() == 0 and (await e.queue())[0]["status"] == "pending_confirm"
+        r = await e.resolve(held["id"], "update", occurred_at=at(9, "10:00"), user_name="小波")
+        assert r["expense"]["occurred_at"] == at(9, "10:00") and r["expense"]["user_name"] == "小波"
+
+
+# === 退款 ===
+
+
+async def test_refund_takes_counted_purchase_out_of_total():
+    async with env() as e:
+        await e.images([bill(at(9, "10:00"), 199, "拼多多平台商户"), bill(at(8, "10:00"), 40, "拼多多平台商户")])
+        refund = bill(at(2, "15:00"), 199, "拼多多退款", tx_type="refund")
+        r = await e.images([refund])
+        assert r["refunds_matched"] == 1 and await e.total() == 40
+        held = (await e.queue())[0]
+        assert held["review_kind"] == "refund" and held["amount_yuan"] == 199
+        await e.resolve(held["id"], "confirm")
+        assert await e.total() == 239, "用户说其实没退"
+        await e.images([refund, bill(at(2, "16:00"), 5, "早餐铺")])
+        assert await e.total() == 244, "同一条退款再次拍到时不重复追问"
+
+
+# === 商户规则 ===
+
+
+async def test_builtin_brand_rule_yields_to_specific_item():
+    async with env() as e:
+        await e.images([
+            bill(at(1, "10:00"), 300, "山姆会员商店", note="奶粉", category_name="孩子"),
+            bill(at(1, "11:00"), 200.5, "山姆会员商店", category_name="居家百货", confidence="low"),
+            bill(at(1, "12:00"), 12, "某某物业管理有限公司", note="物业费", category_name="固定账单"),
+        ])
+        got = {x["amount_yuan"]: (x["category_name"], x["note"]) for x in (await e.req("GET", "/expenses"))["expenses"]}
+        assert got[300] == ("孩子", "奶粉")
+        assert got[200.5] == ("日常吃喝", "山姆采购")
+        assert got[12][0] == "车与交通", "小额物业=停车费，带金额区间的内置规则始终生效"
+
+
+async def test_rule_learned_from_small_payee_does_not_wave_through_large_transfer():
+    async with env() as e:
+        await e.images([bill(at(3, "08:00"), 26, "二维码收款-向(*强)付款", confidence="low")])
+        r = await e.resolve((await e.queue())[0]["id"], "update", note="买菜", save_merchant_rule=True)
+        assert r["saved_merchant_rule_id"]
+        r = await e.images([
+            bill(at(2, "08:00"), 31.5, "(*强)", confidence="low"),
+            bill(at(2, "09:00"), 5000, "转账给(*强)", tx_type="transfer", confidence="low"),
+        ])
+        assert r["flagged_review"] == 1 and await e.total() == 57.5
+        big = (await e.queue())[0]
+        await e.resolve(big["id"], "update", category_name="孩子", note="学费", save_merchant_rule=True)
+        r = await e.images([bill(at(1, "09:00"), 5000, "转账给(*强)", tx_type="transfer", confidence="low")])
+        assert r["flagged_review"] == 0, "确认过大额后，同量级不再追问"
+
+
+async def test_platforms_can_never_become_rules():
+    async with env() as e:
+        for name in ("拼多多", "拼多多平台商户", "京东商城", "微信转账", "二维码收款", "强"):
+            await e.req("POST", "/merchant-rules", 400, json={"pattern": name, "category_name": "居家百货"})
+        exp = await e.manual(10, at(0, "10:00"), merchant="美团平台商户")
+        r = await e.req("PATCH", f"/expenses/{exp['id']}", 200, json={"save_merchant_rule": True})
+        assert r["saved_merchant_rule_id"] is None
+        a = await e.req("POST", "/merchant-rules", 201, json={"pattern": "李老师", "category_name": "孩子"})
+        b = await e.req("POST", "/merchant-rules", 201, json={"pattern": "李老师", "category_name": "数码与自我"})
+        assert a["id"] == b["id"], "同关键词覆盖而不是并存两条矛盾规则"
+
+
+def test_merchant_helpers():
+    assert merchant_core("二维码收款-向(*强)付款") == merchant_core("扫二维码付款-给（*强）") == "(*强)"
+    assert merchant_core("转账给王某") == "王某" and merchant_core("向阳便利店") == "向阳便利店"
+    assert not merchants_compatible("中国移动", "中国电信") and not merchants_compatible("(*强)", "(*明)")
+    assert is_generic_merchant("京东商城平台商户") and not is_generic_merchant("京东-公牛旗舰店")
+    assert is_family_transfer("转账给老婆", ["老婆"]) and not is_family_transfer("转账给李老师", ["老婆"])
+
+
+# === 收件箱可靠性 ===
+
+
+async def test_partial_failure_only_retries_failed_images():
+    async with env() as e:
+        r = await e.images([bill(at(1, "10:00"), 10, "甲店")], RuntimeError("boom"), [bill(at(1, "11:00"), 20, "乙店")])
+        assert r["status"] == "waiting_retry" and await e.total() == 30, "成功的图片先入账"
+        rows = (await e.req("GET", "/expenses"))["expenses"]
+        assert rows[0]["image_url"] != rows[1]["image_url"], "每笔账单关联到自己的原图"
+        seen: list[bytes] = []
+
+        async def only_failed(_m: Any, _t: float, _p: str, images: list[tuple[bytes, str]], *_: Any) -> Any:
+            seen.append(images[0][0])
+            return {"items": [bill(at(1, "12:00"), 5, "丙店")]}
+
+        with patch("app.ai._call_gemini", side_effect=only_failed):
+            r = await e.req("POST", f"/inbox/{r['job_id']}/retry", 200)
+        assert r["status"] == "done" and seen == [b"image-2"] and await e.total() == 35
+        job = (await e.req("GET", "/inbox/recent"))["jobs"][0]
+        assert job["summary"]["inserted_count"] == 3
+
+
+async def test_interrupted_job_recovers_on_restart_and_backoff_never_strands():
+    async with env() as e:
+        with patch("app.ai._call_gemini", side_effect=RuntimeError("down")):
+            jid = (await e.req("POST", "/inbox", json={"text": "停车 10", "sync": True}))["job_id"]
+        with e.db.session() as conn:
+            conn.execute("UPDATE inbox_jobs SET status = 'processing', retry_count = 25 WHERE id = ?", (jid,))
+        assert e.processor.recover_interrupted_jobs() == 1
+        with patch("app.ai._call_gemini", return_value={"items": [bill(at(0, "10:00"), 10, note="停车")]}):
+            assert await e.processor.retry_pending_jobs_once() == 1
+        assert await e.total() == 10
+
+
+async def test_network_retry_makes_one_job_and_jobs_can_be_discarded():
+    async with env() as e:
+        with patch("app.ai._call_gemini", side_effect=RuntimeError("down")):
+            r = await e.req("POST", "/inbox", json={"text": "停车 10", "sync": True, "request_id": "t1"})
+            again = await e.req("POST", "/inbox", json={"text": "停车 10", "sync": True, "request_id": "t1"})
+        assert r["status"] == "waiting_retry" and again["job_id"] == r["job_id"], "网络重试不产生两条任务"
+        await e.req("POST", f"/inbox/{r['job_id']}/discard", 200)
+        assert (await e.req("GET", "/meta"))["counts"]["waiting_inbox_count"] == 0
+
+
+async def test_unreadable_image_can_be_uploaded_again():
+    async with env() as e:
+        up = {"files": [("files", ("x.jpg", b"same-bytes", "image/jpeg"))], "data": {"sync": "1"}}
+        with patch("app.ai._call_gemini", return_value={"items": []}):
+            assert (await e.req("POST", "/inbox", **up))["inserted_count"] == 0
+        with patch("app.ai._call_gemini", return_value={"items": [bill(at(0, "10:00"), 9, "店")]}):
+            assert (await e.req("POST", "/inbox", **up))["inserted_count"] == 1
+        assert (await e.req("POST", "/inbox", **up))["status"] == "duplicate_file_skipped"
+
+
+def test_ai_output_normalization_and_error_text():
+    cats = {"日常吃喝", "孩子"}
+    items = ai.normalize_parsed_items(
+        [
+            bill("2026-12-30 20:15:00", 10), bill("2026-01-02", 11), bill("乱写", 12),
+            bill("2026-01-02 08:00", 13, category_name="不存在"), "垃圾",
+        ],
+        "2026-01-03 09:00:00", cats, "日常吃喝",
+    )
+    assert [i.occurred_at for i in items] == [
+        "2025-12-30 20:15:00", "2026-01-02 09:00:00", "2026-01-03 09:00:00", "2026-01-02 08:00:00",
+    ]
+    assert [i.has_clock for i in items] == [True, False, False, True]
+    assert items[3].confidence == "low", "分类不存在时要留问号"
+    req = httpx.Request("POST", "https://example.invalid/v1?key=SECRET")
+    err = httpx.HTTPStatusError("SECRET in url", request=req, response=httpx.Response(400, request=req))
+    assert "SECRET" not in ai.describe_ai_error(err)
+
+
+# === 核对队列与统计口径 ===
+
+
+async def test_only_category_doubts_expire():
+    async with env() as e:
+        await e.images([bill(at(1, "08:00"), 26, "向(*强)付款", confidence="low")])
+        old = await e.manual(9, at(200, "10:00"))
+        await e.req("PATCH", f"/expenses/{old['id']}", 200, json={"needs_review": True})
+        with e.db.session() as conn:
+            conn.execute("UPDATE expenses SET created_at = '2020-01-01 00:00:00'")
+        assert len(await e.queue()) == 2, "刚打的问号不能因为账单旧就立刻消失"
+        with e.db.session() as conn:
+            conn.execute("UPDATE expenses SET updated_at = '2020-01-01 00:00:00'")
+            conn.execute("UPDATE expenses SET review_kind = 'duplicate' WHERE id = ?", (old["id"],))
+        assert [x["id"] for x in await e.queue()] == [old["id"]], "疑似重复不会过期作废"
+
+
+async def test_nightly_review_sees_backfilled_old_bills():
+    async with env() as e:
+        await e.images([bill(at(8, "10:00"), 70, "上周的店")])
+        r = await e.req("GET", "/review-queue?recent_days=2", headers=e.assistant)
+        assert [x["merchant"] for x in r["recent_active_expenses"]] == ["上周的店"]
+
+
+async def test_stats_compare_same_span_and_show_pending():
+    from app.main import _same_span_end
+
+    now = datetime(2026, 3, 31, 9, 0, tzinfo=CST)
+    assert _same_span_end("2026-03", "2026-02", now) == "2026-02-31"
+    assert _same_span_end("2026-02", "2026-01", now) is None
+    assert _same_span_end("2026", "2025", now) == "2025-03-31"
+    async with env() as e:
+        await e.images([bill(at(0, "08:00"), 800, "转账给某人", tx_type="transfer")])
+        s = await e.req("GET", "/stats/monthly", 200)
+        assert s["is_partial"] and s["pending_count"] == 1 and s["pending_yuan"] == 800 and s["total_yuan"] == 0
+        await e.req("GET", "/stats/monthly?month=2026-13", 400)
+
+
+async def test_reclassify_previews_then_applies_and_can_be_undone():
+    async with env() as e:
+        exp = await e.manual(30, at(0, "10:00"), note="猫砂")
+        answer = {"mappings": [{"id": exp["id"], "category_name": "居家百货"}, {"id": 999, "category_name": "孩子"}]}
+        with patch("app.ai._call_gemini", return_value=answer):
+            p = await e.req("POST", "/categories/reclassify", 200, json={})
+        assert len(p["changes"]) == 1
+        assert (await e.req("GET", "/expenses"))["expenses"][0]["category_name"] == "日常吃喝", "预览不落库"
+        r = await e.req("POST", "/categories/reclassify", 200, json={"apply": p["changes"]})
+        assert r["changed_count"] == 1
+        c = p["changes"][0]
+        undo = [{"id": c["id"], "from_category_id": c["to_category_id"], "to_category_id": c["from_category_id"]}]
+        await e.req("POST", "/categories/reclassify", 200, json={"apply": undo})
+        assert (await e.req("GET", "/expenses"))["expenses"][0]["category_name"] == "日常吃喝"
+
+
+# === 身份与输入校验 ===
+
+
+async def test_member_attribution_and_validation():
+    async with env() as e:
+        ok = {"amount_yuan": 1, "category_name": "孩子"}
+        for name in ("小波".encode(), b"%E5%B0%8F%E6%B3%A2"):
+            r = await e.req("POST", "/expenses", 201, headers={**e.assistant, "X-User-Name": name}, json=ok)
+            assert r["expense"]["user_name"] == "小波"
+        await e.req("POST", "/expenses", 400, headers=e.assistant, json={**ok, "user_name": "不存在"})
+        await e.req("POST", "/expenses", 400, headers={**e.assistant, "X-User-Name": "nobody"}, json=ok)
+        for bad in ({"amount_cents": -5}, {"amount_yuan": "inf"}, {"occurred_at": "abc"}, {"category_id": "x"}):
+            await e.req("POST", "/expenses", 400, json={**ok, **bad})
+        await e.req("POST", "/categories", 409, json={"name": "孩子"})
+
+
+async def test_pairing_is_throttled_and_public_example_token_rejected():
+    async with env() as e:
+        codes = []
+        for i in range(8):
+            r = await e.client.post("/api/v1/auth/pair", json={"pair_code": f"{i:04d}", "user_name": "Alice"})
+            codes.append(r.status_code)
+        assert codes == [403] * 5 + [429] * 3
+        e.cfg.assistant_api_token = "jz_muse_secret_change_me"
+        await e.req("GET", "/meta", 401, headers={"Authorization": "Bearer jz_muse_secret_change_me"})
+        tok = e.hdr["Authorization"].split()[1]
+        await e.req("GET", f"/export/csv?token={tok}", 401, headers={})
+
+
+def test_old_database_is_upgraded_in_place():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "old.db"
+        db = Database(path)
+        db.init_and_seed(["Alice"], [])
+        now = now_cst_str()
+        conn = sqlite3.connect(path)
+        for idx in ("idx_expenses_bill_key", "idx_inbox_request_id"):
+            conn.execute(f"DROP INDEX {idx}")
+        for table, col in (
+            ("merchant_rules", "origin"), ("inbox_jobs", "request_id"), ("inbox_jobs", "result_json"),
+            ("expenses", "review_kind"), ("expenses", "bill_key"), ("expenses", "refund_at"),
+            ("expenses", "status_before_delete"),
+        ):
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
+        conn.execute("ALTER TABLE expenses RENAME COLUMN reviewed TO reviewed_by_muse")
+        ins = (
+            "INSERT INTO expenses (user_id, amount_cents, occurred_at, category_id, source, status, needs_review,"
+            " review_reason, duplicate_of_id, merchant, created_at, updated_at) VALUES (1, 500, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        t = "2026-01-01 01:02:03"
+        conn.execute(ins, (t, "csv_import", "active", 0, "", None, "", now, now))
+        conn.execute(ins, (t, "csv_import", "active", 0, "历史账单疑似手抖连点重复（相隔 1 秒）", 1, "", now, now))
+        conn.execute(ins, (t, "ai_image", "pending_confirm", 1, "大额", None, "转账给某人", now, now))
+        conn.execute(ins, (t, "muse", "active", 0, "", None, "", now, now))
+        conn.commit()
+        conn.close()
+        db.init_and_seed(["Alice"], [])
+        db.init_and_seed(["Alice"], [])  # 重复启动应幂等
+        with db.session() as c:
+            rows = c.execute("SELECT needs_review, review_kind, bill_key FROM expenses ORDER BY id").fetchall()
+            assert [tuple(r)[:2] for r in rows] == [(0, ""), (1, "duplicate"), (1, "transfer"), (0, "")]
+            assert rows[2]["bill_key"] == "1|2026-01-01 01:02|500|转账给某人"
+            last = c.execute("SELECT source, reviewed FROM expenses ORDER BY id DESC LIMIT 1").fetchone()
+            assert tuple(last) == ("assistant", 0), "旧版写死的助理名字换成通用来源"
+            assert c.execute("SELECT COUNT(*) FROM merchant_rules WHERE origin != 'builtin'").fetchone()[0] == 0
+
+
+def run_tests(namespace: dict[str, Any]) -> None:
+    tests = [(n, f) for n, f in namespace.items() if n.startswith("test_") and callable(f)]
+    for name, fn in tests:
+        result = fn()
+        if asyncio.iscoroutine(result):
+            asyncio.run(result)
+        print(f"  ok  {name}")
+    print(f"ALL {len(tests)} TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    run_tests(dict(globals()))

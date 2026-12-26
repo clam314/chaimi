@@ -24,6 +24,7 @@
       <div id="pair-members" class="pair-members"></div>
       <input id="pair-code-input" type="password" inputmode="numeric" placeholder="输入家庭配对码" autocomplete="off" />
       <button id="pair-submit-btn" class="btn-primary full-width">进入账本</button>
+      <button id="pair-cancel-btn" type="button" class="btn-outline full-width mt-12 hidden">返回</button>
       <div id="pair-error" class="form-error"></div>
     </div>
   </div>
@@ -34,7 +35,7 @@
     <section id="tab-record" class="tab-page active">
       <div class="record-layout">
         <!-- 顶部：随手丢截图 / 一句话收件箱 -->
-        <div class="inbox-drop-bar">
+        <div id="inbox-drop-bar" class="inbox-drop-bar hidden">
           <label class="upload-pill" for="inbox-file-input">
             <span>📷 传截图</span>
             <input id="inbox-file-input" type="file" accept="image/*" multiple class="sr-only" />
@@ -184,9 +185,16 @@
             <button type="button" id="add-cat-open-btn" class="btn-mini">+ 新增分类</button>
           </div>
           <div id="settings-cat-list" class="settings-cat-list"></div>
-          <div class="mt-12">
-            <button type="button" id="reclassify-btn" class="btn-outline full-width">✨ 按最新分类规则 AI 重新整理历史账单</button>
+          <div id="reclassify-wrap" class="mt-12 hidden">
+            <button type="button" id="reclassify-btn" class="btn-outline full-width">✨ 让 AI 按最新分类检查历史账单（先预览再改）</button>
           </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-header">
+            <h3>AI 接入情况</h3>
+          </div>
+          <div id="ai-status-list" class="rules-list"></div>
         </div>
 
         <div class="section-card">

@@ -5,6 +5,9 @@ import hmac
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from urllib.parse import unquote
+
+from starlette.exceptions import HTTPException
 from starlette.requests import Request
 
 from app.config import Settings
@@ -15,7 +18,7 @@ COOKIE_NAME = "jz_token"
 
 @dataclass
 class Actor:
-    kind: str  # "user" | "muse"
+    kind: str  # "user" | "assistant"
     user_id: int
     user_name: str
 
@@ -45,10 +48,17 @@ def extract_raw_token(request: Request) -> str:
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     cookie_tok = request.cookies.get(COOKIE_NAME, "").strip()
-    if cookie_tok:
-        return cookie_tok
-    q_tok = request.query_params.get("token", "").strip()
-    return q_tok
+    # 不接受 ?token= 形式：长效凭证会留在代理日志与浏览器历史里
+    return cookie_tok
+
+
+def _header_text(raw: str) -> str:
+    """HTTP 头按 latin-1 解码，中文成员名需还原为 UTF-8；同时兼容百分号编码。"""
+    try:
+        raw = raw.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return unquote(raw).strip()
 
 
 def resolve_actor(request: Request, db: Database, settings: Settings) -> Actor | None:
@@ -56,20 +66,21 @@ def resolve_actor(request: Request, db: Database, settings: Settings) -> Actor |
     if not raw:
         return None
 
-    # Check Muse static API token first
-    if settings.muse_api_token and hmac.compare_digest(raw, settings.muse_api_token):
-        # Muse can optionally specify acting user via X-Act-As-User or query/body later;
+    # Check the external assistant's static API token first
+    if settings.assistant_enabled and hmac.compare_digest(raw.encode(), settings.assistant_api_token.encode()):
+        # The assistant can optionally specify acting user via X-User-Name or body user_name;
         # default user_id is the first configured family member
-        act_as = request.headers.get("X-User-Name", "").strip()
+        act_as = _header_text(request.headers.get("X-User-Name", ""))
         with db.session() as conn:
-            row = None
             if act_as:
                 row = conn.execute("SELECT id, name FROM users WHERE name = ?", (act_as,)).fetchone()
-            if not row:
+                if not row:
+                    raise HTTPException(status_code=400, detail=f"X-User-Name 不是有效的家庭成员: {act_as}")
+            else:
                 row = conn.execute("SELECT id, name FROM users ORDER BY id ASC LIMIT 1").fetchone()
             if not row:
                 return None
-            return Actor(kind="muse", user_id=row["id"], user_name=row["name"])
+            return Actor(kind="assistant", user_id=row["id"], user_name=row["name"])
 
     # Check paired family member token
     th = hash_token(raw)

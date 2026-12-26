@@ -11,7 +11,7 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.config import Settings
+from app.config import AIModel, Settings
 from app.main import create_app
 
 
@@ -20,11 +20,10 @@ async def run_all_tests() -> None:
         cfg = Settings(
             data_dir=Path(tmpdir),
             pair_code="2468",
-            muse_api_token="test_muse_tok",
+            assistant_api_token="test_assistant_tok",
             family_members=["Alice", "Bob"],
             couple_aliases=["Alice", "Bob", "老婆", "老公"],
-            gemini_api_key="",
-            fallback_api_key="",
+            ai_models=[],
         )
         cfg.ensure_dirs()
         app = create_app(cfg)
@@ -49,7 +48,7 @@ async def run_all_tests() -> None:
             r_alice = await client.post("/api/v1/auth/pair", json={"pair_code": "2468", "user_name": "Alice"})
             assert r_alice.status_code == 200
             alice_hdr = {"Authorization": f"Bearer {r_alice.json()['token']}"}
-            muse_hdr = {"Authorization": "Bearer test_muse_tok"}
+            assistant_hdr = {"Authorization": "Bearer test_assistant_tok"}
 
             # 3. 成员手动快记 + request_id 幂等防重 + 删改恢复
             r_man1 = await client.post(
@@ -76,10 +75,10 @@ async def run_all_tests() -> None:
             )
             assert r_man_dup.json()["expense"]["id"] == man_id
 
-            # 4. Muse 在家语音直接批量入账
-            r_muse_add = await client.post(
+            # 4. 外部助理在家语音直接批量入账
+            r_assistant_add = await client.post(
                 "/api/v1/expenses",
-                headers=muse_hdr,
+                headers=assistant_hdr,
                 json={
                     "items": [
                         {
@@ -99,19 +98,22 @@ async def run_all_tests() -> None:
                     ]
                 },
             )
-            assert r_muse_add.status_code == 201 and r_muse_add.json()["count"] == 2
+            assert r_assistant_add.status_code == 201 and r_assistant_add.json()["count"] == 2
 
-            # 5. Gemini 与备用模型均未连通：原图安全落盘进入 waiting_retry，同图二传自动跳过，Muse 接管完结
+            # 5. 没配 AI 模型、只接了外部助理：原图安全落盘等助理来取，同图二传自动跳过，助理识别后完结
             fake_img = b"\xff\xd8\xff\xe0fake_jpeg_screenshot_1"
             r_up = await client.post(
                 "/api/v1/inbox",
                 headers=bob_hdr,
-                files=[("files", ("bill1.jpg", fake_img, "image/jpeg"))],
+                files=[
+                    ("files", ("bill1.jpg", fake_img, "image/jpeg")),
+                    ("files", ("bill2.jpg", b"\xff\xd8\xff\xe0fake_jpeg_screenshot_2", "image/jpeg")),
+                ],
                 data={"sync": "1"},
             )
             assert r_up.status_code == 200
             up_body = r_up.json()
-            assert up_body["status"] == "waiting_retry"
+            assert up_body["status"] == "pending"
             stuck_job_id = up_body["job_id"]
 
             # 同一张图重复上传直接拦截跳过
@@ -122,13 +124,13 @@ async def run_all_tests() -> None:
             )
             assert r_up_dup.json()["status"] == "duplicate_file_skipped"
 
-            # Muse 查询滞留任务并接管回填（测试全套过滤、重叠行去重、手记撞车、陌生码、大额转账、物业小额停车规则）
-            r_pend = await client.get("/api/v1/inbox/pending", headers=muse_hdr)
+            # 助理拉取待识别任务并回填（测试全套过滤、重叠行去重、手记撞车、陌生码、大额转账、物业小额停车规则）
+            r_pend = await client.get("/api/v1/inbox/pending", headers=assistant_hdr)
             assert len(r_pend.json()["pending_jobs"]) == 1
 
             r_complete = await client.post(
                 f"/api/v1/inbox/{stuck_job_id}/complete",
-                headers=muse_hdr,
+                headers=assistant_hdr,
                 json={
                     "items": [
                         # (a) 退款：应被直接丢弃
@@ -161,8 +163,9 @@ async def run_all_tests() -> None:
                             "category_name": "日常吃喝",
                             "confidence": "high",
                         },
-                        # (d) 连续截图重叠行测试：同一分钟同金额同商户两条 -> 只进 1 条；不同时段同金额 -> 正常进第 2 条！
+                        # (d) 连续截图重叠行测试：两张图里同一分钟同金额同商户 -> 只进 1 条；不同时段同金额 -> 正常进第 2 条！
                         {
+                            "file_index": 0,
                             "occurred_at": "2026-12-26 14:32:00",
                             "amount_yuan": 19.6,
                             "tx_type": "expense",
@@ -172,6 +175,7 @@ async def run_all_tests() -> None:
                             "confidence": "high",
                         },
                         {
+                            "file_index": 1,
                             "occurred_at": "2026-12-26 14:32:15",
                             "amount_yuan": 19.6,
                             "tx_type": "expense",
@@ -240,7 +244,7 @@ async def run_all_tests() -> None:
             assert exps[0]["needs_review"] is False
 
             # 6. 核对队列裁决测试：合并撞车账单、记住 (*强) 规则、忽略私人转账
-            rq = (await client.get("/api/v1/review-queue?recent_days=2", headers=muse_hdr)).json()
+            rq = (await client.get("/api/v1/review-queue?recent_days=2", headers=assistant_hdr)).json()
             assert rq["count"] == 3
 
             for item in rq["items"]:
@@ -248,14 +252,14 @@ async def run_all_tests() -> None:
                     # 合并到原手记账单：原手记账单自动获得“美团外卖 / 猪脚饭”备注，总额不变
                     res = await client.post(
                         f"/api/v1/expenses/{item['id']}/resolve",
-                        headers=muse_hdr,
+                        headers=assistant_hdr,
                         json={"action": "merge_into_existing"},
                     )
                     assert res.status_code == 200
                 elif "*强" in item["merchant"]:
                     res = await client.post(
                         f"/api/v1/expenses/{item['id']}/resolve",
-                        headers=muse_hdr,
+                        headers=assistant_hdr,
                         json={
                             "action": "update",
                             "category_name": "日常吃喝",
@@ -268,26 +272,28 @@ async def run_all_tests() -> None:
                 elif "王某" in item["merchant"]:
                     res = await client.post(
                         f"/api/v1/expenses/{item['id']}/resolve",
-                        headers=muse_hdr,
+                        headers=assistant_hdr,
                         json={"action": "discard"},
                     )
                     assert res.status_code == 200
 
-            rq_after = (await client.get("/api/v1/review-queue", headers=muse_hdr)).json()
+            rq_after = (await client.get("/api/v1/review-queue", headers=assistant_hdr)).json()
             assert rq_after["count"] == 0
 
             # 验证原手记账单已被补全备注“猪脚饭”，且总金额不变
             man_updated = (await client.get("/api/v1/expenses?keyword=猪脚饭", headers=bob_hdr)).json()["expenses"]
             assert len(man_updated) == 1 and man_updated[0]["id"] == man_id
 
-            # 7. 测试主模型 Gemini 报错时自动降级到 Fallback 备用模型，且记住的 (*强) 直接免审入账
-            cfg.gemini_api_key = "fake_gemini_key"
-            cfg.fallback_api_key = "fake_fallback_key"
+            # 7. 测试主模型报错时自动切换到备用模型，且记住的 (*强) 直接免审入账
+            cfg.ai_models = [
+                AIModel("主模型", "gemini", "model-a", "http://primary.test", "fake_key"),
+                AIModel("备用模型", "openai", "model-b", "http://backup.test/v1", "fake_key"),
+            ]
 
-            async def fail_gemini(*args, **kwargs):
-                raise RuntimeError("Simulated Gemini connection timeout")
+            async def fail_primary(*args, **kwargs):
+                raise RuntimeError("Simulated connection timeout")
 
-            async def ok_fallback(*args, **kwargs):
+            async def ok_backup(*args, **kwargs):
                 return {
                     "items": [
                         {
@@ -304,8 +310,8 @@ async def run_all_tests() -> None:
                     ]
                 }
 
-            with patch("app.ai._call_gemini", side_effect=fail_gemini), patch(
-                "app.ai._call_fallback_openai", side_effect=ok_fallback
+            with patch("app.ai._call_gemini", side_effect=fail_primary), patch(
+                "app.ai._call_openai_compatible", side_effect=ok_backup
             ):
                 r_fb = await client.post(
                     "/api/v1/inbox",
@@ -313,14 +319,14 @@ async def run_all_tests() -> None:
                     json={"text": "向(*强)付款 31.5", "sync": True},
                 )
                 fb_body = r_fb.json()
-                assert fb_body["status"] == "done" and fb_body["provider"] == "fallback"
+                assert fb_body["status"] == "done" and fb_body["provider"] == "model-b"
                 # 因为 (*强) 已被写入记忆表，不仅自动归入“日常吃喝/买菜”，而且 flagged_review == 0！
                 assert fb_body["flagged_review"] == 0
 
             # 8. 测试在线 SQLite 热备份与 CSV 导出
             r_csv = await client.get("/api/v1/export/csv", headers=alice_hdr)
             assert r_csv.status_code == 200 and "猪脚饭" in r_csv.text
-            r_bak = await client.get("/api/v1/admin/backup", headers=muse_hdr)
+            r_bak = await client.get("/api/v1/admin/backup", headers=assistant_hdr)
             assert r_bak.status_code == 200 and r_bak.content[:16] == b"SQLite format 3\x00"
 
     print("ALL E2E TESTS PASSED!")
