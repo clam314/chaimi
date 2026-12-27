@@ -227,6 +227,7 @@ PUBLIC = {
     "POST /auth/invite", "POST /auth/invite/accept",
 }
 ADMIN_ONLY = {
+    "GET /flow",
     "GET /members", "POST /members/invites", "DELETE /members/invites/1", "PATCH /members/1",
     "GET /keys", "POST /keys", "PATCH /keys/1", "DELETE /keys/1",
     "GET /ai", "DELETE /ai", "PUT /ai/1", "DELETE /ai/1", "POST /ai/1/test",
@@ -317,9 +318,9 @@ async def test_changes_are_recorded_and_can_be_restored():
         await e.req("POST", f"/activity/{edited['id']}/undo", 200)
         assert await e.total() == 35
         await e.req("POST", f"/activity/{edited['id']}/undo", 409)
-        latest = (await e.req("GET", "/activity"))["items"][0]
+        latest = (await e.req("GET", "/changes"))["items"][0]
         assert latest["title"].startswith("恢复了 小波") and latest["can_undo"]
-        await e.req("POST", f"/activity/{latest['id']}/undo", 200)
+        await e.req("POST", f"/changes/{latest['id']}/undo", 200)
         assert await e.total() == 3.5, "恢复本身也能再撤回"
 
 

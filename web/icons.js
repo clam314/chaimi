@@ -21,8 +21,17 @@ export const UI_ICONS = {
   download: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m0 0-4-4m4 4 4-4M4.5 18.5h15"/></svg>`,
   trash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M9.5 3.8h5M6.8 7l.9 12a2 2 0 0 0 2 1.8h4.6a2 2 0 0 0 2-1.8l.9-12"/></svg>`,
   image: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><circle cx="9" cy="9.5" r="1.4"/><path d="m20.5 15.5-4.7-4.5L7 19.5"/></svg>`,
-  emptyLedger: `<svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="10" width="36" height="44" rx="8" stroke-opacity="0.35"/><path d="M23 24h18M23 33h12M23 42h8" stroke-opacity="0.5"/><circle cx="44" cy="42" r="9" fill="#FFF3EB" stroke="#D96B27"/><path d="M41 42h6M44 39v6" stroke="#D96B27"/></svg>`,
-  brandMark: `<svg viewBox="0 0 40 40" fill="none"><rect width="40" height="40" rx="12" fill="#1C1917"/><circle cx="20" cy="16.5" r="6.5" fill="#E07A38"/><path d="M17.6 13.8 20 16.5l2.4-2.7M20 16.5v4.3M17.8 17.6h4.4M17.8 19.4h4.4" stroke="#FFF9F2" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 27.2h15M15 31.2h10" stroke="#F5F3EE" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round"/></svg>`,
+  multiSelect: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="4"/><path d="m8.5 12 2.4 2.4 4.8-4.8"/></svg>`,
+  inboxRecords: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5V6.8A2.3 2.3 0 0 1 6.3 4.5h11.4A2.3 2.3 0 0 1 20 6.8v10.4a2.3 2.3 0 0 1-2.3 2.3H6.3A2.3 2.3 0 0 1 4 17.2v-3.7Z"/><path d="M4 13.5h4.6l1.4 2h4l1.4-2H20"/><path d="M8.5 9h7"/></svg>`,
+  lock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="4.5" y="10.5" width="15" height="10" rx="3"/><path d="M8 10.5V7.8a4 4 0 0 1 8 0v2.7"/></svg>`,
+  devices: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="12" height="15" rx="2.5"/><rect x="13.5" y="8.5" width="7" height="11" rx="2" fill="var(--surface, #fff)"/><path d="M8.5 16.5h2"/></svg>`,
+  history: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3.8 12a8.2 8.2 0 1 0 2.3-5.7L3.8 8.5"/><path d="M3.8 4.5v4h4"/><path d="M12 8.2v4.1l2.7 1.6"/></svg>`,
+  adminPortal: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7.2" height="7.2" rx="2"/><rect x="13.3" y="3.5" width="7.2" height="7.2" rx="2"/><rect x="3.5" y="13.3" width="7.2" height="7.2" rx="2"/><rect x="13.3" y="13.3" width="7.2" height="7.2" rx="2"/></svg>`,
+  users: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.5" cy="8.5" r="3.2"/><path d="M3.8 19a5.7 5.7 0 0 1 11.4 0"/><circle cx="16.8" cy="9.5" r="2.4"/><path d="M16.5 14.5a4.5 4.5 0 0 1 4 4.5"/></svg>`,
+  backup: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="6.2" rx="7.5" ry="2.7"/><path d="M4.5 6.2v5.6c0 1.5 3.4 2.7 7.5 2.7s7.5-1.2 7.5-2.7V6.2"/><path d="M4.5 11.8v5.8c0 1.5 3.4 2.7 7.5 2.7s7.5-1.2 7.5-2.7v-5.8"/></svg>`,
+  uploadCsv: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.2A2.2 2.2 0 0 0 5 5.7v12.6a2.2 2.2 0 0 0 2.2 2.2h9.6a2.2 2.2 0 0 0 2.2-2.2V8.5L14 3.5Z"/><path d="M14 3.5v5h5"/><path d="M12 16.5v-5m0 0-2.3 2.3M12 11.5l2.3 2.3"/></svg>`,
+  emptyLedger: `<svg viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="10" width="36" height="44" rx="8" stroke-opacity="0.35"/><path d="M23 24h18M23 33h12M23 42h8" stroke-opacity="0.5"/><circle cx="44" cy="42" r="9" fill="#F4F4F2" stroke="#18181B"/><path d="M41 42h6M44 39v6" stroke="#18181B"/></svg>`,
+  brandMark: `<svg viewBox="0 0 40 40" fill="none"><rect width="40" height="40" rx="12" fill="#18181B"/><circle cx="20" cy="16.5" r="6.5" fill="#E07A38"/><path d="M17.6 13.8 20 16.5l2.4-2.7M20 16.5v4.3M17.8 17.6h4.4M17.8 19.4h4.4" stroke="#FFF9F2" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.5 27.2h15M15 31.2h10" stroke="#F5F3EE" stroke-opacity="0.55" stroke-width="2" stroke-linecap="round"/></svg>`,
 };
 
 /**
@@ -120,7 +129,7 @@ export function getCategoryVisual(name = "", rawEmoji = "") {
   let hash = 0;
   for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) | 0;
   const pal = FALLBACK_PALETTES[Math.abs(hash) % FALLBACK_PALETTES.length];
-  const glyph = rawEmoji || (name ? name.slice(0, 1) : "•");
+  const glyph = rawEmoji || (name ? [...name][0] : "•");
   return {
     color: pal.color,
     bg: pal.bg,

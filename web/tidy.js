@@ -10,6 +10,7 @@ let listed = []; // 流水页现在列着的账单
 let picked = null; // 选中的账单编号；null 是没在多选
 
 export const isPicking = () => picked !== null;
+export const cancelPicking = () => setPicking(false);
 
 /** 流水重画之后调用：已经不在列表里的不再算选中，免得改到看不见的账 */
 export function syncPicks(expenses) {
@@ -32,14 +33,17 @@ const pickedBills = () => listed.filter((e) => picked.has(e.id));
 const sumText = (bills) => yuan(bills.reduce((sum, e) => sum + e.amount_cents, 0) / 100);
 
 function paint() {
-  $("expenses-timeline").classList.toggle("is-picking", isPicking());
-  $("pick-bar").classList.toggle("hidden", !isPicking());
-  if (!isPicking()) return;
+  const active = isPicking();
+  $("expenses-timeline").classList.toggle("is-picking", active);
+  $("pick-bar").classList.toggle("hidden", !active);
+  $("pick-btn").classList.toggle("is-active", active);
+  $("pick-btn-label").textContent = active ? "完成多选" : "多选";
+  if (!active) return;
   document.querySelectorAll("#expenses-timeline .exp-row").forEach((row) => {
     row.classList.toggle("is-picked", picked.has(Number(row.dataset.expId)));
   });
-  $("pick-summary").textContent = picked.size ? `已选 ${picked.size} 笔 ${sumText(pickedBills())}` : "点一下要整理的账单";
-  $("pick-all-btn").textContent = picked.size && picked.size === listed.length ? "全不选" : `全选 ${listed.length} 笔`;
+  $("pick-summary").textContent = picked.size ? `已选 ${picked.size} 笔 · ${sumText(pickedBills())}` : "轻点下方流水即可批量勾选";
+  $("pick-all-btn").textContent = picked.size && picked.size === listed.length ? "全不选" : `全选 (${listed.length})`;
   $("pick-move-btn").disabled = $("pick-del-btn").disabled = !picked.size;
 }
 
@@ -126,18 +130,24 @@ export async function openTrash() {
       <p class="sheet-text">删除、合并掉和已全额退款的账单都在这里，不计入总支出，也不会自动清空。</p>
       ${
         bills
-          .map(
-            (e) => `
-            <div class="rule-row">
-              <div style="min-width:0;">
-                <strong>${escapeHtml(billName(e))} ${yuan(e.amount_yuan)}</strong>
-                ${whyDeleted(e) ? `<span class="mini-tag">${whyDeleted(e)}</span>` : ""}
-                <div class="hint-text">${escapeHtml(`${e.occurred_at.slice(0, 10)} · ${e.user_name} · ${e.category_name}`)}</div>
-                <div class="hint-text">${when(e.updated_at)} 移除</div>
+          .map((e) => {
+            const vis = getCategoryVisual(e.category_name, e.category_icon);
+            return `
+            <div class="rule-row trash-row">
+              <div class="set-cat-left">
+                <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+                <div style="min-width:0;">
+                  <div>
+                    <strong>${escapeHtml(billName(e))} · ${yuan(e.amount_yuan)}</strong>
+                    ${whyDeleted(e) ? ` <span class="mini-tag">${whyDeleted(e)}</span>` : ""}
+                  </div>
+                  <div class="hint-text">${escapeHtml(`${e.occurred_at.slice(0, 10)} · ${e.user_name} · ${e.category_name}`)}</div>
+                  <div class="hint-text">${when(e.updated_at)} 移除</div>
+                </div>
               </div>
               <button type="button" class="btn-mini" data-do="restore" data-id="${e.id}">恢复</button>
-            </div>`
-          )
+            </div>`;
+          })
           .join("") || `<p class="sheet-text">回收站是空的。</p>`
       }
       ${bills.length < total ? `<button type="button" id="trash-more-btn" class="btn-outline full-width mt-12">加载更早的</button>` : ""}`;

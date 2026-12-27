@@ -324,16 +324,16 @@ jizhang/
 | `POST` | `/expenses/{id}/restore` | 助理 | 撤销软删除，恢复到删除前的状态 |
 | `GET` | `/review-queue` | 助理 | 获取所有待核对记录（含撞车对照的原账单 `duplicate_target`）；传 `?recent_days=2` 附带近期发生或近期录入的全部已入账流水供外部助理全局复核 |
 | `POST` | `/expenses/{id}/resolve` | 助理 | 裁决存疑账单：`action` 支持 `confirm` / `update`（可改全部字段）/ `merge_into_existing` / `discard`，可选 `save_merchant_rule`；已被处理过的返回 409 |
-| `GET` | `/stats/monthly` | 助理 | 统计看板接口：`?month=YYYY-MM` 按月统计或 `?month=YYYY` 按年统计，含环比（本期未结束时只比同期）、待确认未计入金额、各分类占比及类内按备注聚合的 `top_items`、成员分布、Top 10 大额单笔 |
+| `GET` | `/stats/monthly` | 助理 | 统计看板接口：`?month=YYYY-MM` 按月统计或 `?month=YYYY` 按年统计，含环比（本期未结束时只比同期）、每日/月度时间序列 `series`、日均与日常/大额拆分 `structure`、待确认未计入金额、各分类占比与同期增减 `diff_yuan` 及类内按备注聚合的 `top_items`、成员分布、Top 10 大额单笔 |
 | `POST` | `/categories` | 成员 | 新增一级分类 |
 | `PATCH` | `/categories/{id}` | 成员 | 编辑分类图标、名称、快捷词、`ai_hint` 或启停状态 |
 | `POST` | `/categories/reclassify` | 成员 | 两步：空对象返回 AI 建议 `changes`（不落库）；`{"apply": [...]}` 应用所选建议，对调 from/to 再提交即撤销 |
 | `GET` / `POST` | `/merchant-rules` | 成员 | 查询、新增商户/收款人自动归类规则 |
 | `DELETE` | `/merchant-rules/{id}` | 成员 | 删除一条规则 |
 | `GET` | `/export/csv` | 成员 | 导出带 UTF-8 BOM 的 Excel 友好 CSV 账单文件 |
-| `GET` | `/activity` | 成员 | 操作记录，新的在前。默认略去单纯的新记账，`?all=1` 全部显示；`?before=<上一页最后一条的 id>` 往下翻；可用 `?topic=expense\|ledger\|account`、`?by=user:3\|assistant\|system` 筛选 |
-| `GET` | `/activity/{id}` | 成员 | 一次操作的全部明细（列表里每次最多显示 6 条） |
-| `POST` | `/activity/{id}/undo` | 成员 | 把这次操作恢复回去；其中有账单后来又被改过则返回 409 |
+| `GET` | `/activity`（别名 `/changes`） | 成员 | 操作记录，新的在前（网页端统一走 `/changes`，避开浏览器广告拦截扩展对 `/activity` 关键词的误杀）。默认略去单纯的新记账，`?all=1` 全部显示；`?before=<上一页最后一条的 id>` 往下翻；可用 `?topic=expense\|ledger\|account`、`?by=user:3\|assistant\|system` 筛选 |
+| `GET` | `/activity/{id}`（别名 `/changes/{id}`） | 成员 | 一次操作的全部明细（列表里每次最多显示 6 条） |
+| `POST` | `/activity/{id}/undo`（别名 `/changes/{id}/undo`） | 成员 | 把这次操作恢复回去；其中有账单后来又被改过则返回 409 |
 | `GET` | `/uploads/{rel_path}` | 助理 | 鉴权读取上传的账单凭证图片 |
 
 **收件箱与识别记录** (`app/api_inbox.py`)
@@ -367,6 +367,7 @@ jizhang/
 
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
+| `GET` | `/flow` | 管理员 | 「运转全景」各节点实时计数：各入口来源笔数、收件箱批次与过滤漏斗行数、待核对分级笔数、熟店记忆命中次数 |
 | `GET` | `/ai` | 管理员 | 主模型和备用模型的配置（密钥只给末 4 位）、配置问题、是否以后台保存的为准 |
 | `PUT` / `DELETE` | `/ai/{slot}` | 管理员 | `slot` 为 `main` 或 `fallback`。`PUT` 保存 `{protocol, base_url, model, api_key}`，立即生效；`DELETE` 不再使用这一个 |
 | `POST` | `/ai/{slot}/test` | 管理员 | 用假账单截图试一遍，返回 `{ok, message, seconds}`，不保存 |

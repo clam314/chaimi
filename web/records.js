@@ -39,6 +39,13 @@ function describeJob(job) {
   return `记了 ${job.parsed_count} 笔${skipped ? `，跳过 ${skipped} 行` : ""}`;
 }
 
+function jobStatusBadge(job) {
+  if (job.status === "discarded") return `<span class="mini-tag">已放弃</span>`;
+  if (job.status === "failed") return `<span class="mini-tag tag-danger">失败</span>`;
+  if (job.status !== "done") return `<span class="mini-tag tag-warn">待识别</span>`;
+  return "";
+}
+
 function renderList() {
   const html = `
     <h3>识别记录</h3>
@@ -47,10 +54,17 @@ function renderList() {
       jobs
         .map(
           (job) => `
-          <button type="button" class="nav-row" data-do="open" data-id="${job.id}">
-            ${job.files.length ? `<img src="${escapeHtml(job.files[0].url)}" class="record-thumb" loading="lazy" alt="" />` : ""}
+          <button type="button" class="nav-row record-job-row" data-do="open" data-id="${job.id}">
+            ${
+              job.files.length
+                ? `<img src="${escapeHtml(job.files[0].url)}" class="record-thumb" loading="lazy" alt="" />`
+                : `<span class="record-thumb record-thumb-text">${UI_ICONS.sparkle}</span>`
+            }
             <span class="nav-row-main">
-              <strong>${job.files.length ? `${job.files.length} 张截图` : `「${escapeHtml(job.raw_text_input)}」`}</strong>
+              <span class="record-job-title">
+                <strong>${job.files.length ? `${job.files.length} 张截图` : `「${escapeHtml(job.raw_text_input)}」`}</strong>
+                ${jobStatusBadge(job)}
+              </span>
               <span class="hint-text">${escapeHtml(describeJob(job))}</span>
               <span class="hint-text">${escapeHtml(job.user_name)} · ${when(job.created_at)}</span>
             </span>
@@ -125,6 +139,7 @@ function actionLabel(row) {
 function rowHtml(row) {
   const live = row.expense && row.expense.status !== "deleted";
   const time = row.occurred_at.slice(5, row.has_clock ? 16 : 10);
+  const isPlus = row.tx_type === "income" || isRefundArrival(row);
   return `
     <div class="record-row ${QUIET.includes(row.outcome) ? "is-quiet" : ""}">
       <button type="button" class="record-main" data-do="bill" data-id="${row.id}" ${live ? "" : "disabled"}>
@@ -132,7 +147,7 @@ function rowHtml(row) {
         <span class="hint-text">${time} · ${escapeHtml(describeRow(row))}</span>
       </button>
       <div class="record-side">
-        <span class="record-amt">${row.tx_type === "income" || isRefundArrival(row) ? "+" : ""}${yuan(row.amount_yuan)}</span>
+        <span class="record-amt ${isPlus ? "is-plus" : ""}">${isPlus ? "+" : ""}${yuan(row.amount_yuan)}</span>
         ${row.action ? `<button type="button" class="btn-mini" data-do="${row.action}" data-id="${row.id}">${escapeHtml(actionLabel(row))}</button>` : ""}
       </div>
     </div>`;

@@ -37,6 +37,11 @@ function renderAuth(mode, { sub, name = "", error = "" }) {
   authMode = mode;
   $("app-shell").classList.add("hidden");
   $("auth-screen").classList.remove("hidden");
+  $("auth-mode-badge").textContent = {
+    login: "CHAIMI · 账本登录",
+    setup: "CHAIMI · 首次初始化",
+    invite: "CHAIMI · 成员加入",
+  }[mode];
   $("auth-sub").textContent = sub;
   $("auth-code").classList.toggle("hidden", mode !== "setup");
   $("auth-code").required = mode === "setup";
@@ -199,6 +204,7 @@ function renderRows(box, rows) {
     .map(
       (r, i) => `
       <button type="button" class="nav-row" data-row="${i}">
+        ${r.icon ? `<span class="nav-row-icon ${r.alert ? "is-alert-icon" : ""}">${r.icon}</span>` : ""}
         <span class="nav-row-main">
           <strong>${escapeHtml(r.title)}</strong>
           <span class="hint-text ${r.alert ? "is-alert" : ""}">${escapeHtml(r.hint)}</span>
@@ -220,17 +226,18 @@ export async function renderAccountCards() {
   const { devices } = await api("/api/v1/devices");
   const rows = [
     me.has_password
-      ? { title: "修改密码", hint: "改好后其他设备都会退出", open: openPasswordSheet }
-      : { title: "设置密码", hint: "还没有设，换手机后会登不上", alert: true, open: openPasswordSheet },
-    { title: "登录设备", hint: `登录着 ${devices.length} 台`, open: openDevicesSheet },
-    { title: "最近操作", hint: "谁改了什么，改错了可以恢复", open: () => openActivitySheet(false) },
+      ? { title: "修改密码", hint: "改好后其他设备都会退出", icon: UI_ICONS.lock, open: openPasswordSheet }
+      : { title: "设置密码", hint: "还没有设，换手机后会登不上", icon: UI_ICONS.lock, alert: true, open: openPasswordSheet },
+    { title: "登录设备", hint: `登录着 ${devices.length} 台`, icon: UI_ICONS.devices, open: openDevicesSheet },
+    { title: "最近操作", hint: "谁改了什么，改错了可以恢复", icon: UI_ICONS.history, open: () => openActivitySheet(false) },
   ];
   if (isAdmin) {
     const backup = await api("/api/v1/backups").catch((err) => ({ error: err.message })); // 读不到也不能让整页空着
     const [problem] = adminProblems(backup, state.ai);
     rows.push({
       title: "管理后台",
-      hint: problem?.text || "成员、AI 与助理、备份与恢复，用电脑打开更方便",
+      hint: problem?.text || "成员、AI 与助理、备份与恢复，电脑或手机都能管",
+      icon: UI_ICONS.adminPortal,
       alert: Boolean(problem),
       open: () => location.assign(`/admin#${problem?.section || "overview"}`),
     });
@@ -264,7 +271,7 @@ async function openDevicesSheet() {
 async function openActivitySheet(showAll) {
   let items = [];
   const loadMore = async () => {
-    const page = await api(`/api/v1/activity?all=${showAll ? 1 : 0}&before=${items.at(-1)?.id || 0}`);
+    const page = await api(`/api/v1/changes?all=${showAll ? 1 : 0}&before=${items.at(-1)?.id || 0}`);
     items = items.concat(page.items);
     render(page.has_more);
   };
@@ -282,7 +289,7 @@ async function openActivitySheet(showAll) {
       btn.onclick = guarded(() => openActivitySheet(Boolean(btn.dataset.all)));
     });
     onEach("undo", async (id) => {
-      await post(`/activity/${id}/undo`);
+      await post(`/changes/${id}/undo`);
       showToast("已恢复到这次操作之前");
       ledgerChanged();
       await openActivitySheet(showAll);

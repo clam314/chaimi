@@ -12,7 +12,12 @@ export function openImage(url) {
   $("close-img-modal").onclick = closeModal;
 }
 
-const centsIn = (id) => Math.round(Number($(id).value) * 100);
+const centsIn = (id) => {
+  const el = $(id);
+  if (el.validity?.badInput) return NaN;
+  const raw = el.value.trim();
+  return raw === "" ? 0 : Math.round(Number(raw) * 100);
+};
 
 /** isResolving：从待核对里打开的，保存就算核对过了。leave：看完去哪，默认是关掉弹窗 */
 export function openBill(exp, isResolving = false, leave = closeModal) {
@@ -29,7 +34,14 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
 
   openModal(`
     <h3>${isResolving ? "核对并入账" : "账单详情"}</h3>
-    ${exp.image_url ? `<img src="${escapeHtml(exp.image_url)}" id="edit-image" class="receipt-preview-img" alt="凭证原图，点一下放大" />` : ""}
+    ${
+      exp.image_url
+        ? `<div class="receipt-preview-box">
+             <img src="${escapeHtml(exp.image_url)}" id="edit-image" class="receipt-preview-img" alt="凭证原图，点一下放大" />
+             <span class="receipt-zoom-hint">轻点原图切换完整尺寸</span>
+           </div>`
+        : ""
+    }
     <div class="field-pair">
       <div class="field-group">
         <label for="edit-paid">付款金额（元）</label>
@@ -82,9 +94,23 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
   const showNet = () => {
     const paid = centsIn("edit-paid");
     const refunded = centsIn("edit-refunded");
-    $("edit-net").classList.toggle("hidden", !refunded);
-    $("edit-net").textContent =
-      refunded < paid ? `实际计入总支出 ${yuan((paid - refunded) / 100)}` : "整笔都退了的，直接删除这笔账就行";
+    const netEl = $("edit-net");
+    if (Number.isNaN(refunded) || !refunded) {
+      netEl.classList.add("hidden");
+      netEl.classList.remove("is-alert");
+      return;
+    }
+    netEl.classList.remove("hidden");
+    if (refunded < 0) {
+      netEl.classList.add("is-alert");
+      netEl.textContent = "退款请直接填退回的正数金额，不用加负号";
+    } else if (!Number.isNaN(paid) && paid > 0 && refunded < paid) {
+      netEl.classList.remove("is-alert");
+      netEl.textContent = `实付 ${yuan(paid / 100)} − 退款 ${yuan(refunded / 100)} = 实际计入 ${yuan((paid - refunded) / 100)}`;
+    } else {
+      netEl.classList.add("is-alert");
+      netEl.textContent = "整笔全额退款无需留账，直接点下方「删除」移入回收站即可";
+    }
   };
   $("edit-paid").oninput = $("edit-refunded").oninput = showNet;
   showNet();
@@ -92,13 +118,16 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
   $("edit-cancel-btn").onclick = () => leave();
 
   $("edit-save-btn").onclick = guarded(async () => {
-    if (!(centsIn("edit-paid") > 0)) return showToast("请填写付款金额");
-    if (centsIn("edit-refunded") < 0) return showToast("退款直接填退了多少，不用写负号");
+    const paid = centsIn("edit-paid");
+    const refunded = centsIn("edit-refunded");
+    if (!(paid > 0)) return showToast("请填写大于 0 的付款金额");
+    if (Number.isNaN(refunded)) return showToast("请填写有效的退款金额");
+    if (refunded < 0) return showToast("退款直接填退了多少，不用写负号");
     const dateInput = $("edit-date").value;
     const wantRule = Boolean($("edit-save-rule")?.checked);
     const payload = {
-      paid_cents: centsIn("edit-paid"),
-      refunded_cents: centsIn("edit-refunded"),
+      paid_cents: paid,
+      refunded_cents: refunded,
       category_id: Number($("edit-cat").value),
       note: $("edit-note").value.trim(),
       merchant: $("edit-merchant").value.trim(),

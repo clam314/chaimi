@@ -19,7 +19,7 @@ import { loadHints, renderMutedHints } from "./hints.js";
 import { UI_ICONS, getCategoryVisual } from "./icons.js";
 import { describeAi, ledgerChanged, yuan } from "./parts.js";
 import { openRecord, openRecords } from "./records.js";
-import { isPicking, openMergeCategory, syncPicks, togglePick } from "./tidy.js";
+import { cancelPicking, isPicking, openMergeCategory, syncPicks, togglePick } from "./tidy.js";
 
 const LAST_CAT_KEY = "jz_last_cat_id";
 
@@ -31,6 +31,7 @@ Object.assign(state, {
   rulesExpanded: false,
   statsMode: "month", // "month" | "year"
   statsPeriod: "",
+  filterDay: "", // 从统计趋势图点某一天跳到流水页时精确筛当天
   availableMonths: [],
   pollTimer: null,
   watchedJobs: new Set(), // 本机刚提交、等待播报识别结果的收件箱任务
@@ -76,7 +77,7 @@ async function refreshMeta() {
   const uname = state.actor.user_name || "-";
   $("current-actor-name").textContent = uname;
   if ($("current-actor-avatar")) {
-    $("current-actor-avatar").textContent = uname.slice(0, 1).toUpperCase();
+    $("current-actor-avatar").textContent = ([...uname][0] || "-").toUpperCase();
   }
   if ($("record-actor-chip")) {
     $("record-actor-chip").textContent = uname;
@@ -142,6 +143,16 @@ document.addEventListener(
 const BACKDATE_KEEP_MS = 30 * 60000;
 let manualDateSetOn = "";
 let manualDateUsedAt = 0;
+
+function yesterdayStr() {
+  const d = new Date();
+  d.setDate(d.getDate() - 1);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 function resetManualDate() {
   manualDateSetOn = todayStr();
   $("manual-date-input").value = manualDateSetOn;
@@ -162,14 +173,29 @@ async function recordMissed({ date, category_id: categoryId, note = "" }) {
 function markBackdated() {
   manualDateUsedAt = Date.now();
   const val = $("manual-date-input").value;
-  const isBack = Boolean(val) && val !== todayStr();
+  const today = todayStr();
+  const yest = yesterdayStr();
+  const isBack = Boolean(val) && val !== today;
   $("date-capsule-wrap")?.classList.toggle("backdated", isBack);
   if ($("date-display-text")) {
-    $("date-display-text").textContent = isBack ? `补记 ${val.slice(5)}` : "今天";
+    $("date-display-text").textContent = !isBack ? "今天" : val === yest ? "补记 昨天" : `补记 ${val.slice(5)}`;
+  }
+  const quickBtn = $("date-quick-btn");
+  if (quickBtn) {
+    quickBtn.classList.toggle("is-reset", isBack);
+    quickBtn.textContent = isBack ? "回今天 ×" : "昨天";
   }
 }
 
 $("manual-date-input").addEventListener("change", markBackdated);
+$("date-quick-btn").addEventListener("click", () => {
+  if ($("manual-date-input").value !== todayStr()) {
+    resetManualDate();
+  } else {
+    $("manual-date-input").value = yesterdayStr();
+    markBackdated();
+  }
+});
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible" || !manualDateSetOn) return;
   if (manualDateSetOn !== todayStr() || Date.now() - manualDateUsedAt > BACKDATE_KEEP_MS) resetManualDate();
@@ -182,6 +208,7 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
 });
 
 async function switchTab(tabId) {
+  if (tabId !== "tab-list" && isPicking()) cancelPicking();
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
   document.querySelectorAll(".tab-page").forEach((p) => p.classList.toggle("active", p.id === tabId));
 
@@ -291,7 +318,7 @@ function updateCalcDisplay() {
   } else if (hasOp) {
     $("calc-expr-hint").textContent = expr.replace(/-/g, " − ").replace(/\+/g, " + ") + " =";
     amtEl.textContent = val.toFixed(2).replace(/\.00$/, "");
-    amtEl.classList.remove("is-zero");
+    amtEl.classList.toggle("is-zero", val <= 0);
     clearBtn?.classList.remove("hidden");
   } else {
     $("calc-expr-hint").textContent = "";
@@ -312,11 +339,7 @@ $("quick-text-input")?.addEventListener("input", () => {
   $("quick-text-form")?.classList.toggle("has-text", Boolean($("quick-text-input").value.trim()));
 });
 
-$("keypad").addEventListener("click", async (e) => {
-  const btn = e.target.closest("[data-key]");
-  if (!btn) return;
-  const key = btn.dataset.key;
-
+async function handleKeypadKey(key) {
   if (key === "CLEAR") {
     state.calcExpr = "";
     updateCalcDisplay();
@@ -332,7 +355,7 @@ $("keypad").addEventListener("click", async (e) => {
     return;
   }
   if (key === "+" || key === "-") {
-    if (!state.calcExpr) return;
+    if (!state.calcExpr || /^0\.?0*$/.test(state.calcExpr)) return;
     if (/[+-]$/.test(state.calcExpr)) {
       state.calcExpr = state.calcExpr.slice(0, -1) + key;
     } else {
@@ -360,6 +383,38 @@ $("keypad").addEventListener("click", async (e) => {
     state.calcExpr += key;
   }
   updateCalcDisplay();
+}
+
+$("keypad").addEventListener("click", async (e) => {
+  const btn = e.target.closest("[data-key]");
+  if (btn) await handleKeypadKey(btn.dataset.key);
+});
+
+// 电脑或 iPad 接外接键盘时，在记账首屏可直接敲数字和回车入账
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (!$("modal-backdrop").classList.contains("hidden")) return;
+  if (!document.querySelector("#tab-record.active")) return;
+  if (e.target === $("manual-note-input") && e.key === "Enter") {
+    e.preventDefault();
+    if (evalExpression(state.calcExpr) > 0) submitManualExpense();
+    else $("manual-note-input").blur();
+    return;
+  }
+  if (e.target.matches("input, textarea, select")) return;
+  if (/^[0-9.+-]$/.test(e.key)) {
+    e.preventDefault();
+    handleKeypadKey(e.key);
+  } else if (e.key === "Backspace") {
+    e.preventDefault();
+    handleKeypadKey("BACK");
+  } else if (e.key === "Escape" && state.calcExpr) {
+    e.preventDefault();
+    handleKeypadKey("CLEAR");
+  } else if (e.key === "Enter" && evalExpression(state.calcExpr) > 0) {
+    e.preventDefault();
+    handleKeypadKey("SUBMIT");
+  }
 });
 
 let submittingManual = false;
@@ -402,6 +457,7 @@ async function submitManualExpense() {
     const undo = guarded(async () => {
       await api(`/api/v1/expenses/${res.expense.id}`, { method: "DELETE" });
       showToast("已撤销刚才那笔记录");
+      ledgerChanged();
     });
     const dayHint = dateVal === todayStr() ? "" : `（${dateVal.slice(5)}）`;
     const saved = `已记${dayHint} · ${cat.name} ¥${res.expense.amount_yuan.toFixed(2)}`;
@@ -561,15 +617,51 @@ async function loadMonthFilterOptions() {
   );
 }
 
+function hasActiveFilters() {
+  return Boolean(
+    state.filterDay ||
+      $("filter-month").value ||
+      $("filter-user").value ||
+      $("filter-category").value ||
+      $("filter-keyword").value.trim()
+  );
+}
+
+function syncFilterUi() {
+  ["filter-month", "filter-user", "filter-category"].forEach((id) => {
+    $(id).classList.toggle("has-value", Boolean($(id).value));
+  });
+  const dayChip = $("filter-day-chip");
+  dayChip.classList.toggle("hidden", !state.filterDay);
+  if (state.filterDay) dayChip.textContent = state.filterDay.slice(5);
+  $("filter-reset-btn").classList.toggle("hidden", !hasActiveFilters());
+}
+
+function resetAllFilters() {
+  state.filterDay = "";
+  $("filter-month").value = "";
+  $("filter-user").value = "";
+  $("filter-category").value = "";
+  $("filter-keyword").value = "";
+  syncFilterUi();
+  return loadExpensesList();
+}
+
 ["filter-month", "filter-user", "filter-category"].forEach((id) => {
-  $(id).addEventListener("change", guarded(() => loadExpensesList()));
+  $(id).addEventListener("change", guarded(() => {
+    if (id === "filter-month") state.filterDay = "";
+    return loadExpensesList();
+  }));
 });
 
 let kwTimer = null;
 $("filter-keyword").addEventListener("input", () => {
+  syncFilterUi();
   clearTimeout(kwTimer);
   kwTimer = setTimeout(guarded(() => loadExpensesList()), 250);
 });
+
+$("filter-reset-btn").addEventListener("click", guarded(resetAllFilters));
 
 async function loadInboxStatus() {
   const data = await api("/api/v1/inbox/recent");
@@ -751,9 +843,15 @@ let listedExpenses = [];
 
 /** append：接着往下翻；keep：只是刷新，已经翻出来的还照样列着，不用重新往下翻 */
 async function loadExpensesList({ append = false, keep = false } = {}) {
+  syncFilterUi();
   const limit = keep ? Math.min(500, Math.max(LIST_PAGE_SIZE, listedExpenses.length)) : LIST_PAGE_SIZE;
   const params = new URLSearchParams({ limit, offset: append ? listedExpenses.length : 0 });
-  if ($("filter-month").value) params.set("month", $("filter-month").value);
+  if (state.filterDay) {
+    params.set("from", state.filterDay);
+    params.set("to", state.filterDay);
+  } else if ($("filter-month").value) {
+    params.set("month", $("filter-month").value);
+  }
   if ($("filter-user").value) params.set("user_id", $("filter-user").value);
   if ($("filter-category").value) params.set("category_id", $("filter-category").value);
   if ($("filter-keyword").value.trim()) params.set("keyword", $("filter-keyword").value.trim());
@@ -766,11 +864,14 @@ async function loadExpensesList({ append = false, keep = false } = {}) {
 
   const listEl = $("expenses-timeline");
   if (!listedExpenses.length) {
+    const filtered = hasActiveFilters();
     listEl.innerHTML = `
       <div class="empty-state">
         ${UI_ICONS.emptyLedger}
-        <p>暂无符合筛选条件的支出记录</p>
+        <p>${filtered ? "没有找到符合筛选条件的支出记录" : "还没有支出记录，去记第一笔吧"}</p>
+        ${filtered ? `<button type="button" id="empty-clear-filter-btn" class="btn-outline mt-12">清除筛选条件</button>` : ""}
       </div>`;
+    if (filtered) $("empty-clear-filter-btn").onclick = guarded(resetAllFilters);
     syncPicks([]);
     return;
   }
@@ -908,7 +1009,10 @@ async function loadStatsPage() {
     const isUp = data.diff_yuan >= 0;
     const arrow = isUp ? "↑" : "↓";
     diffClass = isUp ? "up" : "down";
-    diffText = `较 ${prevLabel} ${arrow} ¥${Math.abs(data.diff_yuan).toFixed(0)} (${Math.abs(data.diff_pct)}%)`;
+    const shortPrev = data.prev_period.length === 7 ? `${Number(data.prev_period.slice(5))}月` : data.prev_period;
+    const shortLabel = data.is_partial ? `${shortPrev}同期` : shortPrev;
+    const pctPart = Math.abs(data.diff_pct) <= 300 ? ` (${Math.abs(data.diff_pct)}%)` : "";
+    diffText = `较${shortLabel} ${arrow} ¥${Math.round(Math.abs(data.diff_yuan)).toLocaleString("zh-CN")}${pctPart}`;
   }
 
   const spectrumHtml = data.by_category.length
@@ -922,6 +1026,35 @@ async function loadStatsPage() {
        </div>`
     : "";
 
+  const st = data.structure || {
+    daily_avg_yuan: 0,
+    everyday_yuan: 0,
+    everyday_pct: 0,
+    major_yuan: 0,
+    major_pct: 0,
+    major_threshold_yuan: 300,
+  };
+  const fmtRound = (n) => `¥${Math.round(n || 0).toLocaleString("zh-CN")}`;
+  const metricsHtml = data.total_count
+    ? `<div class="hero-metrics-strip">
+         <div class="hero-metric-box">
+           <span class="hero-metric-label">日均支出</span>
+           <strong class="hero-metric-val">${fmtRound(st.daily_avg_yuan)}</strong>
+           <span class="hero-metric-sub">按已过天数计</span>
+         </div>
+         <div class="hero-metric-box">
+           <span class="hero-metric-label">日常开销 (&lt;¥${st.major_threshold_yuan})</span>
+           <strong class="hero-metric-val">${st.everyday_pct}%</strong>
+           <span class="hero-metric-sub">${fmtRound(st.everyday_yuan)} · ${st.everyday_count || 0}笔</span>
+         </div>
+         <div class="hero-metric-box">
+           <span class="hero-metric-label">大额与固定账单</span>
+           <strong class="hero-metric-val">${st.major_pct}%</strong>
+           <span class="hero-metric-sub">${fmtRound(st.major_yuan)} · ${st.major_count || 0}笔</span>
+         </div>
+       </div>`
+    : "";
+
   $("stats-hero-card").innerHTML = `
     <div class="hero-top-row">
       <span class="hero-label">${escapeHtml(data.period)} 支出总计</span>
@@ -929,6 +1062,7 @@ async function loadStatsPage() {
     </div>
     <div class="hero-total">${formatAmountHtml(data.total_yuan, "", "hero-dec")}</div>
     <div class="hero-subcount">共 ${data.total_count} 笔正式入账支出</div>
+    ${metricsHtml}
     ${spectrumHtml}
     ${
       data.pending_count
@@ -943,7 +1077,7 @@ async function loadStatsPage() {
         .map(
           (u) => `
           <div class="hero-user-chip">
-            <span class="hero-user-dot">${escapeHtml((u.user_name || "?").slice(0, 1).toUpperCase())}</span>
+            <span class="hero-user-dot">${escapeHtml(([...(u.user_name || "?")][0] || "?").toUpperCase())}</span>
             <div class="hero-user-meta">
               <strong>${escapeHtml(u.user_name)} · ¥${u.amount_yuan.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}</strong>
               <small>${u.count} 笔 · 占 ${u.share_pct}%</small>
@@ -961,11 +1095,247 @@ async function loadStatsPage() {
     });
   }
 
+  renderTrendCard(data);
+  renderCategoryBreakdown(data);
+
+  $("stats-top-expenses").innerHTML = data.top_expenses.length
+    ? data.top_expenses
+        .map((e, idx) => {
+          const vis = getCategoryVisual(e.category_name, e.category_icon);
+          const rankCls = idx < 3 ? `top-${idx + 1}` : "";
+          return `
+          <div class="top-rank-row" data-top-idx="${idx}" role="button" tabindex="0">
+            <span class="rank-num ${rankCls}">${idx + 1}</span>
+            <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+            <div style="flex:1;min-width:0;">
+              <div class="exp-title">${escapeHtml(e.note || e.merchant || e.category_name)}</div>
+              <div class="hint-text">${e.occurred_at.slice(0, 10)} · ${escapeHtml(e.user_name)} · ${escapeHtml(e.category_name)}</div>
+            </div>
+            <strong style="font-size:15px;">${formatAmountHtml(e.amount_yuan)}</strong>
+          </div>`;
+        })
+        .join("")
+    : `<p class="hint-text">暂无数据</p>`;
+  $("stats-top-expenses").querySelectorAll("[data-top-idx]").forEach((row) => {
+    row.onclick = () => openBill(data.top_expenses[Number(row.dataset.topIdx)]);
+  });
+}
+
+function renderTrendCard(data) {
+  const box = $("stats-trend-card");
+  const series = data.series || [];
+  const isYear = state.statsMode === "year";
+  const avg = data.structure?.bucket_avg_yuan || 0;
+  const maxVal = Math.max(avg * 1.15, ...series.map((s) => s.amount_yuan), 1);
+
+  let peakIdx = -1;
+  let peakAmt = 0;
+  series.forEach((s, i) => {
+    if (s.amount_yuan > peakAmt) {
+      peakAmt = s.amount_yuan;
+      peakIdx = i;
+    }
+  });
+  let selectedIdx = peakIdx >= 0 ? peakIdx : Math.max(0, series.findLastIndex((s) => !s.is_future));
+
+  const W = 340;
+  const left = 4;
+  const plotW = 332;
+  const baseY = 102;
+  const plotH = 88;
+  const slotW = series.length ? plotW / series.length : plotW;
+  const barW = isYear ? Math.min(18, slotW * 0.6) : Math.max(4.5, slotW * 0.64);
+  const barRx = isYear ? 4.5 : 2.2;
+  const avgY = avg > 0 ? Math.round(baseY - Math.min(1, avg / maxVal) * plotH) : null;
+
+  const tickIndices = isYear
+    ? series.map((_, i) => i)
+    : Array.from(new Set([0, 7, 14, 21, Math.max(0, series.length - 1)]));
+
+  const barsSvg = series
+    .map((s, i) => {
+      const slotX = left + i * slotW;
+      const x = slotX + (slotW - barW) / 2;
+      const hasVal = s.amount_yuan > 0;
+      const h = hasVal ? Math.max(4, Math.round((s.amount_yuan / maxVal) * plotH)) : 2;
+      const y = baseY - h;
+      const cls = [
+        "trend-bar-hit",
+        i === selectedIdx ? "is-selected" : "",
+        i === peakIdx && peakAmt > 0 ? "is-peak" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const rectCls = hasVal ? "trend-bar-rect" : `trend-bar-rect ${s.is_future ? "is-future-tick" : "is-zero-tick"}`;
+      return `
+        <g class="${cls}" data-bidx="${i}">
+          <rect x="${slotX.toFixed(1)}" y="4" width="${slotW.toFixed(1)}" height="114" fill="transparent" />
+          <rect class="${rectCls}" x="${x.toFixed(1)}" y="${y}" width="${barW.toFixed(1)}" height="${h}" rx="${hasVal ? barRx : 1}" />
+        </g>`;
+    })
+    .join("");
+
+  const labelsSvg = tickIndices
+    .map((i) => {
+      const s = series[i];
+      if (!s) return "";
+      const cx = left + i * slotW + slotW / 2;
+      const anchor = !isYear && i === 0 ? "start" : !isYear && i === series.length - 1 ? "end" : "middle";
+      const lx = !isYear && i === 0 ? left : !isYear && i === series.length - 1 ? left + plotW : cx;
+      const txt = isYear ? s.label.replace("月", "") + "月" : `${s.label}日`;
+      return `<text class="trend-axis-label" x="${lx.toFixed(1)}" y="117" text-anchor="${anchor}">${escapeHtml(txt)}</text>`;
+    })
+    .join("");
+
+  const avgLabel = isYear ? "月均" : "日均";
+  box.innerHTML = `
+    <div class="trend-head">
+      <div>
+        <h3 style="margin:0;font-size:16px;font-weight:700;">${isYear ? "月度支出趋势" : "每日支出趋势"}</h3>
+        <p class="hint-text">${
+          avg > 0 ? `虚线为${avgLabel} ¥${Math.round(avg).toLocaleString("zh-CN")} · 橙色为峰值` : "轻点柱子查看明细"
+        }</p>
+      </div>
+    </div>
+    <div class="trend-focus-bar">
+      <span id="trend-focus-text" class="trend-focus-text"></span>
+      <button type="button" id="trend-jump-btn" class="trend-jump-btn hidden"></button>
+    </div>
+    <svg class="trend-svg" viewBox="0 0 ${W} 122" aria-label="支出趋势柱状图">
+      <line x1="${left}" y1="${baseY}" x2="${left + plotW}" y2="${baseY}" stroke="rgba(24,24,27,0.08)" stroke-width="1" />
+      ${
+        avgY !== null
+          ? `<line x1="${left}" y1="${avgY}" x2="${left + plotW}" y2="${avgY}" stroke="#A1A1AA" stroke-width="1" stroke-dasharray="3.5 3.5" />`
+          : ""
+      }
+      ${barsSvg}
+      ${labelsSvg}
+    </svg>
+  `;
+
+  const updateFocus = (idx) => {
+    selectedIdx = idx;
+    box.querySelectorAll(".trend-bar-hit").forEach((g) => {
+      g.classList.toggle("is-selected", Number(g.dataset.bidx) === idx);
+    });
+    const b = series[idx];
+    if (!b) return;
+    const prefix = idx === peakIdx && peakAmt > 0 ? "峰值 · " : "";
+    const amtText = b.amount_yuan.toLocaleString("zh-CN", {
+      minimumFractionDigits: b.amount_yuan % 1 ? 2 : 0,
+      maximumFractionDigits: 2,
+    });
+    $("trend-focus-text").textContent = b.count
+      ? `${prefix}${b.title}：¥${amtText}（${b.count} 笔）`
+      : `${b.title}：${b.is_future ? "尚未到来" : "无支出记录"}`;
+    const jumpBtn = $("trend-jump-btn");
+    jumpBtn.classList.toggle("hidden", !b.count);
+    jumpBtn.textContent = isYear ? "看该月 →" : "看当日流水 →";
+  };
+
+  box.querySelectorAll(".trend-bar-hit").forEach((g) => {
+    g.onclick = () => updateFocus(Number(g.dataset.bidx));
+  });
+
+  $("trend-jump-btn").onclick = guarded(async () => {
+    const b = series[selectedIdx];
+    if (!b || !b.count) return;
+    if (isYear) {
+      state.statsMode = "month";
+      state.statsPeriod = b.key;
+      $("mode-month-btn").classList.add("active");
+      $("mode-year-btn").classList.remove("active");
+      await loadStatsPage();
+    } else {
+      await loadMonthFilterOptions();
+      state.filterDay = b.key;
+      $("filter-month").value = b.key.slice(0, 7);
+      $("filter-category").value = "";
+      $("filter-user").value = "";
+      $("filter-keyword").value = "";
+      await switchTab("tab-list");
+    }
+  });
+
+  if (series.length) updateFocus(selectedIdx);
+}
+
+function renderCategoryBreakdown(data) {
   const catList = $("stats-category-list");
   if (!data.by_category.length) {
     catList.innerHTML = `<p class="hint-text">本期暂无支出记录</p>`;
-  } else {
-    catList.innerHTML = data.by_category
+    return;
+  }
+
+  const R = 40;
+  const C = 2 * Math.PI * R;
+  let acc = 0;
+  const arcs = data.by_category
+    .map((c) => {
+      const vis = getCategoryVisual(c.category_name, c.icon);
+      const segLen = (c.share_pct / 100) * C;
+      const gap = data.by_category.length > 1 ? Math.min(2.2, segLen * 0.25) : 0;
+      const dash = Math.max(0.6, segLen - gap);
+      const offset = -acc;
+      acc += segLen;
+      return `<circle class="donut-seg" data-donut-cid="${c.category_id}" cx="52" cy="52" r="${R}" fill="none" stroke="${vis.color}" stroke-width="13" stroke-dasharray="${dash.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 52 52)" />`;
+    })
+    .join("");
+
+  const topLegend = data.by_category.slice(0, 4);
+  const restShare = Math.max(
+    0,
+    Math.round((100 - topLegend.reduce((s, c) => s + c.share_pct, 0)) * 10) / 10
+  );
+  const topCat = data.by_category[0];
+
+  const donutHtml = `
+    <div class="donut-overview">
+      <div class="donut-wrap">
+        <svg class="donut-svg" viewBox="0 0 104 104" aria-label="分类占比环形图">
+          <circle cx="52" cy="52" r="${R}" fill="none" stroke="#F1F1EE" stroke-width="13" />
+          ${arcs}
+        </svg>
+        <div class="donut-center">
+          <span id="donut-center-title" class="donut-center-title">${escapeHtml(topCat.category_name)}</span>
+          <strong id="donut-center-val" class="donut-center-val">${topCat.share_pct}%</strong>
+        </div>
+      </div>
+      <div class="donut-legend">
+        ${topLegend
+          .map((c) => {
+            const vis = getCategoryVisual(c.category_name, c.icon);
+            return `
+            <button type="button" class="donut-legend-row" data-donut-cid="${c.category_id}">
+              <span class="donut-legend-left">
+                <span class="donut-dot" style="background:${vis.color}"></span>
+                <span class="donut-legend-name">${escapeHtml(c.category_name)}</span>
+              </span>
+              <span class="donut-legend-pct">${c.share_pct}%</span>
+            </button>`;
+          })
+          .join("")}
+        ${
+          data.by_category.length > 4
+            ? `<div class="hint-text" style="padding-left:15px;">其余 ${data.by_category.length - 4} 类 · ${restShare}%</div>`
+            : ""
+        }
+      </div>
+    </div>`;
+
+  const hasCompare = data.compare_total_yuan > 0;
+  const deltaBadge = (c) => {
+    if (!hasCompare || c.diff_yuan === undefined) return "";
+    const d = Math.round(c.diff_yuan);
+    if (Math.abs(d) < 1) return `<span class="cat-delta is-flat">持平</span>`;
+    return d > 0
+      ? `<span class="cat-delta is-up">↑ ¥${d.toLocaleString("zh-CN")}</span>`
+      : `<span class="cat-delta is-down">↓ ¥${Math.abs(d).toLocaleString("zh-CN")}</span>`;
+  };
+
+  catList.innerHTML =
+    donutHtml +
+    data.by_category
       .map((c) => {
         const vis = getCategoryVisual(c.category_name, c.icon);
         return `
@@ -974,8 +1344,8 @@ async function loadStatsPage() {
             <div class="stat-cat-left">
               <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
               <div>
-                <div class="stat-cat-title">${escapeHtml(c.category_name)}</div>
-                <div class="stat-cat-sub">${c.count} 笔 · ${c.share_pct}%</div>
+                <div class="stat-cat-title">${escapeHtml(c.category_name)}${deltaBadge(c)}</div>
+                <div class="stat-cat-sub">${c.count} 笔 · 占 ${c.share_pct}%</div>
               </div>
             </div>
             <div class="stat-cat-right">
@@ -1004,46 +1374,54 @@ async function loadStatsPage() {
       })
       .join("");
 
-    catList.querySelectorAll(".stat-cat-head").forEach((head) => {
-      head.onclick = () => {
-        const cid = head.dataset.cid;
-        const det = $(`cat-detail-${cid}`);
-        const wrapItem = $(`stat-item-${cid}`);
-        det.classList.toggle("hidden");
-        wrapItem?.classList.toggle("expanded", !det.classList.contains("hidden"));
-      };
+  const focusCat = (cid, toggleExpand = false) => {
+    const cat = data.by_category.find((x) => String(x.category_id) === String(cid));
+    if (!cat) return;
+    $("donut-center-title").textContent = cat.category_name;
+    $("donut-center-val").textContent = `${cat.share_pct}%`;
+    catList.querySelectorAll(".donut-seg, .donut-legend-row").forEach((el) => {
+      el.classList.toggle("is-active", el.dataset.donutCid === String(cid));
     });
-
-    catList.querySelectorAll("[data-jump-cat]").forEach((btn) => {
-      btn.onclick = guarded(async () => {
-        await loadMonthFilterOptions();
-        $("filter-month").value = state.statsPeriod;
-        $("filter-category").value = btn.dataset.jumpCat;
-        $("filter-user").value = "";
-        $("filter-keyword").value = "";
-        await switchTab("tab-list");
-      });
+    catList.querySelectorAll(".stat-cat-item").forEach((el) => {
+      el.classList.toggle("is-highlighted", el.id === `stat-item-${cid}`);
     });
-  }
+    if (toggleExpand) {
+      const det = $(`cat-detail-${cid}`);
+      const wrapItem = $(`stat-item-${cid}`);
+      det.classList.toggle("hidden");
+      wrapItem?.classList.toggle("expanded", !det.classList.contains("hidden"));
+    }
+  };
 
-  $("stats-top-expenses").innerHTML = data.top_expenses.length
-    ? data.top_expenses
-        .map((e, idx) => {
-          const vis = getCategoryVisual(e.category_name, e.category_icon);
-          const rankCls = idx < 3 ? `top-${idx + 1}` : "";
-          return `
-          <div class="top-rank-row">
-            <span class="rank-num ${rankCls}">${idx + 1}</span>
-            <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
-            <div style="flex:1;min-width:0;">
-              <div class="exp-title">${escapeHtml(e.note || e.merchant || e.category_name)}</div>
-              <div class="hint-text">${e.occurred_at.slice(0, 10)} · ${escapeHtml(e.user_name)} · ${escapeHtml(e.category_name)}</div>
-            </div>
-            <strong style="font-size:15px;">${formatAmountHtml(e.amount_yuan)}</strong>
-          </div>`;
-        })
-        .join("")
-    : `<p class="hint-text">暂无数据</p>`;
+  catList.querySelectorAll("[data-donut-cid]").forEach((el) => {
+    el.onclick = () => {
+      const cid = el.dataset.donutCid;
+      focusCat(cid, false);
+      const det = $(`cat-detail-${cid}`);
+      const wrapItem = $(`stat-item-${cid}`);
+      if (det?.classList.contains("hidden")) {
+        det.classList.remove("hidden");
+        wrapItem?.classList.add("expanded");
+      }
+      wrapItem?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    };
+  });
+
+  catList.querySelectorAll(".stat-cat-head").forEach((head) => {
+    head.onclick = () => focusCat(head.dataset.cid, true);
+  });
+
+  catList.querySelectorAll("[data-jump-cat]").forEach((btn) => {
+    btn.onclick = guarded(async () => {
+      await loadMonthFilterOptions();
+      state.filterDay = "";
+      $("filter-month").value = state.statsPeriod;
+      $("filter-category").value = btn.dataset.jumpCat;
+      $("filter-user").value = "";
+      $("filter-keyword").value = "";
+      await switchTab("tab-list");
+    });
+  });
 }
 
 /* ================= Tab 4: 设置页 ================= */
@@ -1279,11 +1657,13 @@ function openReclassifyModal(res) {
     const submit = (apply) => api("/api/v1/categories/reclassify", { method: "POST", json: { apply } });
     const done = await submit(picked);
     closeModal();
+    ledgerChanged();
     const undo = guarded(async () => {
       await submit(
         picked.map((c) => ({ id: c.id, from_category_id: c.to_category_id, to_category_id: c.from_category_id }))
       );
       showToast("已恢复原来的分类");
+      ledgerChanged();
     });
     showToast(`已调整 ${done.changed_count} 笔分类`, "撤销", undo, 10000);
   });

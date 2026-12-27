@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import csv
 import io
 import json
@@ -599,6 +600,20 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
             (f"{period}%",),
         ).fetchall()
 
+        prev_cat_sql = """
+            SELECT category_id, COALESCE(SUM(amount_cents), 0) AS cents
+            FROM expenses
+            WHERE status = 'active' AND occurred_at LIKE ?
+        """
+        prev_cat_params: list[Any] = [f"{prev_period}%"]
+        if span_end:
+            prev_cat_sql += " AND substr(occurred_at, 1, 10) <= ?"
+            prev_cat_params.append(span_end)
+        prev_cat_sql += " GROUP BY category_id"
+        prev_cat_map = {
+            r["category_id"]: r["cents"] for r in conn.execute(prev_cat_sql, prev_cat_params).fetchall()
+        }
+
         by_category = []
         for cr in cat_rows:
             note_rows = conn.execute(
@@ -626,6 +641,7 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
             if rest_count > 0:
                 rest_cents = cr["sum_cents"] - sum(nr["sum_cents"] for nr in note_rows)
                 top_items.append({"label": "其余明细", "count": rest_count, "amount_yuan": yuan(rest_cents)})
+            prev_cat_cents = prev_cat_map.get(cr["id"], 0)
             by_category.append(
                 {
                     "category_id": cr["id"],
@@ -633,10 +649,100 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
                     "icon": cr["icon"],
                     "count": cr["cnt"],
                     "amount_yuan": yuan(cr["sum_cents"]),
+                    "compare_yuan": yuan(prev_cat_cents),
+                    "diff_yuan": yuan(cr["sum_cents"] - prev_cat_cents),
                     "share_pct": round(cr["sum_cents"] / total_cents * 100, 1) if total_cents else 0.0,
                     "top_items": top_items,
                 }
             )
+
+        major_threshold_cents = 30000
+        struct_row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN c.name = '固定账单' OR e.amount_cents >= ? THEN e.amount_cents ELSE 0 END), 0) AS major_cents,
+                COALESCE(SUM(CASE WHEN c.name = '固定账单' OR e.amount_cents >= ? THEN 1 ELSE 0 END), 0) AS major_cnt
+            FROM expenses e
+            JOIN categories c ON c.id = e.category_id
+            WHERE e.status = 'active' AND e.occurred_at LIKE ?
+            """,
+            (major_threshold_cents, major_threshold_cents, f"{period}%"),
+        ).fetchone()
+        major_cents = struct_row["major_cents"]
+        major_cnt = struct_row["major_cnt"]
+        everyday_cents = total_cents - major_cents
+        everyday_cnt = total_count - major_cnt
+        everyday_pct = round(everyday_cents / total_cents * 100, 1) if total_cents else 0.0
+        major_pct = round(100.0 - everyday_pct, 1) if total_cents else 0.0
+
+        series: list[dict[str, Any]] = []
+        if len(period) == 7:
+            yr, mo = int(period[:4]), int(period[5:7])
+            days_in_month = calendar.monthrange(yr, mo)[1]
+            cur_ym = now_dt.strftime("%Y-%m")
+            elapsed_days = now_dt.day if period == cur_ym else (days_in_month if period < cur_ym else 1)
+            day_map = {
+                int(r["b"]): (r["cnt"], r["cents"])
+                for r in conn.execute(
+                    """
+                    SELECT substr(occurred_at, 9, 2) AS b, COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS cents
+                    FROM expenses WHERE status = 'active' AND occurred_at LIKE ?
+                    GROUP BY b
+                    """,
+                    (f"{period}%",),
+                ).fetchall()
+                if r["b"] and r["b"].isdigit()
+            }
+            for d in range(1, days_in_month + 1):
+                cnt, cents = day_map.get(d, (0, 0))
+                series.append(
+                    {
+                        "key": f"{period}-{d:02d}",
+                        "label": str(d),
+                        "title": f"{mo}月{d}日",
+                        "count": cnt,
+                        "amount_yuan": yuan(cents),
+                        "is_future": (period == cur_ym and d > now_dt.day) or period > cur_ym,
+                    }
+                )
+            daily_avg_yuan = round(yuan(total_cents) / max(1, elapsed_days), 2)
+            bucket_avg_yuan = daily_avg_yuan
+        else:
+            yr = int(period)
+            cur_y = now_dt.strftime("%Y")
+            days_in_year = 366 if calendar.isleap(yr) else 365
+            elapsed_days = (
+                (now_dt.date() - datetime(yr, 1, 1).date()).days + 1
+                if period == cur_y
+                else (days_in_year if period < cur_y else 1)
+            )
+            elapsed_months = now_dt.month if period == cur_y else (12 if period < cur_y else 1)
+            mon_map = {
+                int(r["b"]): (r["cnt"], r["cents"])
+                for r in conn.execute(
+                    """
+                    SELECT substr(occurred_at, 6, 2) AS b, COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS cents
+                    FROM expenses WHERE status = 'active' AND occurred_at LIKE ?
+                    GROUP BY b
+                    """,
+                    (f"{period}%",),
+                ).fetchall()
+                if r["b"] and r["b"].isdigit()
+            }
+            for m in range(1, 13):
+                cnt, cents = mon_map.get(m, (0, 0))
+                series.append(
+                    {
+                        "key": f"{period}-{m:02d}",
+                        "label": f"{m}月",
+                        "title": f"{period}年{m}月",
+                        "count": cnt,
+                        "amount_yuan": yuan(cents),
+                        "is_future": (period == cur_y and m > now_dt.month) or period > cur_y,
+                    }
+                )
+            daily_avg_yuan = round(yuan(total_cents) / max(1, elapsed_days), 2)
+            bucket_avg_yuan = round(yuan(total_cents) / max(1, elapsed_months), 2)
 
         user_rows = conn.execute(
             """
@@ -684,6 +790,18 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
             "diff_yuan": yuan(diff_cents),
             "diff_pct": diff_pct,
             "review_queue_count": review_cnt,
+            "series": series,
+            "structure": {
+                "daily_avg_yuan": daily_avg_yuan,
+                "bucket_avg_yuan": bucket_avg_yuan,
+                "everyday_yuan": yuan(everyday_cents),
+                "everyday_count": everyday_cnt,
+                "everyday_pct": everyday_pct,
+                "major_yuan": yuan(major_cents),
+                "major_count": major_cnt,
+                "major_pct": major_pct,
+                "major_threshold_yuan": 300,
+            },
             "by_category": by_category,
             "by_user": [
                 {
@@ -1095,6 +1213,10 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/v1/activity", api_activity_list, methods=["GET"]),
         Route("/api/v1/activity/{batch:int}", api_activity_detail, methods=["GET"]),
         Route("/api/v1/activity/{batch:int}/undo", api_activity_undo, methods=["POST"]),
+        # 浏览器广告/隐私拦截扩展（如 EasyPrivacy / AdGuard）常将 /api/*/activity 当作埋点拦截，网页端改走 /changes
+        Route("/api/v1/changes", api_activity_list, methods=["GET"]),
+        Route("/api/v1/changes/{batch:int}", api_activity_detail, methods=["GET"]),
+        Route("/api/v1/changes/{batch:int}/undo", api_activity_undo, methods=["POST"]),
         Route("/api/v1/uploads/{rel_path:path}", api_serve_upload, methods=["GET"]),
     ]
 

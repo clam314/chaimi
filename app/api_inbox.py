@@ -356,7 +356,10 @@ async def api_inbox_detail(request: Request) -> JSONResponse:
         rows = conn.execute(
             """
             SELECT * FROM inbox_rows WHERE inbox_job_id = ?
-            ORDER BY file_index IS NULL, file_index, json_extract(item_json, '$.occurred_at') DESC, id
+            ORDER BY file_index IS NULL, file_index,
+                     substr(json_extract(item_json, '$.occurred_at'), 1, 10) DESC,
+                     json_extract(item_json, '$.has_clock') DESC,
+                     json_extract(item_json, '$.occurred_at') DESC, id
             """,
             (job["id"],),
         ).fetchall()

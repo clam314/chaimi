@@ -217,5 +217,14 @@ async def test_replacing_the_assistant_keeps_history_and_revokes_old_token():
         assert (await e.req("GET", "/expenses?source=assistant"))["active_sum_yuan"] == 10
 
 
+def test_local_and_lan_models_bypass_env_proxy():
+    from app.ai import _use_env_proxy
+
+    for local in ("localhost", "127.0.0.1", "::1", "192.168.1.50", "10.0.0.8", "172.18.0.1", "host.docker.internal", "nas.local"):
+        assert not _use_env_proxy(local), local
+    for public in ("generativelanguage.googleapis.com", "api.openai.com", "dashscope.aliyuncs.com"):
+        assert _use_env_proxy(public), public
+
+
 if __name__ == "__main__":
     run_tests(dict(globals()))

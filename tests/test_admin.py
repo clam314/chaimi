@@ -508,5 +508,26 @@ async def test_history_can_be_filtered_and_expanded():
         await e.req("GET", "/activity/99999", 404)
 
 
+async def test_flow_and_enriched_stats_reflect_ledger_state():
+    async with env() as e:
+        await e.manual(40, "2026-05-10 12:00:00", note="午饭")
+        await e.manual(460, "2026-05-20 18:00:00", note="电费")
+        await e.manual(100, "2026-04-10 12:00:00", note="上月吃喝")
+        await e.images([bill("2026-05-20 18:05:00", 460, "南方电网")])  # 撞车挂起，不计入总额
+
+        month = await e.req("GET", "/stats/monthly?month=2026-05")
+        assert month["total_yuan"] == 500 and len(month["series"]) == 31
+        assert month["structure"]["everyday_yuan"] == 40 and month["structure"]["major_yuan"] == 460
+        assert month["by_category"][0]["diff_yuan"] == 400  # 500 - 100
+
+        year = await e.req("GET", "/stats/monthly?month=2026")
+        assert year["total_yuan"] == 600 and len(year["series"]) == 12
+        assert [s["amount_yuan"] for s in year["series"][3:5]] == [100, 500]
+
+        flow = await e.req("GET", "/flow")
+        assert flow["ledger"]["active_count"] == 3 and flow["ledger"]["by_source"]["manual"]["count"] == 3
+        assert flow["review"]["held_count"] == 1 and flow["inbox"]["jobs_done"] == 1
+
+
 if __name__ == "__main__":
     run_tests(dict(globals()))

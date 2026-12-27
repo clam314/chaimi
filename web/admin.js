@@ -18,6 +18,7 @@ import {
   state,
   todayStr,
 } from "./core.js";
+import { UI_ICONS } from "./icons.js";
 import {
   DAY_MS,
   activityRows,
@@ -45,6 +46,7 @@ Object.assign(state, {
   models: null, // { slots: { main, fallback }, problems, saved, env_available }
   modelTests: {}, // main / fallback -> 最近一次“测试连接”的结果
   backup: null,
+  flow: null,
   showAllBackups: false,
   toReview: [],
   jobs: [],
@@ -59,7 +61,7 @@ Object.assign(state, {
 async function loadState() {
   const noBackupInfo = (err) => ({ error: err.message, last_at: "", count: 0, files: [], copied_at: "" });
   const get = (path) => api(`/api/v1${path}`);
-  const [meta, people, { devices }, { keys }, models, backup, review, inbox, activity] = await Promise.all([
+  const [meta, people, { devices }, { keys }, models, backup, review, inbox, activity, flow] = await Promise.all([
     get("/meta"),
     get("/members"),
     get("/devices?all=1"),
@@ -68,7 +70,8 @@ async function loadState() {
     get("/backups").catch(noBackupInfo), // 磁盘出了问题时，正要靠这个页面看到原因
     get("/review-queue"),
     get("/inbox/recent"),
-    get("/activity"),
+    get("/changes"),
+    get("/flow"),
   ]);
   Object.assign(state, {
     actor: meta.actor,
@@ -84,13 +87,14 @@ async function loadState() {
     toReview: review.items,
     jobs: inbox.jobs,
     recent: activity.items,
+    flow,
   });
 }
 
 const fetchLog = (before = 0) => {
   const { show, by } = state.log;
   const what = show === "all" ? { all: 1 } : { topic: show };
-  return api(`/api/v1/activity?${new URLSearchParams({ ...what, by, before })}`);
+  return api(`/api/v1/changes?${new URLSearchParams({ ...what, by, before })}`);
 };
 
 /** 重新取已经翻到的那些操作记录，免得恢复一条之后又要从头往下翻。 */
@@ -116,6 +120,7 @@ async function refresh() {
 
 const SECTIONS = {
   overview: renderOverview,
+  flow: renderFlow,
   members: renderMembers,
   ai: renderAi,
   backup: renderBackup,
@@ -183,9 +188,12 @@ function stuckJobs() {
 function renderOverview() {
   const { backup, toReview, ai } = state;
   const oldest = (items) => when(items.map((x) => x.created_at).sort()[0]);
-  const tile = (label, value, hint, { href = "", action = "", isWarn = false } = {}) => `
+  const tile = (label, value, hint, { href = "", action = "", isWarn = false, isPending = false } = {}) => `
     <div class="tile ${isWarn ? "is-warn" : ""}">
-      <span class="tile-label">${label}</span>
+      <div class="tile-head">
+        <span class="tile-label">${label}</span>
+        <span class="tile-dot ${isPending ? "is-pending" : ""}"></span>
+      </div>
       <strong class="tile-value">${value}</strong>
       <span class="hint-text">${hint}</span>
       ${href ? `<a class="tile-link" href="${href}" aria-label="${label}"></a>` : ""}
@@ -202,7 +210,7 @@ function renderOverview() {
       : `最早一份 ${oldest(stuck)} 交上来`;
 
   return [
-    pageHead("概览"),
+    pageHead("概览", "", `<a class="btn-outline" href="#flow">查看运转全景图 →</a>`),
     ...adminProblems(backup, ai).map(
       (p) => `<a class="notice is-alert" href="#${p.section}">${escapeHtml(p.text)}<span class="notice-go">去看看</span></a>`
     ),
@@ -217,10 +225,11 @@ function renderOverview() {
         "待核对",
         toReview.length ? `${toReview.length} 笔` : "没有",
         toReview.length ? `最早一笔 ${oldest(toReview)} 记的，去核对` : "都核对过了",
-        { href: "/?tab=list" }
+        { href: "/?tab=list", isPending: toReview.length > 0 }
       )}
       ${tile(byModel ? "识别失败" : "等着识别", stuck.length ? `${stuck.length} 份` : "没有", stuckHint, {
         isWarn: byModel && stuck.length > 0,
+        isPending: !byModel && stuck.length > 0,
         action: byModel && stuck.length ? button("重试", "retry-jobs") : "",
       })}
     </div>`,
@@ -257,6 +266,343 @@ function memberLine(m) {
   return row(memberTitle(m), hint, `<a class="btn-mini" href="#members">管理</a>`);
 }
 
+/* ================= 运转全景 ================= */
+
+const FLOW_ARROW_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15m0 0-5-5m5 5-5 5"/></svg>`;
+
+function flowSourceCount(src) {
+  return state.flow?.ledger?.by_source?.[src]?.count || 0;
+}
+
+function renderFlow() {
+  const { ai, models, backup, keys, devices } = state;
+  const flow = state.flow || {
+    ledger: { active_count: 0, active_yuan: 0, deleted_count: 0, active_categories: 0, by_source: {} },
+    review: { question_count: 0, held_count: 0 },
+    inbox: { jobs_done: 0, jobs_waiting: 0, jobs_failed: 0, rows_recorded: 0, rows_filtered: 0, rows_refund: 0 },
+    rules: { total: 0, user_taught: 0, hits: 0 },
+  };
+  const mainModel = models?.slots?.main;
+  const spareModel = models?.slots?.fallback;
+  const assistantOn = Boolean(ai?.assistant?.enabled);
+  const assistantName = ai?.assistant?.name || "外部 AI 助理";
+  const backupKeys = keys.filter((k) => k.scope === "backup").length;
+  const stuck = stuckJobs();
+  const hasAttention = Boolean(backup.error || ai.problems.length || stuck.length);
+
+  const inboxActive = ai.recognizer !== "none";
+  const waitingCnt = flow.inbox.jobs_waiting + flow.inbox.jobs_failed;
+  const aiEntryCount = flowSourceCount("ai_image") + flowSourceCount("ai_text");
+
+  const nodeCard = ({ id, icon, title, pill, pillCls = "", desc, metric, idle = false, warn = false, body = "" }) => `
+    <button type="button" class="flow-node ${idle ? "is-idle" : ""} ${warn ? "is-warn" : ""}" data-do="flow-node" data-id="${id}">
+      <div class="flow-node-top">
+        <span class="flow-node-title-wrap">
+          <span class="flow-node-icon">${icon}</span>
+          <span class="flow-node-title">${title}</span>
+        </span>
+        <span class="flow-pill ${pillCls}">${pill}</span>
+      </div>
+      <div class="flow-node-desc">${desc}</div>
+      ${body}
+      ${metric ? `<span class="flow-node-metric">${metric}</span>` : ""}
+    </button>`;
+
+  const relayBody = `
+    <div class="relay-steps">
+      <div class="relay-step ${mainModel ? "" : "is-off"}">
+        <span class="relay-step-left">
+          <span class="relay-dot"></span>
+          <span class="relay-step-name">① 主模型：${escapeHtml(mainModel ? mainModel.model : "未配置")}</span>
+        </span>
+        <span>${mainModel ? "主力优先" : "已跳过"}</span>
+      </div>
+      <div class="relay-arrow">↓ 超时或报错时自动切换</div>
+      <div class="relay-step ${spareModel ? "" : "is-off"}">
+        <span class="relay-step-left">
+          <span class="relay-dot"></span>
+          <span class="relay-step-name">② 备用模型：${escapeHtml(spareModel ? spareModel.model : "未配置（可选）")}</span>
+        </span>
+        <span>${spareModel ? "双保险" : "未启用"}</span>
+      </div>
+      <div class="relay-arrow">↓ 模型断联兜底 / 纯助理模式</div>
+      <div class="relay-step ${assistantOn ? "" : "is-off"}">
+        <span class="relay-step-left">
+          <span class="relay-dot"></span>
+          <span class="relay-step-name">③ 助理代识图：${escapeHtml(assistantOn ? assistantName : "未接助理")}</span>
+        </span>
+        <span>${assistantOn ? "拉取回填" : "未启用"}</span>
+      </div>
+    </div>`;
+
+  const funnelBody = `
+    <div class="funnel-lanes">
+      <div class="funnel-lane">
+        <strong>自动静默过滤（已拦 ${flow.inbox.rows_filtered} 行）</strong>
+        长截图重叠行、家人互转、收入与还款自动跳过，留底在识别记录可查
+      </div>
+      <div class="funnel-lane lane-ask">
+        <strong>先入账再打问号（当前 ${flow.review.question_count} 笔）</strong>
+        只写“拼多多/美团”看不出买啥的：先算进总额，72 小时不管自动消标
+      </div>
+      <div class="funnel-lane lane-hold">
+        <strong>挂起防重复算钱（当前 ${flow.review.held_count} 笔）</strong>
+        先手记后传图撞车、≥¥200 陌生个人转账、全额退款：确认前不计入总支出
+      </div>
+    </div>`;
+
+  return [
+    pageHead("运转全景", "一图看懂家里人怎么记账、AI 与外部助理怎么接力处理，以及数据最终落到哪里"),
+    `<div class="flow-pulse-card">
+      <div class="flow-pulse-top">
+        <div style="flex:1;min-width:240px;">
+          <span class="flow-live-pill ${hasAttention ? "is-warn" : ""}">${
+            hasAttention ? "有待处理提醒" : "全链路正常运转"
+          }</span>
+          <h3 class="flow-pulse-title">${escapeHtml(describeAi(ai))}</h3>
+          <p class="flow-pulse-sub">轻点下方任意模块卡片，可查看三句大白话说明并直达对应设置。</p>
+        </div>
+        <div class="flow-kpis">
+          <div class="flow-kpi"><span>正式入账支出</span><strong>${flow.ledger.active_count} 笔</strong></div>
+          <div class="flow-kpi"><span>熟店自动归类</span><strong>${flow.rules.hits} 次</strong></div>
+          <div class="flow-kpi"><span>本机备份快照</span><strong>${backup.count} 份</strong></div>
+        </div>
+      </div>
+    </div>`,
+    `<div class="flow-legend-bar">
+      <span class="flow-legend-item"><span class="flow-line-sample"></span>实线框：当前已接通生效</span>
+      <span class="flow-legend-item"><span class="flow-line-sample is-dashed"></span>虚线框：可选能力（未配置，不影响日常记账）</span>
+    </div>`,
+    `<div class="flow-board">
+      <div class="flow-col">
+        <div class="flow-col-head"><span class="flow-step-num">1</span><span>家人怎么记进来（客户端入口）</span></div>
+        ${nodeCard({
+          id: "manual",
+          icon: UI_ICONS.tabRecord,
+          title: "手机随手记",
+          pill: "随时可用",
+          desc: "手机主屏幕点选分类敲数字键盘，不经 AI，毫秒级直接写入账本。",
+          metric: `累计手记 ${flowSourceCount("manual")} 笔 · 登录设备 ${devices.length} 台`,
+        })}
+        ${nodeCard({
+          id: "inbox",
+          icon: UI_ICONS.camera,
+          title: "拍截图 / 一句话",
+          pill: !inboxActive ? "已收起" : waitingCnt ? `待处理 ${waitingCnt} 份` : "丢完即走",
+          pillCls: !inboxActive ? "is-idle" : waitingCnt ? "is-warn" : "",
+          idle: !inboxActive,
+          warn: waitingCnt > 0,
+          desc: "微信/支付宝长图自动在手机本地切片压缩上传，进收件箱异步排队识别。",
+          metric: inboxActive ? `已识别入账 ${aiEntryCount} 笔（共处理 ${flow.inbox.jobs_done} 批）` : "接入模型或助理后自动开启",
+        })}
+        ${nodeCard({
+          id: "assistant",
+          icon: UI_ICONS.sparkle,
+          title: "AI 助理对话记账",
+          pill: assistantOn ? "已接入" : "可选接入",
+          pillCls: assistantOn ? "" : "is-idle",
+          idle: !assistantOn,
+          desc: assistantOn
+            ? `已接入「${escapeHtml(assistantName)}」，家人语音或聊天报账可直接入库。`
+            : "在家跟语音助理或聊天机器人随口说花销，持专属受限密钥直接入账。",
+          metric: assistantOn ? `已代记 ${flowSourceCount("assistant")} 笔 · 支持代识图与查漏` : "点此了解助理能帮家里做什么",
+        })}
+        ${nodeCard({
+          id: "import",
+          icon: UI_ICONS.uploadCsv,
+          title: "历史 CSV 导入",
+          pill: "搬家工具",
+          pillCls: "is-neutral",
+          desc: "钱迹、微信、支付宝导出的表格先预览映射再入库，导错可一键整批撤销。",
+          metric: `累计导入 ${flowSourceCount("csv_import")} 笔`,
+        })}
+      </div>
+
+      <div class="flow-connector" aria-hidden="true">${FLOW_ARROW_SVG}</div>
+
+      <div class="flow-col">
+        <div class="flow-col-head"><span class="flow-step-num">2</span><span>中间怎么识别与防重把关</span></div>
+        ${nodeCard({
+          id: "relay",
+          icon: UI_ICONS.sparkle,
+          title: "AI 识图接力舱",
+          pill: ai.recognizer === "none" ? "未启用" : ai.recognizer === "model" ? "模型主跑" : "助理主跑",
+          pillCls: ai.recognizer === "none" ? "is-idle" : ai.problems.length ? "is-warn" : "",
+          idle: ai.recognizer === "none",
+          warn: ai.problems.length > 0,
+          desc: "按从上到下顺序接力：谁通就谁认；哪怕全断网，原图也安全存在收件箱里不丢。",
+          body: relayBody,
+        })}
+        ${nodeCard({
+          id: "funnel",
+          icon: UI_ICONS.multiSelect,
+          title: "去重与三级裁决",
+          pill: flow.review.held_count + flow.review.question_count ? `待看 ${flow.review.held_count + flow.review.question_count} 笔` : "全部清爽",
+          pillCls: flow.review.held_count ? "is-warn" : "is-neutral",
+          warn: flow.review.held_count > 0,
+          desc: "AI 只负责提取文字，该不该算钱、重没重复全部由本地硬规则拍板，绝不乱算总额：",
+          body: funnelBody,
+        })}
+      </div>
+
+      <div class="flow-connector" aria-hidden="true">${FLOW_ARROW_SVG}</div>
+
+      <div class="flow-col">
+        <div class="flow-col-head"><span class="flow-step-num">3</span><span>最终落库与安全守护</span></div>
+        ${nodeCard({
+          id: "ledger",
+          icon: UI_ICONS.tabList,
+          title: "正式账本 & 记忆",
+          pill: "本地自托管",
+          desc: "所有统计只算正式入账（active）净额；人工核对过的商户自动记住，下次直接归好类。",
+          metric: `${flow.rules.total} 条归类记忆（自教 ${flow.rules.user_taught} 条）· 已命中 ${flow.rules.hits} 次`,
+        })}
+        ${nodeCard({
+          id: "hints",
+          icon: UI_ICONS.clock,
+          title: "漏记温和检测",
+          pill: "零推送打扰",
+          pillCls: "is-neutral",
+          desc: "自动对比个人记账断档日和每月固定账单（水电物业等），只在打开流水页或问助理时温和提醒。",
+          metric: `${flow.ledger.active_categories} 个启用分类 · 回收站暂存 ${flow.ledger.deleted_count} 笔`,
+        })}
+        ${nodeCard({
+          id: "backup",
+          icon: UI_ICONS.backup,
+          title: "凌晨快照 & 备份",
+          pill: backup.error ? "备份异常" : backupKeys ? "本机 + 异地" : "本机自动",
+          pillCls: backup.error ? "is-warn" : "",
+          warn: Boolean(backup.error),
+          desc: "每天凌晨 3 点自动给账本和新增原图留快照；可给家里 NAS 发只读备份密钥定时拉走。",
+          metric: `${backup.last_at ? "最近 " + when(backup.last_at) : "等待首次自动备份"} · 异地密钥 ${backupKeys} 个`,
+        })}
+      </div>
+    </div>`,
+    card(
+      "平时 3 种最常见的情况，系统是怎么跑的？",
+      "不用记规则，了解下面这三条就够全家用",
+      `<div class="scenario-grid">
+        <div class="scenario-card">
+          <span class="scenario-tag">场景一 · 随手花销</span>
+          <strong>买杯咖啡，或跟助理说一声</strong>
+          <p>手机主屏幕点开选分类敲金额，或者跟助理语音说“刚买菜花了 38 块 5” → 命中熟店规则 → <strong>直接进正式账本</strong>，点错了随时一键撤销。</p>
+        </div>
+        <div class="scenario-card">
+          <span class="scenario-tag">场景二 · 周末集中传截图</span>
+          <strong>微信、支付宝截几张长图丢进去</strong>
+          <p>手机自动把滚动长图切片压缩 → AI 逐行认账 → <strong>相邻截图重叠行、转给另一半的钱自动过滤</strong> → 熟店自动归类，只写“拼多多”的先入账留个问号。</p>
+        </div>
+        <div class="scenario-card">
+          <span class="scenario-tag">场景三 · 手记和截图撞车</span>
+          <strong>当天手记过 89 元，截图里又出现</strong>
+          <p>系统发现同一个人、前后一天有同额人工记录 → <strong>截图这笔自动挂起不重复算钱</strong> → 你在流水页点一下“确认重复·合并”，截图原图自动补到手记账单上。</p>
+        </div>
+      </div>`
+    ),
+  ].join("");
+}
+
+function openFlowNode(id) {
+  const assistantOn = Boolean(state.ai?.assistant?.enabled);
+  const assistantName = state.ai?.assistant?.name || "外部 AI 助理";
+  const specs = {
+    manual: {
+      title: "手机网页 / 主屏幕手记",
+      points: [
+        "把网页「添加到主屏幕」后打开和原生 App 一样，本机长期免登录（400 天有效）。",
+        "支持加减计算（如 38.5+12）、一键切「昨天」补记，提交带幂等编号，弱网连点也不会记出双份。",
+        "完全不依赖任何 AI 服务，哪怕外网断了也能照常记账查账。",
+      ],
+      go: ["/", "去记账首屏看看"],
+    },
+    inbox: {
+      title: "拍账单截图 / 一句话快记",
+      points: [
+        "支持一次选几十张账单图或超长滚动截图：浏览器本地先压缩切片成一两百 KB 再上传，省流量且字迹清晰。",
+        "传完就能直接关页面，后台队列逐张识别；同一张图不小心重传会自动按文件指纹跳过。",
+        "在流水页点「识别记录」，能看到每一张图认出了哪几行、哪行记了、哪行为什么跳过，跳过错了点一下就能补记。",
+      ],
+      go: ["/?tab=list", "去流水页看识别记录"],
+    },
+    assistant: {
+      title: `外部 AI 助理（${assistantOn ? `当前已接入：${assistantName}` : "当前未接入"}）`,
+      points: [
+        "职责一（对话随手记）：家人跟助理语音或打字报账，助理调用记账接口直接入库，还能指定记在谁名下。",
+        "职责二（识图兜底）：当服务端没配视觉模型，或主备模型都超时断联时，助理可拉取待识别队列代为看图回填。",
+        "职责三（晚间巡检与查漏）：助理可读取待核对队列与近两天流水帮你复核分类、查询断档日或月度汇总；它拿的是受限密钥，改不了密码也删不了备份。",
+      ],
+      go: ["#ai", "去管理 AI 与助理密钥"],
+    },
+    import: {
+      title: "外部历史账单 CSV 导入",
+      points: [
+        "支持钱迹导出的 CSV，也兼容微信、支付宝或其它表头带“时间/日期 + 金额”的账单表格。",
+        "导入前先在页面上预览会导进几笔、分类和成员怎么对应；账本里同一天同人同额已有的账默认跳过防重。",
+        "导入后如果发现选错了映射，在「操作记录」里点一下撤销就能整批无痕退回。",
+      ],
+      go: ["#import", "去导入账单栏目"],
+    },
+    relay: {
+      title: "AI 收件箱识图三级接力舱",
+      points: [
+        "第一棒「主模型」：推荐配置响应快、看图准的视觉模型（如 Gemini 或阿里云百炼 Qwen-VL），后台保存即生效。",
+        "第二棒「备用模型」：主模型欠费、限流或连不上时自动无缝切换，建议选不同服务商（例如海外模型配国内模型互备）。",
+        "第三棒「外部助理」：如果两棒模型都没配或全挂了，原图一直安全留在收件箱里自动退避重试，同时开放给外部助理拉取接管。",
+      ],
+      go: ["#ai", "去配置主备识别模型"],
+    },
+    funnel: {
+      title: "确定性防重与三级裁决漏斗",
+      points: [
+        "为什么不会乱算钱：AI 只干“把图上的字读成结构化行”这一件事，去重、互转过滤、退款核销全由本地硬代码执行。",
+        "拿不准分类的（如微信账单只写“拼多多”没写买啥）：先计入总支出不漏算，只在流水页留个问号；忙得没空管，72 小时后自动消掉问号。",
+        "拿不准该不该算的（和手记同额撞车、≥¥200 个人转账、全额退款）：先挂起不计入总额，绝不悄悄算双份，等你点一下合并或确认。",
+      ],
+      go: ["/?tab=list", "去流水页看核对队列"],
+    },
+    ledger: {
+      title: "家庭正式账本 & 熟店记忆",
+      points: [
+        "金额全程以整数“分”存储在本地 SQLite（WAL 模式），所有统计严格只汇总正式有效（active）且扣除部分退款后的净支出。",
+        "核对账单时勾选“记住该商户”，下次再扫这家店或这个菜摊收款码就自动归好类（拼多多、淘宝、美团等综合平台会被系统自动拦截，防止把整个平台绑死到一个分类）。",
+        "所有改账、删账、批量改分类都有触发器留痕，随时可按批次恢复。",
+      ],
+      go: ["#activity", "查看账本操作记录"],
+    },
+    hints: {
+      title: "漏记检测与晚间复核",
+      points: [
+        "纯本地规律计算，不发手机推送烦人：只有当你打开流水页或主动问助理时才安静提示。",
+        "断档提示：根据每个人自己的记账频率，连续多天一笔没记时问一句，点“这几天没花钱”就收起。",
+        "固定账单提示：像电费、物业、话费这种连着几期固定日子出现的账单，到了日子还没记会提醒一键补记。",
+      ],
+      go: ["/?tab=list", "去流水页看看"],
+    },
+    backup: {
+      title: "凌晨快照与异地备份",
+      points: [
+        "每天凌晨 3 点后自动做一次在线一致性快照并增量备份新截图（最近 30 天每天留一份，更早每月留一份）。",
+        "升级表结构前、执行备份恢复前，系统都会强制先留一份当时的原样快照，后悔了随时能换回来。",
+        "强烈建议在「备份与恢复」里生成一个只读备份密钥，让家里 NAS 每天一条 curl 定时拉走一份，防服务器硬盘损坏。",
+      ],
+      go: ["#backup", "去管理备份与恢复"],
+    },
+  };
+  const info = specs[id];
+  if (!info) return;
+  const [href, label] = info.go;
+  openModal(`
+    <h3>${escapeHtml(info.title)}</h3>
+    <ul class="sheet-steps">
+      ${info.points.map((p) => `<li>${escapeHtml(p)}</li>`).join("")}
+    </ul>
+    <div class="btn-row">
+      <a class="btn-primary grow" href="${href}">${escapeHtml(label)}</a>
+      ${button("关闭", "close", "", "btn-outline")}
+    </div>
+  `);
+}
+
 /* ================= 成员与设备 ================= */
 
 const devicesOf = (m) => state.devices.filter((d) => d.user_id === m.id);
@@ -268,7 +614,9 @@ const memberTitle = (m) =>
 function renderMembers() {
   const active = state.members.filter((m) => !m.disabled_at);
   const disabled = state.members.filter((m) => m.disabled_at);
-  const memberCard = (m) => `
+  const memberCard = (m) => {
+    const devs = devicesOf(m);
+    return `
     <section class="section-card">
       <div class="member-head">
         ${avatar(m.name)}
@@ -282,8 +630,13 @@ function renderMembers() {
           ${isMe(m) ? "" : button("停用", "disable-member", m.id, "btn-mini danger")}
         </div>
       </div>
-      ${deviceRows(devicesOf(m)) || `<p class="hint-text member-empty">${m.has_password ? "没有登录着的设备" : "还没设密码，登录不了"}</p>`}
+      ${
+        devs.length
+          ? `<div class="member-devices-box">${deviceRows(devs)}</div>`
+          : `<p class="hint-text member-empty">${m.has_password ? "没有登录着的设备" : "还没设密码，登录不了"}</p>`
+      }
     </section>`;
+  };
   return [
     pageHead("成员与设备", "不认识的设备，或者手机丢了，点「下线」", button("邀请成员", "invite", "", "btn-primary")),
     ...active.map(memberCard),
@@ -409,10 +762,10 @@ function renderAi() {
     return `
       <div class="rule-row model-row">
         <div class="row-main">
-          <div class="hint-text">${SLOT_NAMES[slot]}</div>
+          <span class="model-slot-badge is-live">${SLOT_NAMES[slot]}</span>
           <strong>${escapeHtml(m.model)}</strong>
-          <div class="hint-text">${escapeHtml(m.host)} · ${key}</div>
-          ${test ? `<div class="test-result ${test.ok ? "" : "is-alert"}">${escapeHtml(test.message)}${test.ok ? `，用了 ${test.seconds} 秒` : ""}</div>` : ""}
+          <div class="hint-text model-meta-mono">${escapeHtml(m.host)} · ${key}</div>
+          ${test ? `<div class="test-result ${test.ok ? "" : "is-alert"}">${escapeHtml(test.message)}${test.ok ? `，耗时 ${test.seconds} 秒` : ""}</div>` : ""}
         </div>
         <div class="btn-row">
           ${button("测试", "test-model", slot)}
@@ -714,11 +1067,21 @@ function renderImport() {
   if (!state.importing) {
     return [
       head,
-      state.imported ? `<p class="notice">${escapeHtml(state.imported)}</p>` : "",
+      state.imported ? `<p class="notice is-ok">${escapeHtml(state.imported)}</p>` : "",
       card(
-        "选一个 CSV 文件",
-        "钱迹导出的可以直接用。别的软件，只要表头里有“时间”（或“日期”）和“金额”就行。Excel 文件请先另存为 CSV",
-        csvButton("选择文件", "btn-primary")
+        "导入外部账单表格",
+        "钱迹导出的 CSV 可直接导入；其他软件或平台账单，只要表头含有“时间”（或“日期”）和“金额”即可识别。Excel 请先另存为 CSV",
+        `<div class="import-dropzone" id="import-dropzone">
+           <div class="import-dropzone-icon">${UI_ICONS.uploadCsv}</div>
+           <strong>拖拽 CSV 文件到这里，或点击下方选择文件</strong>
+           <div class="import-dropzone-tags">
+             <span class="mini-tag">钱迹 CSV</span>
+             <span class="mini-tag">微信支付账单</span>
+             <span class="mini-tag">支付宝账单</span>
+             <span class="mini-tag">通用收支表格</span>
+           </div>
+           ${csvButton("选择 CSV 文件", "btn-primary")}
+         </div>`
       ),
     ].join("");
   }
@@ -767,12 +1130,24 @@ function renderImport() {
     p.samples.length
       ? card(
           "导入后是这样",
-          "最近的几笔。对不上的话，先别导入",
-          `<table class="sample-table">${p.samples
-            .map(
-              (s) => `<tr>${[s.date, s.member || "没选是谁", s.category || "没选分类", s.note, s.amount].map((v) => `<td>${escapeHtml(v)}</td>`).join("")}</tr>`
-            )
-            .join("")}</table>`
+          "最近的几笔预览。对不上的话，先调整下方映射再导入",
+          `<div class="table-scroll">
+             <table class="sample-table">
+               <thead><tr><th>日期</th><th>成员</th><th>分类</th><th>备注 / 商户</th><th>金额</th></tr></thead>
+               <tbody>${p.samples
+                 .map(
+                   (s) =>
+                     `<tr>` +
+                     `<td>${escapeHtml(s.date)}</td>` +
+                     `<td class="${s.member ? "" : "is-unmapped"}">${escapeHtml(s.member || "没选是谁")}</td>` +
+                     `<td class="${s.category ? "" : "is-unmapped"}">${escapeHtml(s.category || "没选分类")}</td>` +
+                     `<td>${escapeHtml(s.note)}</td>` +
+                     `<td>${escapeHtml(s.amount)}</td>` +
+                     `</tr>`
+                 )
+                 .join("")}</tbody>
+             </table>
+           </div>`
         )
       : "",
     p.members.length ? card("是谁的账", "", p.members.map((m) => picker('data-change="import-member"', m, people, "文件里没写是谁的")).join("")) : "",
@@ -908,6 +1283,7 @@ const patch = (path, json) => api(`/api/v1${path}`, { method: "PATCH", json });
 const ACTIONS = {
   close: closeModal,
   "sign-out": signOut,
+  "flow-node": (id) => openFlowNode(id),
 
   "retry-jobs": (_, btn) =>
     whileBusy(btn, "重试中…", async () => {
@@ -1057,7 +1433,7 @@ const ACTIONS = {
     }),
 
   async undo(id) {
-    await post(`/activity/${id}/undo`);
+    await post(`/changes/${id}/undo`);
     showToast("已恢复到这次操作之前");
     await refresh();
   },
@@ -1087,6 +1463,30 @@ for (const [event, attr] of [
     if (el) guarded(ACTIONS[el.dataset[attr]])(el.dataset.id, el, e);
   });
 }
+
+// 电脑上支持直接把 CSV 账单拖进导入区
+document.addEventListener("dragover", (e) => {
+  const zone = e.target.closest?.("#import-dropzone");
+  if (!zone) return;
+  e.preventDefault();
+  zone.classList.add("is-dragover");
+});
+document.addEventListener("dragleave", (e) => {
+  const zone = e.target.closest?.("#import-dropzone");
+  if (zone && !zone.contains(e.relatedTarget)) zone.classList.remove("is-dragover");
+});
+document.addEventListener("drop", (e) => {
+  const zone = e.target.closest?.("#import-dropzone");
+  if (!zone) return;
+  e.preventDefault();
+  zone.classList.remove("is-dragover");
+  const [file] = e.dataTransfer?.files || [];
+  if (!file) return;
+  guarded(async () => {
+    const data = new Blob([await file.arrayBuffer()]);
+    await previewImport({ name: file.name, data, choices: { categories: {}, members: {}, twins: false } });
+  })();
+});
 
 /* ================= 启动 ================= */
 

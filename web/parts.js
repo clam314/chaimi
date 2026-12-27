@@ -42,7 +42,7 @@ export const ledgerChanged = () => document.dispatchEvent(new Event("ledger-chan
 /** 说一声做完了什么，带一个“撤销”，把这次操作整个恢复回去。after 是撤销之后还要做的事 */
 export function offerUndo(text, batch, after = () => {}) {
   const undo = guarded(async () => {
-    await post(`/activity/${batch}/undo`);
+    await post(`/changes/${batch}/undo`);
     showToast("已撤销");
     ledgerChanged();
     await after();
@@ -142,6 +142,6 @@ export const activityRows = (items) =>
 
 /** 把某一条换成带全部明细的 */
 export async function expandActivity(items, id) {
-  const { item } = await api(`/api/v1/activity/${id}`);
+  const { item } = await api(`/api/v1/changes/${id}`);
   return items.map((it) => (it.id === item.id ? item : it));
 }

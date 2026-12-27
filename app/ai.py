@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import re
@@ -274,6 +275,18 @@ def default_category_name(names: list[str]) -> str:
     return "日常吃喝" if "日常吃喝" in names else names[0]
 
 
+def _use_env_proxy(host: str) -> bool:
+    """本机或局域网模型（如 NAS/宿主机上的 Ollama）直连，不走为公网模型配置的 HTTP_PROXY。"""
+    h = (host or "").strip().lower()
+    if not h or h == "localhost" or h.endswith((".local", ".internal", ".lan")):
+        return False
+    try:
+        ip = ipaddress.ip_address(h)
+        return not (ip.is_loopback or ip.is_private or ip.is_link_local)
+    except ValueError:
+        return True
+
+
 async def _call_gemini(
     model: AIModel, timeout: float, prompt: str, images: list[tuple[bytes, str]], schema: dict[str, Any]
 ) -> Any:
@@ -282,7 +295,7 @@ async def _call_gemini(
         for data, mime in images
     ]
     parts.append({"text": prompt})
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, trust_env=_use_env_proxy(model.host)) as client:
         resp = await client.post(
             f"{model.base_url}/v1beta/models/{model.model}:generateContent",
             headers={"x-goog-api-key": model.api_key},
@@ -322,7 +335,7 @@ async def _call_openai_compatible(
     url = f"{model.base_url}/chat/completions"
     key = (model.base_url, model.model)
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, trust_env=_use_env_proxy(model.host)) as client:
         if key not in _NO_JSON_MODE:
             json_mode = {**payload, "response_format": {"type": "json_object"}}
             resp = await client.post(url, headers=headers, json=json_mode)

@@ -18,7 +18,7 @@ from starlette.routing import Route
 from app import ai_settings, importer, restore
 from app.activity import log
 from app.ai import check_model
-from app.api_common import json_body, require_admin
+from app.api_common import json_body, require_admin, yuan
 from app.auth import Actor
 from app.backup import DOWNLOADED, BackupError, BackupKeeper
 from app.config import AIModel
@@ -215,7 +215,81 @@ async def api_import(request: Request) -> JSONResponse:
     return JSONResponse(await run_in_threadpool(work), status_code=201)
 
 
+async def api_flow(request: Request) -> JSONResponse:
+    """管理后台「运转全景」各节点实时统计：入口来源笔数、收件箱队列与过滤漏斗、待核对分级、熟店记忆命中次数。"""
+    require_admin(request)
+    with request.app.state.db.session() as conn:
+        src_rows = conn.execute(
+            """
+            SELECT source, COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS cents
+            FROM expenses WHERE status = 'active'
+            GROUP BY source
+            """
+        ).fetchall()
+        by_source = {r["source"]: {"count": r["cnt"], "yuan": yuan(r["cents"])} for r in src_rows}
+        active_count = sum(r["cnt"] for r in src_rows)
+        active_yuan = yuan(sum(r["cents"] for r in src_rows))
+        deleted_count = conn.execute("SELECT COUNT(*) FROM expenses WHERE status = 'deleted'").fetchone()[0]
+        question_count = conn.execute(
+            "SELECT COUNT(*) FROM expenses WHERE status = 'active' AND needs_review = 1"
+        ).fetchone()[0]
+        held_count = conn.execute("SELECT COUNT(*) FROM expenses WHERE status = 'pending_confirm'").fetchone()[0]
+
+        job_rows = conn.execute("SELECT status, COUNT(*) AS cnt FROM inbox_jobs GROUP BY status").fetchall()
+        job_map = {r["status"]: r["cnt"] for r in job_rows}
+
+        out_rows = conn.execute("SELECT outcome, COUNT(*) AS cnt FROM inbox_rows GROUP BY outcome").fetchall()
+        out_map = {r["outcome"]: r["cnt"] for r in out_rows}
+
+        rule_row = conn.execute(
+            """
+            SELECT COUNT(*) AS total,
+                   COALESCE(SUM(CASE WHEN origin = 'user' THEN 1 ELSE 0 END), 0) AS user_taught,
+                   COALESCE(SUM(hit_count), 0) AS hits
+            FROM merchant_rules
+            """
+        ).fetchone()
+        active_cats = conn.execute("SELECT COUNT(*) FROM categories WHERE is_active = 1").fetchone()[0]
+
+    return JSONResponse(
+        {
+            "ledger": {
+                "active_count": active_count,
+                "active_yuan": active_yuan,
+                "deleted_count": deleted_count,
+                "active_categories": active_cats,
+                "by_source": by_source,
+            },
+            "review": {
+                "question_count": question_count,
+                "held_count": held_count,
+            },
+            "inbox": {
+                "jobs_done": job_map.get("done", 0),
+                "jobs_waiting": job_map.get("pending", 0)
+                + job_map.get("processing", 0)
+                + job_map.get("waiting_retry", 0),
+                "jobs_failed": job_map.get("failed", 0),
+                "rows_recorded": out_map.get("recorded", 0)
+                + out_map.get("differs", 0)
+                + out_map.get("missing", 0),
+                "rows_filtered": sum(
+                    out_map.get(k, 0)
+                    for k in ("overlap", "income", "repayment", "family", "refunded", "refund_seen")
+                ),
+                "rows_refund": out_map.get("refund_matched", 0) + out_map.get("refund_unmatched", 0),
+            },
+            "rules": {
+                "total": rule_row["total"],
+                "user_taught": rule_row["user_taught"],
+                "hits": rule_row["hits"],
+            },
+        }
+    )
+
+
 ROUTES = [
+    Route("/api/v1/flow", api_flow, methods=["GET"]),
     Route("/api/v1/ai", api_ai, methods=["GET"]),
     Route("/api/v1/ai", api_ai_use_env, methods=["DELETE"]),
     Route("/api/v1/ai/{slot}", api_ai_save, methods=["PUT"]),
