@@ -10,7 +10,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.activity import SideChange, log
-from app.api_common import as_int, json_body, require_actor, resolve_category_id, resolve_user_id
+from app.api_common import as_int, json_body, require_actor, require_admin, resolve_category_id, resolve_user_id
 from app.db import CST, now_cst_str
 from app.hints import all_hints
 from app.ledger import delete_expense, money
@@ -132,7 +132,7 @@ async def api_category_merge(request: Request) -> JSONResponse:
 
     返回的 batch 可以用 POST /activity/{batch}/undo 撤销，全部搬回来。
     """
-    actor = require_actor(request)
+    actor = require_admin(request)
     source_id = int(request.path_params["category_id"])
     target_id = as_int((await json_body(request)).get("into_category_id"), "into_category_id")
     with request.app.state.db.session(actor) as conn:

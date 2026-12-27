@@ -10,16 +10,15 @@ import {
   guarded,
   openModal,
   retireLegacyToken,
-  saveFile,
   showToast,
   state,
   todayStr,
 } from "./core.js";
-import { loadHints, renderMutedHints } from "./hints.js";
+import { loadHints } from "./hints.js";
 import { UI_ICONS, getCategoryVisual } from "./icons.js";
-import { describeAi, ledgerChanged, yuan } from "./parts.js";
+import { ledgerChanged, when, yuan } from "./parts.js";
 import { openRecord, openRecords } from "./records.js";
-import { cancelPicking, isPicking, openMergeCategory, syncPicks, togglePick } from "./tidy.js";
+import { cancelPicking, isPicking, syncPicks, togglePick } from "./tidy.js";
 
 const LAST_CAT_KEY = "jz_last_cat_id";
 
@@ -28,9 +27,9 @@ Object.assign(state, {
   selectedCatId: Number(localStorage.getItem(LAST_CAT_KEY)) || null,
   calcExpr: "",
   reviewOpen: false,
-  rulesExpanded: false,
   statsMode: "month", // "month" | "year"
   statsPeriod: "", // 自己挑的月份或年份。没挑过是空的，每次都按今天算，跨了月不会还停在上个月
+  topExpExpanded: false,
   filterDay: "", // 从统计趋势图点某一天跳到流水页时精确筛当天
   availableMonths: [],
   pollTimer: null,
@@ -75,6 +74,7 @@ async function refreshMeta() {
 
   updateBadgeCount(meta.counts.review_queue_count + meta.counts.waiting_inbox_count);
   const uname = state.actor.user_name || "-";
+  const isAdmin = state.actor.role === "admin";
   $("current-actor-name").textContent = uname;
   if ($("current-actor-avatar")) {
     $("current-actor-avatar").textContent = ([...uname][0] || "-").toUpperCase();
@@ -82,13 +82,16 @@ async function refreshMeta() {
   if ($("record-actor-chip")) {
     $("record-actor-chip").textContent = uname;
   }
+  $("stats-admin-link").classList.toggle("hidden", !isAdmin);
+  $("tab-settings-label").textContent = isAdmin ? "设置" : "我的";
+  $("settings-page-title").textContent = isAdmin ? "账号与管理" : "我的账号";
+  $("settings-page-subtitle").textContent = isAdmin ? "个人安全与管理后台快捷入口" : "密码安全、登录设备与操作记录";
   return meta;
 }
 
 /** AI 是可选的：没有任何一方能识别时收起相关入口，只留手动记账，免得点了才发现用不了。 */
 function applyAiMode() {
   $("inbox-drop-bar").classList.toggle("hidden", state.ai.recognizer === "none");
-  $("reclassify-wrap").classList.toggle("hidden", state.ai.recognizer !== "model");
 }
 
 function updateBadgeCount(cnt) {
@@ -118,6 +121,7 @@ async function bootApp() {
   resetManualDate();
   renderRecordCategories();
   populateFilterSelects();
+  loadRecordPulse();
   showStartupTips();
   // 管理后台里点“去核对”“去看统计”过来的，直接打开那一页
   const tab = new URLSearchParams(location.search).get("tab");
@@ -145,19 +149,20 @@ const BACKDATE_KEEP_MS = 30 * 60000;
 let manualDateSetOn = "";
 let manualDateUsedAt = 0;
 
-function yesterdayStr() {
+function offsetDayStr(deltaDays) {
   const d = new Date();
-  d.setDate(d.getDate() - 1);
+  d.setDate(d.getDate() + deltaDays);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
 }
 
+const yesterdayStr = () => offsetDayStr(-1);
+
 function resetManualDate() {
   manualDateSetOn = todayStr();
   $("manual-date-input").value = manualDateSetOn;
-  $("manual-date-input").max = manualDateSetOn;
   markBackdated();
 }
 
@@ -175,11 +180,19 @@ function markBackdated() {
   manualDateUsedAt = Date.now();
   const val = $("manual-date-input").value;
   const today = todayStr();
-  const yest = yesterdayStr();
+  const yest = offsetDayStr(-1);
+  const beforeYest = offsetDayStr(-2);
   const isBack = Boolean(val) && val !== today;
   $("date-capsule-wrap")?.classList.toggle("backdated", isBack);
   if ($("date-display-text")) {
-    $("date-display-text").textContent = !isBack ? "今天" : val === yest ? "补记 昨天" : `补记 ${val.slice(5)}`;
+    const shortDate = val && val.slice(0, 4) !== today.slice(0, 4) ? val : val.slice(5);
+    $("date-display-text").textContent = !isBack
+      ? "今天"
+      : val === yest
+        ? "补记 昨天"
+        : val === beforeYest
+          ? "补记 前天"
+          : `补记 ${shortDate}`;
   }
   const quickBtn = $("date-quick-btn");
   if (quickBtn) {
@@ -188,7 +201,103 @@ function markBackdated() {
   }
 }
 
-$("manual-date-input").addEventListener("change", markBackdated);
+function openDatePickerModal() {
+  const today = todayStr();
+  const selected = $("manual-date-input").value || today;
+  let [viewY, viewM] = selected.split("-").map(Number);
+  const [maxY, maxM] = today.split("-").map(Number);
+
+  const pickDate = (dayStr) => {
+    $("manual-date-input").value = dayStr;
+    markBackdated();
+    closeModal();
+  };
+
+  const renderCal = () => {
+    const daysInMonth = new Date(viewY, viewM, 0).getDate();
+    // 周一为第一列：getDay() 周日是 0 -> 偏移 6，周一是 1 -> 偏移 0
+    const firstWeekday = (new Date(viewY, viewM - 1, 1).getDay() + 6) % 7;
+    const ymPrefix = `${viewY}-${String(viewM).padStart(2, "0")}`;
+    const atMaxMonth = viewY > maxY || (viewY === maxY && viewM >= maxM);
+
+    const quickItems = [
+      { label: "今天", date: today },
+      { label: "昨天", date: offsetDayStr(-1) },
+      { label: "前天", date: offsetDayStr(-2) },
+    ];
+
+    let cells = "";
+    for (let i = 0; i < firstWeekday; i++) {
+      cells += `<span class="cal-day-empty"></span>`;
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dStr = `${ymPrefix}-${String(d).padStart(2, "0")}`;
+      const isFuture = dStr > today;
+      const cls = [
+        "cal-day-btn",
+        dStr === today ? "is-today" : "",
+        dStr === selected ? "is-selected" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      cells += `<button type="button" class="${cls}" data-pick-day="${dStr}" ${isFuture ? "disabled" : ""}>${d}</button>`;
+    }
+
+    openModal(
+      `
+      <h3>选择记账日期</h3>
+      <div class="cal-quick-row">
+        ${quickItems
+          .map(
+            (q) => `
+          <button type="button" class="cal-quick-pill ${selected === q.date ? "is-selected" : ""}" data-pick-day="${q.date}">
+            <span>${q.label}</span>
+            <small>${q.date.slice(5)}</small>
+          </button>`
+          )
+          .join("")}
+      </div>
+      <div class="cal-nav-bar">
+        <button type="button" id="cal-prev-btn" class="cal-nav-btn" aria-label="上个月">‹</button>
+        <span class="cal-month-title">${viewY}年 ${viewM}月</span>
+        <button type="button" id="cal-next-btn" class="cal-nav-btn" aria-label="下个月" ${atMaxMonth ? "disabled" : ""}>›</button>
+      </div>
+      <div class="cal-weekdays">
+        <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+      </div>
+      <div class="cal-grid">${cells}</div>
+      <button type="button" id="cal-close-btn" class="btn-outline full-width mt-14">取消</button>
+      `,
+      { name: "date-picker" }
+    );
+
+    $("cal-prev-btn").onclick = () => {
+      viewM -= 1;
+      if (viewM < 1) {
+        viewM = 12;
+        viewY -= 1;
+      }
+      renderCal();
+    };
+    $("cal-next-btn").onclick = () => {
+      if (atMaxMonth) return;
+      viewM += 1;
+      if (viewM > 12) {
+        viewM = 1;
+        viewY += 1;
+      }
+      renderCal();
+    };
+    $("cal-close-btn").onclick = closeModal;
+    $("modal-sheet").querySelectorAll("[data-pick-day]").forEach((btn) => {
+      btn.onclick = () => pickDate(btn.dataset.pickDay);
+    });
+  };
+
+  renderCal();
+}
+
+$("date-capsule-wrap").addEventListener("click", openDatePickerModal);
 $("date-quick-btn").addEventListener("click", () => {
   if ($("manual-date-input").value !== todayStr()) {
     resetManualDate();
@@ -215,6 +324,7 @@ async function switchTab(tabId) {
 
   if (tabId === "tab-record") {
     renderRecordCategories();
+    loadRecordPulse();
   } else if (tabId === "tab-list") {
     await refreshListTab();
   } else if (tabId === "tab-stats") {
@@ -225,6 +335,80 @@ async function switchTab(tabId) {
 }
 
 /* ================= Tab 1: 记账首屏 ================= */
+
+async function loadRecordPulse({ highlightId = 0 } = {}) {
+  const box = $("record-pulse-box");
+  if (!box) return;
+  try {
+    const today = todayStr();
+    const curYm = today.slice(0, 7);
+    const [todayData, monthData] = await Promise.all([
+      api(`/api/v1/expenses?from=${today}&to=${today}&limit=2`),
+      api(`/api/v1/expenses?month=${curYm}&limit=2`),
+    ]);
+    let recent = monthData.expenses || [];
+    if (recent.length < 2) {
+      const latestAll = await api("/api/v1/expenses?limit=2");
+      recent = latestAll.expenses || recent;
+    }
+
+    const fmtCompact = (n) =>
+      `¥${Number(n || 0).toLocaleString("zh-CN", {
+        minimumFractionDigits: n % 1 ? 2 : 0,
+        maximumFractionDigits: 2,
+      })}`;
+
+    const multiUser = state.users.filter((u) => u.is_active).length > 1;
+    const rowsHtml = recent.length
+      ? `<div class="pulse-list">
+          ${recent
+            .slice(0, 2)
+            .map((it) => {
+              const vis = getCategoryVisual(it.category_name, it.category_icon);
+              const label = it.note || it.merchant || it.category_name;
+              const metaParts = [when(it.occurred_at)];
+              if (multiUser && it.user_name) metaParts.push(it.user_name);
+              return `
+                <button type="button" class="pulse-item ${it.id === highlightId ? "is-fresh" : ""}" data-pulse-id="${it.id}">
+                  <span class="pulse-icon">${vis.html}</span>
+                  <span class="pulse-main">
+                    <span class="pulse-title">${escapeHtml(label)}</span>
+                    <span class="pulse-meta">${escapeHtml(metaParts.join(" · "))}</span>
+                  </span>
+                  <span class="pulse-amt">−${yuan(it.amount_yuan)}</span>
+                </button>`;
+            })
+            .join("")}
+        </div>`
+      : `<div class="pulse-empty">选好下方分类，输入金额即可记下第一笔</div>`;
+
+    box.innerHTML = `
+      <div class="pulse-head">
+        <span class="pulse-summary">
+          <span>今日 <strong>${fmtCompact(todayData.active_sum_yuan)}</strong></span>
+          <span class="pulse-sep">·</span>
+          <span>本月 <strong>${fmtCompact(monthData.active_sum_yuan)}</strong></span>
+        </span>
+        <button type="button" id="pulse-go-list-btn" class="pulse-more-btn">
+          <span>近期流水</span>
+          ${UI_ICONS.chevronRight}
+        </button>
+      </div>
+      ${rowsHtml}
+    `;
+
+    $("pulse-go-list-btn").onclick = guarded(() => switchTab("tab-list"));
+    const byId = new Map(recent.map((x) => [x.id, x]));
+    box.querySelectorAll("[data-pulse-id]").forEach((btn) => {
+      btn.onclick = () => {
+        const exp = byId.get(Number(btn.dataset.pulseId));
+        if (exp) openBill(exp);
+      };
+    });
+  } catch {
+    /* 离线或静默失败时不打断手记主流程 */
+  }
+}
 
 function getSelectedCategory() {
   const activeCats = state.categories.filter((c) => c.is_active);
@@ -472,6 +656,7 @@ async function submitManualExpense() {
     $("manual-note-input").value = "";
     updateCalcDisplay();
     renderQuickTags(cat.quick_tags);
+    loadRecordPulse({ highlightId: res.expense.id });
     const undo = guarded(async () => {
       await api(`/api/v1/expenses/${res.expense.id}`, { method: "DELETE" });
       showToast("已撤销刚才那笔记录");
@@ -551,6 +736,7 @@ function watchInboxJob(jobId) {
       const { jobs } = await api("/api/v1/inbox/recent");
       announceFinishedJobs(jobs);
       await refreshMeta();
+      if (document.querySelector("#tab-record.active")) loadRecordPulse();
       if (document.querySelector("#tab-list.active")) await refreshListTab();
     } catch (err) {
       if (err instanceof AuthError) return;
@@ -1109,28 +1295,50 @@ async function loadStatsPage() {
 
   renderTrendCard(data);
   renderCategoryBreakdown(data);
+  renderTopExpenses(data.top_expenses);
+}
 
-  $("stats-top-expenses").innerHTML = data.top_expenses.length
-    ? data.top_expenses
-        .map((e, idx) => {
-          const vis = getCategoryVisual(e.category_name, e.category_icon);
-          const rankCls = idx < 3 ? `top-${idx + 1}` : "";
-          return `
-          <div class="top-rank-row" data-top-idx="${idx}" role="button" tabindex="0">
-            <span class="rank-num ${rankCls}">${idx + 1}</span>
-            <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
-            <div style="flex:1;min-width:0;">
-              <div class="exp-title">${escapeHtml(e.note || e.merchant || e.category_name)}</div>
-              <div class="hint-text">${e.occurred_at.slice(5, 10)} · ${escapeHtml(e.user_name)} · ${escapeHtml(e.category_name)}</div>
-            </div>
-            <strong style="font-size:15px;">${formatAmountHtml(e.amount_yuan)}</strong>
-          </div>`;
-        })
-        .join("")
-    : `<p class="hint-text">暂无数据</p>`;
-  $("stats-top-expenses").querySelectorAll("[data-top-idx]").forEach((row) => {
-    row.onclick = () => openBill(data.top_expenses[Number(row.dataset.topIdx)]);
+function renderTopExpenses(items) {
+  const box = $("stats-top-expenses");
+  if (!items.length) {
+    box.innerHTML = `<p class="hint-text">暂无数据</p>`;
+    return;
+  }
+  const limit = state.topExpExpanded ? items.length : 5;
+  const shown = items.slice(0, limit);
+  const rest = items.length - shown.length;
+  box.innerHTML =
+    shown
+      .map((e, idx) => {
+        const vis = getCategoryVisual(e.category_name, e.category_icon);
+        const rankCls = idx < 3 ? `top-${idx + 1}` : "";
+        return `
+        <div class="top-rank-row" data-top-idx="${idx}" role="button" tabindex="0">
+          <span class="rank-num ${rankCls}">${idx + 1}</span>
+          <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+          <div style="flex:1;min-width:0;">
+            <div class="exp-title">${escapeHtml(e.note || e.merchant || e.category_name)}</div>
+            <div class="hint-text">${e.occurred_at.slice(5, 10)} · ${escapeHtml(e.user_name)} · ${escapeHtml(e.category_name)}</div>
+          </div>
+          <strong style="font-size:15px;">${formatAmountHtml(e.amount_yuan)}</strong>
+        </div>`;
+      })
+      .join("") +
+    (items.length > 5
+      ? `<button type="button" id="toggle-top-exp-btn" class="btn-ghost full-width mt-8" style="font-size:13px;">
+           ${state.topExpExpanded ? "收起 ▴" : `展开其余 ${rest} 笔 ▾`}
+         </button>`
+      : "");
+  box.querySelectorAll("[data-top-idx]").forEach((row) => {
+    row.onclick = () => openBill(items[Number(row.dataset.topIdx)]);
   });
+  const moreBtn = $("toggle-top-exp-btn");
+  if (moreBtn) {
+    moreBtn.onclick = () => {
+      state.topExpExpanded = !state.topExpExpanded;
+      renderTopExpenses(items);
+    };
+  }
 }
 
 /**
@@ -1294,62 +1502,6 @@ function renderCategoryBreakdown(data) {
     return;
   }
 
-  const R = 40;
-  const C = 2 * Math.PI * R;
-  let acc = 0;
-  const arcs = data.by_category
-    .map((c) => {
-      const vis = getCategoryVisual(c.category_name, c.icon);
-      const segLen = (c.share_pct / 100) * C;
-      const gap = data.by_category.length > 1 ? Math.min(2.2, segLen * 0.25) : 0;
-      const dash = Math.max(0.6, segLen - gap);
-      const offset = -acc;
-      acc += segLen;
-      return `<circle class="donut-seg" data-donut-cid="${c.category_id}" cx="52" cy="52" r="${R}" fill="none" stroke="${vis.color}" stroke-width="13" stroke-dasharray="${dash.toFixed(2)} ${C.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" transform="rotate(-90 52 52)" />`;
-    })
-    .join("");
-
-  const topLegend = data.by_category.slice(0, 4);
-  const restShare = Math.max(
-    0,
-    Math.round((100 - topLegend.reduce((s, c) => s + c.share_pct, 0)) * 10) / 10
-  );
-  const topCat = data.by_category[0];
-
-  const donutHtml = `
-    <div class="donut-overview">
-      <div class="donut-wrap">
-        <svg class="donut-svg" viewBox="0 0 104 104" aria-label="分类占比环形图">
-          <circle cx="52" cy="52" r="${R}" fill="none" stroke="#F1F1EE" stroke-width="13" />
-          ${arcs}
-        </svg>
-        <div class="donut-center">
-          <span id="donut-center-title" class="donut-center-title">${escapeHtml(topCat.category_name)}</span>
-          <strong id="donut-center-val" class="donut-center-val">${topCat.share_pct}%</strong>
-        </div>
-      </div>
-      <div class="donut-legend">
-        ${topLegend
-          .map((c) => {
-            const vis = getCategoryVisual(c.category_name, c.icon);
-            return `
-            <button type="button" class="donut-legend-row" data-donut-cid="${c.category_id}">
-              <span class="donut-legend-left">
-                <span class="donut-dot" style="background:${vis.color}"></span>
-                <span class="donut-legend-name">${escapeHtml(c.category_name)}</span>
-              </span>
-              <span class="donut-legend-pct">${c.share_pct}%</span>
-            </button>`;
-          })
-          .join("")}
-        ${
-          data.by_category.length > 4
-            ? `<div class="hint-text" style="padding-left:15px;">其余 ${data.by_category.length - 4} 类 · ${restShare}%</div>`
-            : ""
-        }
-      </div>
-    </div>`;
-
   const hasCompare = data.compare_total_yuan > 0;
   const deltaBadge = (c) => {
     if (!hasCompare || c.diff_yuan === undefined) return "";
@@ -1360,86 +1512,57 @@ function renderCategoryBreakdown(data) {
       : `<span class="cat-delta is-down">↓ ¥${Math.abs(d).toLocaleString("zh-CN")}</span>`;
   };
 
-  catList.innerHTML =
-    donutHtml +
-    data.by_category
-      .map((c) => {
-        const vis = getCategoryVisual(c.category_name, c.icon);
-        return `
-        <div class="stat-cat-item" id="stat-item-${c.category_id}">
-          <div class="stat-cat-head" data-cid="${c.category_id}" role="button" tabindex="0" aria-expanded="false">
-            <div class="stat-cat-left">
-              <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
-              <div>
-                <div class="stat-cat-title">${escapeHtml(c.category_name)}${deltaBadge(c)}</div>
-                <div class="stat-cat-sub">${c.count} 笔 · 占 ${c.share_pct}%</div>
-              </div>
-            </div>
-            <div class="stat-cat-right">
-              <span class="stat-cat-amt">${formatAmountHtml(c.amount_yuan)}</span>
-              <span class="stat-chevron">${UI_ICONS.chevronDown}</span>
+  catList.innerHTML = data.by_category
+    .map((c) => {
+      const vis = getCategoryVisual(c.category_name, c.icon);
+      return `
+      <div class="stat-cat-item" id="stat-item-${c.category_id}">
+        <div class="stat-cat-head" data-cid="${c.category_id}" role="button" tabindex="0" aria-expanded="false">
+          <div class="stat-cat-left">
+            <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
+            <div>
+              <div class="stat-cat-title">${escapeHtml(c.category_name)}${deltaBadge(c)}</div>
+              <div class="stat-cat-sub">${c.count} 笔 · 占 ${c.share_pct}%</div>
             </div>
           </div>
-          <div class="stat-bar-track">
-            <div class="stat-bar-fill" style="width:${Math.max(2, c.share_pct)}%;background:${vis.color}"></div>
+          <div class="stat-cat-right">
+            <span class="stat-cat-amt">${formatAmountHtml(c.amount_yuan)}</span>
+            <span class="stat-chevron">${UI_ICONS.chevronDown}</span>
           </div>
-          <div class="stat-cat-detail hidden" id="cat-detail-${c.category_id}">
-            ${c.top_items
-              .map(
-                (t) => `
-                <div class="sub-item-row">
-                  <span><span class="sub-item-name">${escapeHtml(t.label)}</span><span class="sub-item-cnt">${t.count}笔</span></span>
-                  <span class="sub-item-amt">${yuan(t.amount_yuan)}</span>
-                </div>`
-              )
-              .join("")}
-            <div style="margin-top:10px;text-align:right;">
-              <button type="button" class="btn-mini" data-jump-cat="${c.category_id}">查看该类全部流水 →</button>
-            </div>
+        </div>
+        <div class="stat-bar-track">
+          <div class="stat-bar-fill" style="width:${Math.max(2, c.share_pct)}%;background:${vis.color}"></div>
+        </div>
+        <div class="stat-cat-detail hidden" id="cat-detail-${c.category_id}">
+          ${c.top_items
+            .map(
+              (t) => `
+              <div class="sub-item-row">
+                <span><span class="sub-item-name">${escapeHtml(t.label)}</span><span class="sub-item-cnt">${t.count}笔</span></span>
+                <span class="sub-item-amt">${yuan(t.amount_yuan)}</span>
+              </div>`
+            )
+            .join("")}
+          <div style="margin-top:10px;text-align:right;">
+            <button type="button" class="btn-mini" data-jump-cat="${c.category_id}">查看该类全部流水 →</button>
           </div>
-        </div>`;
-      })
-      .join("");
+        </div>
+      </div>`;
+    })
+    .join("");
 
-  const focusCat = (cid, toggleExpand = false) => {
-    const cat = data.by_category.find((x) => String(x.category_id) === String(cid));
-    if (!cat) return;
-    $("donut-center-title").textContent = cat.category_name;
-    $("donut-center-val").textContent = `${cat.share_pct}%`;
-    catList.querySelectorAll(".donut-seg, .donut-legend-row").forEach((el) => {
-      el.classList.toggle("is-active", el.dataset.donutCid === String(cid));
-    });
-    catList.querySelectorAll(".stat-cat-item").forEach((el) => {
-      el.classList.toggle("is-highlighted", el.id === `stat-item-${cid}`);
-    });
-    if (toggleExpand) {
-      const det = $(`cat-detail-${cid}`);
-      const wrapItem = $(`stat-item-${cid}`);
-      det.classList.toggle("hidden");
-      showOpen(wrapItem, !det.classList.contains("hidden"));
-    }
+  const focusCat = (cid) => {
+    const det = $(`cat-detail-${cid}`);
+    const wrapItem = $(`stat-item-${cid}`);
+    if (!det || !wrapItem) return;
+    det.classList.toggle("hidden");
+    const open = !det.classList.contains("hidden");
+    wrapItem.classList.toggle("expanded", open);
+    wrapItem.querySelector(".stat-cat-head").setAttribute("aria-expanded", open);
   };
-  const showOpen = (item, open) => {
-    item.classList.toggle("expanded", open);
-    item.querySelector(".stat-cat-head").setAttribute("aria-expanded", open);
-  };
-
-  catList.querySelectorAll("[data-donut-cid]").forEach((el) => {
-    el.onclick = () => {
-      const cid = el.dataset.donutCid;
-      focusCat(cid, false);
-      const det = $(`cat-detail-${cid}`);
-      const wrapItem = $(`stat-item-${cid}`);
-      if (det?.classList.contains("hidden")) {
-        det.classList.remove("hidden");
-        showOpen(wrapItem, true);
-      }
-      wrapItem?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    };
-  });
 
   catList.querySelectorAll(".stat-cat-head").forEach((head) => {
-    head.onclick = () => focusCat(head.dataset.cid, true);
+    head.onclick = () => focusCat(head.dataset.cid);
   });
 
   catList.querySelectorAll("[data-jump-cat]").forEach((btn) => {
@@ -1455,249 +1578,11 @@ function renderCategoryBreakdown(data) {
   });
 }
 
-/* ================= Tab 4: 设置页 ================= */
-
-$("export-csv-btn").onclick = guarded(() => saveFile("/api/v1/export/csv", `chaimi_${todayStr()}.csv`, "text/csv"));
+/* ================= Tab 4: 设置 / 我的 ================= */
 
 async function loadSettingsPage() {
   await refreshMeta();
-  $("ai-status").textContent = describeAi(state.ai);
-  const [rulesData] = await Promise.all([api("/api/v1/merchant-rules"), renderAccountCards(), renderMutedHints()]);
-
-  const allRules = rulesData.rules || [];
-  const visibleRules = state.rulesExpanded ? allRules : allRules.slice(0, 6);
-
-  $("rules-list").innerHTML =
-    visibleRules
-      .map((r) => {
-        const vis = getCategoryVisual(r.category_name, r.category_icon);
-        return `
-        <div class="rule-row">
-          <div style="min-width:0;">
-            <strong>${escapeHtml(r.pattern)}</strong>
-            <span style="color:var(--ink-3);margin:0 4px;">→</span>
-            <span class="mini-tag" style="background:${vis.bg};color:${vis.color};">${escapeHtml(r.category_name)}</span>
-            ${r.default_note ? `<span class="hint-text" style="display:inline;margin-left:4px;">(${escapeHtml(r.default_note)})</span>` : ""}
-            ${r.max_amount_cents ? `<span class="mini-tag" style="margin-left:4px;">≤¥${r.max_amount_cents / 100}</span>` : ""}
-          </div>
-          <button type="button" class="btn-mini danger" data-del-rule="${r.id}">移除</button>
-        </div>`;
-      })
-      .join("") +
-    (allRules.length > 6
-      ? `<button type="button" id="toggle-rules-more-btn" class="btn-ghost full-width mt-8" style="font-size:13px;">
-           ${state.rulesExpanded ? "收起规则列表 ▴" : `展开全部 ${allRules.length} 条记忆规则 ▾`}
-         </button>`
-      : "");
-
-  const toggleRulesBtn = $("toggle-rules-more-btn");
-  if (toggleRulesBtn) {
-    toggleRulesBtn.onclick = guarded(() => {
-      state.rulesExpanded = !state.rulesExpanded;
-      return loadSettingsPage();
-    });
-  }
-
-  $("rules-list").querySelectorAll("[data-del-rule]").forEach((btn) => {
-    btn.onclick = guarded(async () => {
-      await api(`/api/v1/merchant-rules/${btn.dataset.delRule}`, { method: "DELETE" });
-      await loadSettingsPage();
-    });
-  });
-
-  $("settings-cat-list").innerHTML = state.categories
-    .map((c) => {
-      const vis = getCategoryVisual(c.name, c.icon);
-      return `
-      <div class="set-cat-row">
-        <div class="set-cat-left">
-          <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
-          <div style="min-width:0;">
-            <div>
-              <strong>${escapeHtml(c.name)}</strong>
-              ${c.is_active ? "" : `<span class="mini-tag" style="margin-left:6px;">已停用</span>`}
-            </div>
-            <div class="hint-text" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-              ${escapeHtml((c.quick_tags || []).join(" · ") || "暂无快捷标签")}
-            </div>
-          </div>
-        </div>
-        <button type="button" class="btn-mini" data-edit-cat="${c.id}">编辑</button>
-      </div>`;
-    })
-    .join("");
-
-  $("settings-cat-list").querySelectorAll("[data-edit-cat]").forEach((btn) => {
-    btn.onclick = () => {
-      const cat = state.categories.find((x) => x.id === Number(btn.dataset.editCat));
-      if (cat) openCategoryModal(cat);
-    };
-  });
-}
-
-$("add-rule-open-btn").onclick = () => {
-  const catOpts = state.categories
-    .filter((c) => c.is_active)
-    .map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`)
-    .join("");
-  openModal(`
-    <h3>新增自动归类记忆</h3>
-    <div class="field-group">
-      <label>商户或收款人关键词（如：(*强)、李老师、特来电）</label>
-      <input id="rule-pat" type="text" placeholder="输入包含的文字" />
-    </div>
-    <div class="field-group">
-      <label>自动归入分类</label>
-      <select id="rule-cat">${catOpts}</select>
-    </div>
-    <div class="field-group">
-      <label>默认补充备注（选填，如：买菜、托育）</label>
-      <input id="rule-note" type="text" placeholder="选填" />
-    </div>
-    <div class="btn-row">
-      <button type="button" id="rule-save-btn" class="btn-primary" style="flex:1;">保存规则</button>
-      <button type="button" id="rule-cancel-btn" class="btn-outline">取消</button>
-    </div>
-  `);
-  $("rule-cancel-btn").onclick = closeModal;
-  $("rule-save-btn").onclick = guarded(async () => {
-    const pattern = $("rule-pat").value.trim();
-    if (!pattern) return showToast("请填写关键词");
-    await api("/api/v1/merchant-rules", {
-      method: "POST",
-      json: {
-        pattern,
-        category_id: Number($("rule-cat").value),
-        default_note: $("rule-note").value.trim(),
-      },
-    });
-    closeModal();
-    showToast("规则已添加");
-    await loadSettingsPage();
-  });
-};
-
-$("add-cat-open-btn").onclick = () => openCategoryModal(null);
-
-function openCategoryModal(cat) {
-  openModal(`
-    <h3>${cat ? "编辑分类" : "新增分类"}</h3>
-    <div class="field-group">
-      <label>分类名称</label>
-      <input id="cat-name" type="text" value="${escapeHtml(cat?.name || "")}" placeholder="如：宠物" />
-    </div>
-    <div class="field-group">
-      <label>自定义符号 / Emoji（内置分类留默认即可显示矢量图标）</label>
-      <input id="cat-icon" type="text" value="${escapeHtml(cat?.icon || "🐱")}" />
-    </div>
-    <div class="field-group">
-      <label>手填快捷标签（用逗号分隔）</label>
-      <input id="cat-tags" type="text" value="${escapeHtml((cat?.quick_tags || []).join(", "))}" placeholder="如：猫粮, 猫砂, 看病" />
-    </div>
-    <div class="field-group">
-      <label>AI 归类说明（告诉 AI 哪些消费归入此类）</label>
-      <textarea id="cat-hint" rows="3">${escapeHtml(cat?.ai_hint || "")}</textarea>
-    </div>
-    ${
-      cat
-        ? `<label class="check-line">
-             <input id="cat-active" type="checkbox" ${cat.is_active ? "checked" : ""} />
-             <span>启用此分类（停用后不在记账页展示，历史账单保留）</span>
-           </label>
-           <button type="button" id="cat-merge-btn" class="link-btn field-note">和别的分类重了？并到另一个分类里</button>`
-        : ""
-    }
-    <div class="btn-row">
-      <button type="button" id="cat-save-btn" class="btn-primary" style="flex:1;">保存分类</button>
-      <button type="button" id="cat-cancel-btn" class="btn-outline">取消</button>
-    </div>
-  `);
-  $("cat-cancel-btn").onclick = closeModal;
-  if (cat) $("cat-merge-btn").onclick = () => openMergeCategory(cat);
-  $("cat-save-btn").onclick = guarded(async () => {
-    const payload = {
-      icon: $("cat-icon").value.trim() || "📌",
-      name: $("cat-name").value.trim(),
-      quick_tags: $("cat-tags")
-        .value.split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean),
-      ai_hint: $("cat-hint").value.trim(),
-    };
-    if (!payload.name) return showToast("分类名不能为空");
-    if (cat) {
-      payload.is_active = $("cat-active").checked;
-      await api(`/api/v1/categories/${cat.id}`, { method: "PATCH", json: payload });
-    } else {
-      await api("/api/v1/categories", { method: "POST", json: payload });
-    }
-    closeModal();
-    showToast("分类已更新");
-    await loadSettingsPage();
-    populateFilterSelects();
-  });
-}
-
-$("reclassify-btn").onclick = guarded(async () => {
-  const btn = $("reclassify-btn");
-  const label = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = "AI 正在逐笔检查，约需一两分钟…";
-  try {
-    const res = await api("/api/v1/categories/reclassify", { method: "POST", json: {} });
-    if (!res.changes.length) {
-      showToast(`已检查 ${res.scanned_count} 笔，无需调整`);
-    } else {
-      openReclassifyModal(res);
-    }
-  } finally {
-    btn.disabled = false;
-    btn.textContent = label;
-  }
-});
-
-/** AI 只提建议，勾选确认后才真正改分类，改完还能一键撤销。 */
-function openReclassifyModal(res) {
-  openModal(`
-    <h3>建议调整 ${res.changes.length} 笔（共检查 ${res.scanned_count} 笔）</h3>
-    <div class="reclass-list">
-      ${res.changes
-        .map(
-          (c, i) => `
-          <label class="reclass-row">
-            <input type="checkbox" data-change="${i}" checked />
-            <span class="reclass-main">
-              <span>${escapeHtml(c.label)} · ${yuan(c.amount_yuan)}</span>
-              <span class="hint-text">${c.occurred_at.slice(0, 10)} · ${escapeHtml(c.from_category_name)} → <strong>${escapeHtml(c.to_category_name)}</strong></span>
-            </span>
-          </label>`
-        )
-        .join("")}
-    </div>
-    <div class="btn-row">
-      <button type="button" id="reclass-apply-btn" class="btn-primary" style="flex:1;">应用勾选的调整</button>
-      <button type="button" id="reclass-cancel-btn" class="btn-outline">取消</button>
-    </div>
-  `);
-  $("reclass-cancel-btn").onclick = closeModal;
-  $("reclass-apply-btn").onclick = guarded(async () => {
-    const picked = Array.from(document.querySelectorAll("[data-change]:checked")).map(
-      (el) => res.changes[Number(el.dataset.change)]
-    );
-    if (!picked.length) return closeModal();
-    const submit = (apply) => api("/api/v1/categories/reclassify", { method: "POST", json: { apply } });
-    const done = await submit(picked);
-    closeModal();
-    ledgerChanged();
-    const undo = guarded(async () => {
-      await submit(
-        picked.map((c) => ({ id: c.id, from_category_id: c.to_category_id, to_category_id: c.from_category_id }))
-      );
-      showToast("已恢复原来的分类");
-      ledgerChanged();
-    });
-    showToast(`已调整 ${done.changed_count} 笔分类`, "撤销", undo, 10000);
-  });
+  await renderAccountCards();
 }
 
 $("records-btn").onclick = guarded(openRecords);

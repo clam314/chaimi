@@ -200,17 +200,6 @@ button, input, select, textarea {
   flex-direction: column;
   background: var(--bg);
   position: relative;
-  transition: max-width 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-@media (min-width: 860px) {
-  .app-shell:has(#tab-stats.active) {
-    max-width: 880px;
-  }
-  .app-shell:has(#tab-stats.active) .tab-bar {
-    padding-left: 140px;
-    padding-right: 140px;
-  }
 }
 
 @media (min-width: 520px) {
@@ -219,6 +208,15 @@ button, input, select, textarea {
   }
   .app-shell {
     box-shadow: 0 0 0 1px rgba(28, 25, 23, 0.06), 0 24px 64px rgba(28, 25, 23, 0.1);
+  }
+}
+
+@media (min-width: 520px) and (min-height: 900px) {
+  .app-shell:has(#tab-record.active) {
+    height: 856px;
+    top: calc((100dvh - 856px) / 2);
+    border-radius: 28px;
+    overflow: hidden;
   }
 }
 
@@ -426,14 +424,193 @@ button, input, select, textarea {
   transform: scale(0.96);
 }
 
-/* 金额主视觉栏（占据上部呼吸留白区，把分类与键盘自然下沉到单手拇指热区） */
-.amount-hero-bar {
-  flex: 1;
-  min-height: 64px;
+/* 上部轻量脉搏卡（今日/本月速览 + 最近 1~2 笔微缩回执，填补高屏空白且点一下即可改账） */
+.record-pulse-card {
+  background: rgba(255, 255, 255, 0.78);
+  border-radius: 17px;
+  padding: 9px 11px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025), 0 0 0 1px var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.record-pulse-card:empty {
+  display: none;
+}
+.pulse-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 8px;
+  gap: 8px;
+  padding: 0 2px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.pulse-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.pulse-summary strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+.pulse-sep {
+  color: var(--ink-3);
+}
+.pulse-more-btn {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.pulse-more-btn:hover, .pulse-more-btn:active {
+  color: var(--ink);
+  background: rgba(24, 24, 27, 0.05);
+}
+.pulse-more-btn svg {
+  width: 13px;
+  height: 13px;
+}
+.pulse-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(24, 24, 27, 0.05);
+}
+.pulse-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  border-radius: 10px;
+  padding: 4.5px 5px;
+  margin: 0 -3px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.pulse-item:hover, .pulse-item:active {
+  background: rgba(24, 24, 27, 0.045);
+}
+.pulse-item.is-fresh {
+  animation: pulseFresh 0.9s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes pulseFresh {
+  0% { background: rgba(24, 24, 27, 0.11); transform: translateY(-3px); }
+  100% { background: transparent; transform: translateY(0); }
+}
+.pulse-icon {
+  width: 25px;
+  height: 25px;
+  border-radius: 8px;
+  background: #EFEFED;
+  color: var(--ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.pulse-icon svg {
+  width: 13.5px;
+  height: 13.5px;
+}
+.pulse-icon .emoji-glyph {
+  font-size: 13px;
+}
+.pulse-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.pulse-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pulse-meta {
+  font-size: 11px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.pulse-amt {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  flex-shrink: 0;
+}
+.pulse-empty {
+  padding-top: 4px;
+  border-top: 1px solid rgba(24, 24, 27, 0.05);
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+
+@media (max-height: 790px) {
+  .pulse-item:nth-child(n + 2) {
+    display: none;
+  }
+}
+@media (max-height: 705px) {
+  .record-layout {
+    padding: 7px 12px;
+    gap: 6px;
+  }
+  .record-pulse-card {
+    padding: 7px 11px;
+  }
+  .pulse-list, .pulse-empty {
+    display: none;
+  }
+  .amount-hero-bar {
+    min-height: 54px;
+    padding: 2px 8px;
+  }
+  .cat-panel-card {
+    padding: 8px 8px;
+  }
+  .cat-squircle {
+    width: 36px;
+    height: 36px;
+  }
+  .console-dock-card {
+    padding: 8px 10px;
+    gap: 7px;
+  }
+  .keypad {
+    grid-template-rows: repeat(4, 39px);
+    gap: 5px;
+  }
+}
+
+/* 金额主视觉栏（把分类与键盘自然留在单手热区，配合上方脉搏卡保持紧凑均衡） */
+.amount-hero-bar {
+  flex: 1;
+  min-height: 68px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
   gap: 12px;
 }
 .amount-meta-col {
@@ -469,59 +646,75 @@ button, input, select, textarea {
 .meta-pills-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .date-capsule {
-  position: relative;
+  border: none;
   display: inline-flex;
   align-items: center;
   gap: 4.5px;
-  padding: 3.5px 9px;
-  border-radius: 8px;
+  min-height: 28px;
+  padding: 4.5px 9.5px;
+  border-radius: 8.5px;
   background: #EAEAE7;
-  color: var(--ink-2);
-  font-size: 11.5px;
-  font-weight: 600;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 650;
   cursor: pointer;
   user-select: none;
+  transition: background-color 0.14s ease, transform 0.1s ease;
+}
+.date-capsule:hover {
+  background: #E1E1DD;
+}
+.date-capsule:active {
+  transform: scale(0.96);
 }
 .date-capsule svg {
-  width: 12.5px;
-  height: 12.5px;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+.date-capsule .date-capsule-caret {
+  width: 12px;
+  height: 12px;
+  opacity: 0.65;
+  margin-left: -1px;
 }
 .date-capsule.backdated {
   background: var(--warn-bg);
   color: var(--warn-ink);
   box-shadow: inset 0 0 0 1px var(--warn-line);
 }
-.date-native-overlay {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  cursor: pointer;
-  border: none;
-}
 .actor-mini-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
   font-size: 11.5px;
   font-weight: 500;
   color: var(--ink-3);
   background: #EAEAE7;
-  padding: 3.5px 8px;
-  border-radius: 8px;
+  padding: 4px 8.5px;
+  border-radius: 8.5px;
 }
 .date-quick-chip {
   border: none;
-  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  border-radius: 8.5px;
   background: #EAEAE7;
   color: var(--ink-2);
   font-size: 11.5px;
   font-weight: 600;
-  padding: 3.5px 8.5px;
+  padding: 4px 9px;
   cursor: pointer;
   user-select: none;
   transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+}
+.date-quick-chip:hover {
+  background: #E1E1DD;
 }
 .date-quick-chip:active {
   transform: scale(0.95);
@@ -1293,7 +1486,30 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
   justify-content: space-between;
   align-items: center;
   margin-bottom: 14px;
-  gap: 10px;
+  gap: 8px;
+}
+.stats-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.stats-deep-link {
+  flex-shrink: 0;
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--ink-2);
+  background: var(--surface);
+  padding: 7px 10px;
+  border-radius: 10px;
+  box-shadow: var(--shadow-card), 0 0 0 1px var(--line);
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.stats-deep-link:hover {
+  background: var(--surface-2);
+  color: var(--ink);
 }
 .seg-control {
   display: inline-flex;
@@ -1526,23 +1742,7 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
   margin: 2px 0 0;
 }
 
-/* 统计宽屏双栏与趋势/环形图组件 */
-@media (min-width: 860px) {
-  .stats-bento {
-    display: grid;
-    grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
-    grid-template-rows: auto auto 1fr;
-    column-gap: 16px;
-    align-items: start;
-  }
-  .bento-hero, .bento-trend, .bento-top {
-    grid-column: 1;
-  }
-  .bento-cats {
-    grid-column: 2;
-    grid-row: 1 / 4;
-  }
-}
+/* 趋势柱状图组件 */
 
 .trend-head {
   display: flex;
@@ -2433,3 +2633,125 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
 }
 .reclass-row input { margin-top: 3px; accent-color: var(--obsidian); }
 .reclass-main { display: flex; flex-direction: column; min-width: 0; }
+
+/* ================= 定制瞬开日历选择器 ================= */
+.cal-quick-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.cal-quick-pill {
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--ink);
+  border-radius: 11px;
+  padding: 8px 6px;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.cal-quick-pill small {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+}
+.cal-quick-pill.is-selected {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: #FFFFFF;
+}
+.cal-quick-pill.is-selected small {
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.cal-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+.cal-month-title {
+  font-size: 15px;
+  font-weight: 720;
+  letter-spacing: -0.01em;
+}
+.cal-nav-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.cal-nav-btn:active {
+  background: var(--surface-2);
+}
+.cal-nav-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.cal-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-3);
+  margin-bottom: 6px;
+}
+.cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 5px;
+}
+.cal-day-empty {
+  height: 40px;
+}
+.cal-day-btn {
+  height: 40px;
+  border: none;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  transition: background-color 0.12s ease, transform 0.08s ease;
+}
+.cal-day-btn:hover:not(:disabled):not(.is-selected) {
+  background: var(--surface-2);
+}
+.cal-day-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.cal-day-btn.is-today {
+  box-shadow: inset 0 0 0 1.5px var(--obsidian);
+  font-weight: 750;
+}
+.cal-day-btn.is-selected {
+  background: var(--obsidian);
+  color: #FFFFFF;
+  box-shadow: 0 5px 14px -3px rgba(24, 24, 27, 0.28);
+}
+.cal-day-btn:disabled {
+  color: #D4D4D8;
+  cursor: default;
+}

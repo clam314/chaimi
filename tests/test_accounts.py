@@ -227,12 +227,19 @@ PUBLIC = {
     "POST /auth/invite", "POST /auth/invite/accept",
 }
 ADMIN_ONLY = {
+    "GET /admin/stats",
+    "GET /preferences", "PUT /preferences",
+    "POST /storage/cleanup",
     "GET /flow", "GET /flow/news",
     "GET /members", "POST /members/invites", "DELETE /members/invites/1", "PATCH /members/1",
     "GET /keys", "POST /keys", "PATCH /keys/1", "DELETE /keys/1",
     "GET /ai", "DELETE /ai", "PUT /ai/1", "DELETE /ai/1", "POST /ai/1/test",
-    "GET /backups", "POST /backups", "POST /backups/upload", "GET /backups/1", "POST /backups/1/restore",
+    "GET /backups", "POST /backups", "PUT /backups/schedule", "POST /backups/upload",
+    "GET /backups/1/download", "GET /backups/1", "DELETE /backups/1", "POST /backups/1/restore",
     "GET /admin/backup", "POST /import/preview", "POST /import",
+    "POST /categories", "PATCH /categories/1", "POST /categories/1/merge", "POST /categories/reclassify",
+    "GET /merchant-rules", "POST /merchant-rules", "PATCH /merchant-rules/1", "DELETE /merchant-rules/1",
+    "GET /export/csv",
 }
 
 
@@ -632,6 +639,13 @@ def test_every_admin_button_does_something():
     actions = re.search(r"^const ACTIONS = \{\n(.*?)^\};", sources["admin.js"], re.S | re.M).group(1)
     defined = set(re.findall(r'^  (?:async )?"?([\w-]+)"?[(:]', actions, re.M))
     assert used == defined, f"没有对应的动作：{used - defined}；没有按钮会用到：{defined - used}"
+
+    for mod_name, export_name in (("admin-stats.js", "STATS_ACTIONS"), ("admin-rules.js", "RULES_ACTIONS")):
+        mod_src = sources[mod_name]
+        mod_used = set(re.findall(r'data-(?:do|change|input)="([\w-]+)"', mod_src)) - {"close"}
+        mod_block = re.search(rf"^export const {export_name} = \{{\n(.*?)^\}};", mod_src, re.S | re.M).group(1)
+        mod_defined = set(re.findall(r'^  (?:async )?"?([\w-]+)"?[(:]', mod_block, re.M))
+        assert mod_used == mod_defined, f"{mod_name} 没有对应的动作：{mod_used - mod_defined}；多余：{mod_defined - mod_used}"
 
 
 if __name__ == "__main__":

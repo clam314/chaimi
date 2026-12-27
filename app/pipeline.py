@@ -184,7 +184,7 @@ def ingest_parsed_items(
         if twin and file_index is None:
             keep(item, "overlap", twin[0])
             continue
-        large_transfer = item.amount_cents >= LARGE_TRANSFER_CENTS and (
+        large_transfer = item.amount_cents >= settings.large_transfer_cents and (
             item.tx_type == "transfer" or is_personal_payee(item.merchant)
         )
 
@@ -598,7 +598,8 @@ class InboxProcessor:
         return datetime.now(CST) - last >= timedelta(seconds=wait)
 
     async def retry_pending_jobs_once(self, ignore_backoff: bool = False) -> int:
-        self.db.auto_expire_stale_review_flags(hours=72)
+        if self.settings.review_expire_hours > 0:
+            self.db.auto_expire_stale_review_flags(hours=self.settings.review_expire_hours)
         self.recover_interrupted_jobs()
         if not self.settings.ai_models:
             return 0

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -24,6 +25,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.activity import log
+from app.auth import Actor
 from app.config import Settings
 from app.db import CST, Database
 
@@ -129,9 +132,9 @@ def open_database(settings: Settings) -> Database:
 # === 每日备份 ===
 
 
-def _expired(taken: list[datetime], now: datetime) -> list[datetime]:
-    """最近 30 天的都留着，更早的每月只留最早一份。"""
-    cutoff, seen, expired = now - timedelta(days=KEEP_ALL_DAYS), set(), []
+def _expired(taken: list[datetime], now: datetime, keep_days: int = KEEP_ALL_DAYS) -> list[datetime]:
+    """最近 keep_days 天的都留着，更早的每月只留最早一份。"""
+    cutoff, seen, expired = now - timedelta(days=keep_days), set(), []
     for t in sorted(taken):
         if t < cutoff and (t.year, t.month) in seen:
             expired.append(t)
@@ -174,7 +177,7 @@ class BackupKeeper:
             snapshot(self.db, _new_path(self.settings, "daily"))
             self._copy_new_images()
             daily = {b.at: b.path for b in list_backups(self.settings, "daily")}
-            for t in _expired(list(daily), datetime.now(CST)):
+            for t in _expired(list(daily), datetime.now(CST), keep_days=self.settings.backup_keep_days):
                 daily[t].unlink()
         except (OSError, sqlite3.Error) as exc:
             self.last_error = str(exc) or type(exc).__name__
@@ -189,15 +192,137 @@ class BackupKeeper:
                 copy_image(path, target)
 
     def run_if_due(self) -> bool:
-        """今天凌晨 3 点之后还没备份过就补上，所以那会儿正好关机也不会漏掉一天。"""
-        now = datetime.now(CST)
-        due = now.replace(hour=RUN_AFTER_HOUR, minute=0, second=0, microsecond=0)
-        if now < due or any(b.at >= due for b in list_backups(self.settings, "daily")):
+        """按配置的频率和时间点自动备份；到了钟点若当时关机，开机后也会补上。"""
+        if not self.settings.backup_enabled:
             return False
+        now = datetime.now(CST)
+        due = now.replace(hour=self.settings.backup_hour, minute=0, second=0, microsecond=0)
+        daily = list_backups(self.settings, "daily")
+        if now < due or any(b.at >= due for b in daily):
+            return False
+        if self.settings.backup_interval_days > 1 and daily:
+            if (now.date() - daily[-1].at.date()).days < self.settings.backup_interval_days:
+                return False
         self.run()
         return True
 
-    # === 查看与下载 ===
+    # === 查看、下载与存储维护 ===
+
+    def storage_info(self) -> dict[str, Any]:
+        db_bytes = sum(
+            p.stat().st_size
+            for suffix in ("", "-wal", "-shm")
+            if (p := self.settings.data_dir / f"jizhang.db{suffix}").is_file()
+        )
+        up_root = self.settings.uploads_dir
+        upload_files = (
+            [p for p in up_root.rglob("*") if p.is_file() and not p.name.endswith(".partial")]
+            if up_root.is_dir()
+            else []
+        )
+        uploads_bytes = sum(p.stat().st_size for p in upload_files)
+
+        bak_root = self.settings.backup_dir
+        backups_bytes = (
+            sum(p.stat().st_size for p in bak_root.rglob("*") if p.is_file() and not p.name.endswith(".partial"))
+            if bak_root.is_dir()
+            else 0
+        )
+
+        with self.db.session() as conn:
+            trash_count = conn.execute(
+                "SELECT COUNT(*) FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NULL"
+            ).fetchone()[0]
+            discarded_jobs = conn.execute(
+                "SELECT COUNT(*) FROM inbox_jobs WHERE status = 'discarded'"
+            ).fetchone()[0]
+            referenced = {
+                r["image_path"]
+                for r in conn.execute(
+                    "SELECT DISTINCT image_path FROM expenses WHERE image_path != '' AND (status != 'deleted' OR duplicate_of_id IS NOT NULL)"
+                )
+            }
+            for r in conn.execute("SELECT files_json FROM inbox_jobs WHERE status != 'discarded'"):
+                referenced.update(
+                    f["rel_path"] for f in json.loads(r["files_json"] or "[]") if f.get("rel_path")
+                )
+
+        orphans = [p for p in upload_files if p.relative_to(up_root).as_posix() not in referenced]
+        return {
+            "db_bytes": db_bytes,
+            "uploads_count": len(upload_files),
+            "uploads_bytes": uploads_bytes,
+            "backups_bytes": backups_bytes,
+            "trash_count": trash_count,
+            "discarded_jobs_count": discarded_jobs,
+            "orphan_images_count": len(orphans),
+            "orphan_images_bytes": sum(p.stat().st_size for p in orphans),
+        }
+
+    def cleanup_storage(self, actor: Actor, older_than_days: int = 30) -> dict[str, int]:
+        """清理回收站里未作合并线索的已删账单、已放弃的识别任务，以及不再被任何记录引用的截图文件。"""
+        cutoff = (
+            (datetime.now(CST) - timedelta(days=older_than_days)).strftime("%Y-%m-%d %H:%M:%S")
+            if older_than_days > 0
+            else ""
+        )
+        with self.db.session(actor) as conn:
+            if older_than_days > 0:
+                purged_bills = conn.execute(
+                    "DELETE FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NULL AND updated_at < ?",
+                    (cutoff,),
+                ).rowcount
+                purged_jobs = conn.execute(
+                    "DELETE FROM inbox_jobs WHERE status = 'discarded' AND updated_at < ?",
+                    (cutoff,),
+                ).rowcount
+            else:
+                purged_bills = conn.execute(
+                    "DELETE FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NULL"
+                ).rowcount
+                purged_jobs = conn.execute("DELETE FROM inbox_jobs WHERE status = 'discarded'").rowcount
+
+            still_referenced = {
+                r["image_path"]
+                for r in conn.execute("SELECT DISTINCT image_path FROM expenses WHERE image_path != ''")
+            }
+            for r in conn.execute("SELECT files_json FROM inbox_jobs"):
+                still_referenced.update(
+                    f["rel_path"] for f in json.loads(r["files_json"] or "[]") if f.get("rel_path")
+                )
+
+            up_root = self.settings.uploads_dir
+            purged_images = 0
+            freed_bytes = 0
+            if up_root.is_dir():
+                for path in list(up_root.rglob("*")):
+                    if not path.is_file() or path.name.endswith(".partial"):
+                        continue
+                    rel = path.relative_to(up_root).as_posix()
+                    if rel not in still_referenced:
+                        size = path.stat().st_size
+                        path.unlink(missing_ok=True)
+                        purged_images += 1
+                        freed_bytes += size
+                for sub in sorted([p for p in up_root.rglob("*") if p.is_dir()], reverse=True):
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
+
+            if purged_bills or purged_jobs or purged_images:
+                scope_txt = "全部" if older_than_days == 0 else f" {older_than_days} 天前的"
+                log(
+                    conn,
+                    "account",
+                    f"清理{scope_txt}回收站与闲置素材：{purged_bills} 笔已删账单、{purged_images} 张无引用截图",
+                )
+        return {
+            "purged_bills": purged_bills,
+            "purged_jobs": purged_jobs,
+            "purged_images": purged_images,
+            "freed_bytes": freed_bytes,
+        }
 
     def status(self) -> dict[str, Any]:
         files = [
@@ -216,6 +341,13 @@ class BackupKeeper:
             "error": self.last_error,
             "files": files,
             "copied_at": self._copied_at(),
+            "schedule": {
+                "enabled": self.settings.backup_enabled,
+                "interval_days": self.settings.backup_interval_days,
+                "hour": self.settings.backup_hour,
+                "keep_days": self.settings.backup_keep_days,
+            },
+            "storage": self.storage_info(),
         }
 
     def _copied_at(self) -> str:

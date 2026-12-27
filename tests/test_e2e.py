@@ -334,8 +334,9 @@ async def run_all_tests() -> None:
                 # 因为 (*强) 已被写入记忆表，不仅自动归入“日常吃喝/买菜”，而且 flagged_review == 0！
                 assert fb_body["flagged_review"] == 0
 
-            # 8. CSV 导出与完整备份（账本 + 截图），助理密钥拿不到备份
-            r_csv = await client.get("/api/v1/export/csv", headers=alice_hdr)
+            # 8. CSV 导出与完整备份（仅管理员可用，普通成员和助理密钥拿不到）
+            assert (await client.get("/api/v1/export/csv", headers=alice_hdr)).status_code == 403
+            r_csv = await client.get("/api/v1/export/csv", headers=bob_hdr)
             assert r_csv.status_code == 200 and "猪脚饭" in r_csv.text
             assert (await client.get("/api/v1/admin/backup", headers=assistant_hdr)).status_code == 403
             r_bak = await client.get("/api/v1/admin/backup", headers=bob_hdr)

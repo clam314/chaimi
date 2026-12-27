@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/png" href="/icon-192.png" />
   <title>柴米 · 家里小账本</title>
-  <link rel="stylesheet" href="/styles.css?v=7" />
+  <link rel="stylesheet" href="/styles.css?v=9" />
 </head>
 <body>
   <!-- 登录 / 首次设置 / 打开设密码链接，三种情况共用，见 account.js -->
@@ -69,19 +69,25 @@
           </label>
         </div>
 
+        <!-- 上部轻量脉搏：今日/本月速览 + 最近刚记的 1~2 笔微缩回执 -->
+        <div id="record-pulse-box" class="record-pulse-card"></div>
+
         <!-- 金额主视觉区 -->
         <div class="amount-hero-bar">
           <div class="amount-meta-col">
             <div id="selected-cat-badge" class="selected-cat-pill">日常吃喝</div>
             <div class="meta-pills-row">
-              <label class="date-capsule" id="date-capsule-wrap" title="点击选择任意补记日期">
+              <button type="button" class="date-capsule" id="date-capsule-wrap" title="点击选择记账日期">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
                   <rect x="3.5" y="5" width="17" height="15.5" rx="3.2" />
                   <path d="M8 3.2v3.3M16 3.2v3.3M3.5 9.8h17" />
                 </svg>
                 <span id="date-display-text">今天</span>
-                <input id="manual-date-input" type="date" class="date-native-overlay" />
-              </label>
+                <svg class="date-capsule-caret" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="m5.5 7.8 4.5 4.5 4.5-4.5" />
+                </svg>
+              </button>
+              <input id="manual-date-input" type="hidden" />
               <button type="button" id="date-quick-btn" class="date-quick-chip">昨天</button>
               <span id="record-actor-chip" class="actor-mini-chip"></span>
             </div>
@@ -257,7 +263,10 @@
             <button type="button" id="mode-month-btn" class="seg-btn active">月度</button>
             <button type="button" id="mode-year-btn" class="seg-btn">年度</button>
           </div>
-          <select id="stats-period-select" class="pill-select period-pill"></select>
+          <div class="stats-topbar-right">
+            <a id="stats-admin-link" href="/admin#stats" class="stats-deep-link hidden">跨月对比 →</a>
+            <select id="stats-period-select" class="pill-select period-pill"></select>
+          </div>
         </div>
 
         <div class="stats-bento">
@@ -268,8 +277,8 @@
           <div class="section-card bento-cats">
             <div class="section-header">
               <div>
-                <h3>分类构成与涨跌</h3>
-                <p class="hint-text">点扇区或分类展开明细，右侧对比上期增减</p>
+                <h3>分类占比与涨跌</h3>
+                <p class="hint-text">点分类展开明细，右侧对比上期同期增减</p>
               </div>
             </div>
             <div id="stats-category-list" class="stats-cat-list"></div>
@@ -278,8 +287,8 @@
           <div class="section-card bento-top">
             <div class="section-header">
               <div>
-                <h3>大额支出排行</h3>
-                <p class="hint-text">本期单笔最高前 10 项，点任意一行可看详情</p>
+                <h3>单笔大额支出</h3>
+                <p class="hint-text">本期最高单笔开销，点任意一行可看详情</p>
               </div>
             </div>
             <div id="stats-top-expenses" class="top-exp-list"></div>
@@ -288,13 +297,13 @@
       </div>
     </section>
 
-    <!-- Tab 4: 设置 -->
+    <!-- Tab 4: 设置 / 我的 -->
     <section id="tab-settings" class="tab-page">
       <div class="page-scroll">
         <header class="page-header">
           <div>
-            <h2>偏好与管理</h2>
-            <p class="page-subtitle">账号、自动归类记忆与分类设置</p>
+            <h2 id="settings-page-title">我的账号</h2>
+            <p id="settings-page-subtitle" class="page-subtitle">密码安全、登录设备与操作记录</p>
           </div>
         </header>
 
@@ -310,69 +319,6 @@
             <button type="button" id="sign-out-btn" class="btn-outline">退出登录</button>
           </div>
           <div id="account-rows" class="nav-rows"></div>
-        </div>
-
-        <div class="section-card">
-          <div class="section-header">
-            <div>
-              <h3>商户与收款人记忆</h3>
-              <p class="hint-text">命中关键词自动归入对应分类，无需重复确认</p>
-            </div>
-            <button type="button" id="add-rule-open-btn" class="btn-pill-action">+ 新增</button>
-          </div>
-          <div id="rules-list" class="rules-list"></div>
-        </div>
-
-        <!-- 有点过“不再提醒”的才显示 -->
-        <div id="muted-card" class="section-card hidden">
-          <div class="section-header">
-            <div>
-              <h3>不再提醒的固定账单</h3>
-              <p class="hint-text">这些账单没出现时，流水页不会提示漏记</p>
-            </div>
-          </div>
-          <div id="muted-list" class="rules-list"></div>
-        </div>
-
-        <div class="section-card">
-          <div class="section-header">
-            <div>
-              <h3>分类与快捷标签</h3>
-              <p class="hint-text">管理记账分类、手填胶囊词与 AI 判定边界</p>
-            </div>
-            <button type="button" id="add-cat-open-btn" class="btn-pill-action">+ 新增</button>
-          </div>
-          <div id="settings-cat-list" class="settings-cat-list"></div>
-          <div id="reclassify-wrap" class="mt-14 hidden">
-            <button type="button" id="reclassify-btn" class="btn-soft-accent full-width">
-              让 AI 复查历史账单的分类
-            </button>
-            <p class="hint-text mt-8">会先列出建议，勾选了才改，改完还能撤销</p>
-          </div>
-        </div>
-
-        <div class="section-card">
-          <div class="section-header">
-            <div>
-              <h3>AI 识别</h3>
-              <p id="ai-status" class="hint-text"></p>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-card">
-          <div class="section-header">
-            <div>
-              <h3>数据导出</h3>
-              <p class="hint-text">导出标准 UTF-8 CSV 表格供本地存档或分析</p>
-            </div>
-          </div>
-          <button type="button" id="export-csv-btn" class="btn-outline full-width icon-inline-btn">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 4v11m0 0-4-4m4 4 4-4M4.5 18.5h15" />
-            </svg>
-            <span>导出全部账单 CSV</span>
-          </button>
         </div>
       </div>
     </section>
@@ -415,7 +361,7 @@
             <circle cx="9.5" cy="16.5" r="2.2" />
           </svg>
         </span>
-        <span class="tab-label">设置</span>
+        <span id="tab-settings-label" class="tab-label">我的</span>
       </button>
     </nav>
   </div>
@@ -428,6 +374,6 @@
   <!-- 轻提示 Toast -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/app.js?v=7"></script>
+  <script type="module" src="/app.js?v=9"></script>
 </body>
 </html>

@@ -95,19 +95,6 @@ function chooseCategory(title, hint, onChoose, except = null) {
   onEach("choose", (id) => onChoose(choices.find((c) => c.id === Number(id))));
 }
 
-/* ================= 合并分类 ================= */
-
-export function openMergeCategory(cat) {
-  const hint = `「${cat.name}」里的账单和商户记忆都会搬过去，它自己随后停用。合错了可以撤销。`;
-  chooseCategory(`把「${cat.name}」并到哪个分类？`, hint, async (target) => {
-    if (!window.confirm(`把「${cat.name}」全部并入「${target.name}」？`)) return;
-    const { changed, batch } = await post(`/categories/${cat.id}/merge`, { into_category_id: target.id });
-    closeModal();
-    offerUndo(`「${cat.name}」已并入「${target.name}」，搬了 ${changed} 笔账单`, batch);
-    ledgerChanged();
-  }, cat.id);
-}
-
 /* ================= 回收站 ================= */
 
 const TRASH_PAGE = 50;

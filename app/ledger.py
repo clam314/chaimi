@@ -307,6 +307,7 @@ def learn_rule_from_expense(
     default_note: str,
     amount_cents: int,
     pattern: str = "",
+    large_transfer_cents: int = LARGE_TRANSFER_CENTS,
 ) -> int | None:
     """
     用户核对时勾选“记住该商户”。返回规则 ID；若商户只是综合平台/支付渠道则不记，返回 None。
@@ -321,7 +322,7 @@ def learn_rule_from_expense(
 
     cap: int | None = None
     if is_personal_payee(merchant) or is_personal_payee(pat):
-        cap = max(LARGE_TRANSFER_CENTS - 1, amount_cents * 2)
+        cap = max(large_transfer_cents - 1, amount_cents * 2)
         prior = conn.execute(
             """
             SELECT id, max_amount_cents FROM merchant_rules

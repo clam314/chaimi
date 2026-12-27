@@ -12,10 +12,10 @@ from typing import Any, Callable
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
-from app import ai_settings, flow, importer, restore
+from app import admin_prefs, admin_stats, ai_settings, flow, importer, restore
 from app.activity import log
 from app.ai import check_model
 from app.api_common import as_int, json_body, require_admin
@@ -133,6 +133,78 @@ async def api_backup_download(request: Request) -> StreamingResponse:
     )
 
 
+async def api_backup_schedule(request: Request) -> JSONResponse:
+    """更新自动备份开关、频率、执行时间点与快照保留天数，立即生效。"""
+    actor = require_admin(request)
+    body = await json_body(request)
+    try:
+        detail = admin_prefs.save_backup_schedule(request.app.state.settings, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"备份配置没能保存：{exc.strerror or exc}")
+    with request.app.state.db.session(actor) as conn:
+        log(conn, "account", detail)
+    return JSONResponse(await _work(request.app.state.backups.status))
+
+
+async def api_backup_file_download(request: Request) -> FileResponse:
+    """单独下载备份清单里的某一份历史账本快照（.db）。"""
+    actor = require_admin(request)
+    target = restore._find(request.app.state.settings, request.path_params["name"])
+    with request.app.state.db.session(actor) as conn:
+        log(conn, "account", DOWNLOADED)
+    return FileResponse(
+        target.path,
+        media_type="application/octet-stream",
+        filename=target.path.name,
+    )
+
+
+async def api_backup_delete(request: Request) -> JSONResponse:
+    """删除清单里的某一份备份快照文件。"""
+    actor = require_admin(request)
+    target = restore._find(request.app.state.settings, request.path_params["name"])
+    try:
+        target.path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise BackupError(f"没能删除这份备份：{exc.strerror or exc}") from exc
+    with request.app.state.db.session(actor) as conn:
+        log(conn, "account", f"删除了备份快照 {target.path.name}")
+    return JSONResponse(await _work(request.app.state.backups.status))
+
+
+async def api_storage_cleanup(request: Request) -> JSONResponse:
+    """清理回收站里的已删账单、已放弃任务及不再被引用的截图。"""
+    actor = require_admin(request)
+    body = await json_body(request)
+    days = as_int(body.get("older_than_days", 30), "older_than_days")
+    if not 0 <= days <= 3650:
+        raise HTTPException(status_code=400, detail="older_than_days 需在 0 到 3650 之间")
+    keeper: BackupKeeper = request.app.state.backups
+    res = await _work(keeper.cleanup_storage, actor, days)
+    return JSONResponse({**res, "backup": await _work(keeper.status)})
+
+
+async def api_preferences_get(request: Request) -> JSONResponse:
+    require_admin(request)
+    return JSONResponse(admin_prefs.describe(request.app.state.settings))
+
+
+async def api_preferences_save(request: Request) -> JSONResponse:
+    actor = require_admin(request)
+    body = await json_body(request)
+    try:
+        detail = admin_prefs.save_rule_prefs(request.app.state.settings, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"规则参数没能保存：{exc.strerror or exc}")
+    with request.app.state.db.session(actor) as conn:
+        log(conn, "ledger", detail)
+    return JSONResponse(admin_prefs.describe(request.app.state.settings))
+
+
 async def api_backup_preview(request: Request) -> JSONResponse:
     require_admin(request)
     state = request.app.state
@@ -230,7 +302,24 @@ async def api_flow_news(request: Request) -> JSONResponse:
         return JSONResponse(flow.news(conn, request.query_params.get("after", "")))
 
 
+async def api_admin_stats(request: Request) -> JSONResponse:
+    """管理后台桌面端跨月分类对比矩阵与月度消费结构统计。"""
+    require_admin(request)
+    qp = request.query_params
+    window = qp.get("window", "12m")
+    user_id = as_int(qp.get("user_id", "0") or 0, "user_id")
+    major_cents = request.app.state.settings.major_expense_cents
+    with request.app.state.db.session() as conn:
+        return JSONResponse(
+            admin_stats.build_admin_stats(conn, window=window, user_id=user_id, major_cents=major_cents)
+        )
+
+
 ROUTES = [
+    Route("/api/v1/admin/stats", api_admin_stats, methods=["GET"]),
+    Route("/api/v1/preferences", api_preferences_get, methods=["GET"]),
+    Route("/api/v1/preferences", api_preferences_save, methods=["PUT"]),
+    Route("/api/v1/storage/cleanup", api_storage_cleanup, methods=["POST"]),
     Route("/api/v1/flow", api_flow, methods=["GET"]),
     Route("/api/v1/flow/news", api_flow_news, methods=["GET"]),
     Route("/api/v1/ai", api_ai, methods=["GET"]),
@@ -240,8 +329,11 @@ ROUTES = [
     Route("/api/v1/ai/{slot}/test", api_ai_test, methods=["POST"]),
     Route("/api/v1/backups", api_backup_status, methods=["GET"]),
     Route("/api/v1/backups", api_backup_run, methods=["POST"]),
+    Route("/api/v1/backups/schedule", api_backup_schedule, methods=["PUT"]),
     Route("/api/v1/backups/upload", api_backup_upload, methods=["POST"]),
+    Route("/api/v1/backups/{name}/download", api_backup_file_download, methods=["GET"]),
     Route("/api/v1/backups/{name}", api_backup_preview, methods=["GET"]),
+    Route("/api/v1/backups/{name}", api_backup_delete, methods=["DELETE"]),
     Route("/api/v1/backups/{name}/restore", api_backup_restore, methods=["POST"]),
     Route("/api/v1/admin/backup", api_backup_download, methods=["GET"]),
     Route("/api/v1/import/preview", api_import_preview, methods=["POST"]),

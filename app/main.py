@@ -21,7 +21,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from app import activity, ai_settings, api_accounts, api_admin, api_inbox, api_tidy
+from app import activity, admin_prefs, ai_settings, api_accounts, api_admin, api_inbox, api_tidy
 from app.ai import AIUnavailableError, reclassify_expenses_with_ai
 from app.api_common import (
     as_int,
@@ -29,6 +29,7 @@ from app.api_common import (
     json_body,
     recognizer,
     require_actor,
+    require_admin,
     resolve_category_id,
     resolve_user_id,
     serialize_expense,
@@ -40,9 +41,11 @@ from app.config import Settings, get_settings
 from app.db import CST, Database, now_cst_str
 from app.ledger import (
     EXPENSE_SELECT,
+    LARGE_TRANSFER_CENTS,
     VALID_SOURCES,
     LedgerError,
     amounts_from_body,
+    check_rule_pattern,
     delete_expense,
     find_same_day_same_amount,
     get_expense,
@@ -108,7 +111,12 @@ def _log_rule(conn: Any, rule_id: int) -> None:
     activity.log(conn, "ledger", f"记住「{rule['pattern']}」归到「{rule['name']}」")
 
 
-def _maybe_learn_rule(conn: Any, expense_id: int, body: dict[str, Any]) -> int | None:
+def _maybe_learn_rule(
+    conn: Any,
+    expense_id: int,
+    body: dict[str, Any],
+    large_transfer_cents: int = LARGE_TRANSFER_CENTS,
+) -> int | None:
     if not body.get("save_merchant_rule"):
         return None
     exp = get_expense(conn, expense_id)
@@ -119,6 +127,7 @@ def _maybe_learn_rule(conn: Any, expense_id: int, body: dict[str, Any]) -> int |
         default_note=exp["note"],
         amount_cents=exp["amount_cents"],
         pattern=str(body.get("rule_pattern") or ""),
+        large_transfer_cents=large_transfer_cents,
     )
     if rule_id:
         _log_rule(conn, rule_id)
@@ -383,7 +392,9 @@ async def api_expense_update(request: Request) -> JSONResponse:
         _write_expense(conn, eid, updates)
         if new_status == "deleted":
             delete_expense(conn, eid)
-        saved_rule_id = _maybe_learn_rule(conn, eid, body)
+        saved_rule_id = _maybe_learn_rule(
+            conn, eid, body, large_transfer_cents=request.app.state.settings.large_transfer_cents
+        )
         updated = serialize_expense(get_expense(conn, eid))
 
     return JSONResponse({"expense": updated, "saved_merchant_rule_id": saved_rule_id})
@@ -415,7 +426,9 @@ async def api_review_queue(request: Request) -> JSONResponse:
     """
     require_actor(request, "assistant")
     db: Database = request.app.state.db
-    db.auto_expire_stale_review_flags(hours=72)
+    expire_hours = request.app.state.settings.review_expire_hours
+    if expire_hours > 0:
+        db.auto_expire_stale_review_flags(hours=expire_hours)
 
     recent_days = min(31, as_int(request.query_params.get("recent_days", "0"), "recent_days"))
 
@@ -489,7 +502,9 @@ async def api_expense_resolve(request: Request) -> JSONResponse:
             updates = _collect_field_updates(conn, exp, body)
             updates.update(status="active", needs_review=0, review_kind="", review_reason="", reviewed=1)
             _write_expense(conn, eid, updates)
-            saved_rule_id = _maybe_learn_rule(conn, eid, body)
+            saved_rule_id = _maybe_learn_rule(
+                conn, eid, body, large_transfer_cents=request.app.state.settings.large_transfer_cents
+            )
         elif action == "merge_into_existing":
             target_id = body.get("target_expense_id") or exp["duplicate_of_id"]
             if not target_id:
@@ -719,12 +734,13 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
         fixed = conn.execute(
             "SELECT id, name FROM categories WHERE name = ? AND is_active = 1", (FIXED_CATEGORY,)
         ).fetchone()
+        major_threshold = request.app.state.settings.major_expense_cents
         major_cents, major_cnt = conn.execute(
             """
             SELECT COALESCE(SUM(amount_cents), 0), COUNT(*) FROM expenses
             WHERE status = 'active' AND occurred_at LIKE ? AND (amount_cents >= ? OR category_id = ?)
             """,
-            (f"{period}%", MAJOR_CENTS, fixed["id"] if fixed else None),
+            (f"{period}%", major_threshold, fixed["id"] if fixed else None),
         ).fetchone()
         everyday_cents = total_cents - major_cents
         everyday_cnt = total_count - major_cnt
@@ -790,7 +806,7 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
                 "major_yuan": yuan(major_cents),
                 "major_count": major_cnt,
                 "major_pct": major_pct,
-                "major_threshold_yuan": yuan(MAJOR_CENTS),
+                "major_threshold_yuan": yuan(major_threshold),
                 "fixed_category": fixed["name"] if fixed else "",
             },
             "by_category": by_category,
@@ -827,7 +843,7 @@ def _ensure_category_name_free(conn: Any, name: str, own_id: int | None = None) 
 
 
 async def api_categories_create(request: Request) -> JSONResponse:
-    actor = require_actor(request)
+    actor = require_admin(request)
     db: Database = request.app.state.db
     body = await json_body(request)
     texts = _category_texts({"name": "", **body})
@@ -851,7 +867,7 @@ async def api_categories_create(request: Request) -> JSONResponse:
 
 
 async def api_categories_update(request: Request) -> JSONResponse:
-    actor = require_actor(request)
+    actor = require_admin(request)
     db: Database = request.app.state.db
     cid = int(request.path_params["category_id"])
     body = await json_body(request)
@@ -903,7 +919,7 @@ async def api_categories_reclassify(request: Request) -> JSONResponse:
     2. 应用：{"apply": [{"id": 1, "from_category_id": 5, "to_category_id": 11}, ...]}。
        仅当该账单当前分类仍等于 from_category_id 时才修改；把 from/to 对调再提交一次即可撤销。
     """
-    actor = require_actor(request)
+    actor = require_admin(request)
     db: Database = request.app.state.db
     settings: Settings = request.app.state.settings
     body = await json_body(request)
@@ -983,7 +999,7 @@ async def api_categories_reclassify(request: Request) -> JSONResponse:
 
 
 async def api_merchant_rules_list(request: Request) -> JSONResponse:
-    require_actor(request)
+    require_admin(request)
     db: Database = request.app.state.db
     with db.session() as conn:
         rows = [
@@ -1001,7 +1017,7 @@ async def api_merchant_rules_list(request: Request) -> JSONResponse:
 
 
 async def api_merchant_rules_create(request: Request) -> JSONResponse:
-    actor = require_actor(request)
+    actor = require_admin(request)
     db: Database = request.app.state.db
     body = await json_body(request)
     pattern = str(body.get("pattern") or "").strip()
@@ -1019,8 +1035,66 @@ async def api_merchant_rules_create(request: Request) -> JSONResponse:
     return JSONResponse({"id": rid, "pattern": pattern}, status_code=201)
 
 
+async def api_merchant_rules_update(request: Request) -> JSONResponse:
+    actor = require_admin(request)
+    db: Database = request.app.state.db
+    rid = int(request.path_params["rule_id"])
+    body = await json_body(request)
+    with db.session(actor) as conn:
+        old = conn.execute("SELECT * FROM merchant_rules WHERE id = ?", (rid,)).fetchone()
+        if not old:
+            raise HTTPException(status_code=404, detail="规则不存在")
+        pat = check_rule_pattern(str(body.get("pattern", old["pattern"]) or ""))
+        match_type = str(body.get("match_type", old["match_type"]) or "contains")
+        if match_type not in ("contains", "exact"):
+            raise LedgerError("match_type 只支持 contains 或 exact")
+        cat_id = (
+            resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
+            if ("category_id" in body or "category_name" in body)
+            else old["category_id"]
+        )
+        default_note = (
+            str(body.get("default_note") or "").strip()[:80]
+            if "default_note" in body
+            else old["default_note"]
+        )
+        min_cents = (
+            (yuan_to_cents(body["min_amount_yuan"]) if body.get("min_amount_yuan") not in (None, "") else None)
+            if "min_amount_yuan" in body
+            else old["min_amount_cents"]
+        )
+        max_cents = (
+            (yuan_to_cents(body["max_amount_yuan"]) if body.get("max_amount_yuan") not in (None, "") else None)
+            if "max_amount_yuan" in body
+            else old["max_amount_cents"]
+        )
+        if min_cents is not None and max_cents is not None and min_cents > max_cents:
+            raise LedgerError("最小金额不能大于最大金额")
+        conflict = conn.execute(
+            """
+            SELECT id FROM merchant_rules
+            WHERE id != ? AND lower(pattern) = lower(?) AND match_type = ?
+              AND min_amount_cents IS ? AND max_amount_cents IS ?
+            """,
+            (rid, pat, match_type, min_cents, max_cents),
+        ).fetchone()
+        if conflict:
+            raise HTTPException(status_code=409, detail="已存在相同关键词和金额条件的规则")
+        conn.execute(
+            """
+            UPDATE merchant_rules
+            SET pattern = ?, match_type = ?, min_amount_cents = ?, max_amount_cents = ?,
+                category_id = ?, default_note = ?, origin = 'user'
+            WHERE id = ?
+            """,
+            (pat, match_type, min_cents, max_cents, cat_id, default_note, rid),
+        )
+        _log_rule(conn, rid)
+    return JSONResponse({"ok": True, "id": rid})
+
+
 async def api_merchant_rules_delete(request: Request) -> JSONResponse:
-    actor = require_actor(request)
+    actor = require_admin(request)
     db: Database = request.app.state.db
     rid = int(request.path_params["rule_id"])
     with db.session(actor) as conn:
@@ -1032,7 +1106,7 @@ async def api_merchant_rules_delete(request: Request) -> JSONResponse:
 
 
 async def api_export_csv(request: Request) -> StreamingResponse:
-    require_actor(request)
+    require_admin(request)
     db: Database = request.app.state.db
     month = _period_param(request.query_params.get("month", ""))
     where = "WHERE e.status = 'active'"
@@ -1194,6 +1268,7 @@ class SafetyHeaders:
 def create_app(settings: Settings | None = None) -> Starlette:
     cfg = settings or get_settings()
     ai_settings.load_saved(cfg)
+    admin_prefs.load_saved(cfg)
     db = open_database(cfg)
     processor = InboxProcessor(db, cfg)
     backups = BackupKeeper(db, cfg)
@@ -1233,6 +1308,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/v1/categories/{category_id:int}", api_categories_update, methods=["PATCH"]),
         Route("/api/v1/merchant-rules", api_merchant_rules_list, methods=["GET"]),
         Route("/api/v1/merchant-rules", api_merchant_rules_create, methods=["POST"]),
+        Route("/api/v1/merchant-rules/{rule_id:int}", api_merchant_rules_update, methods=["PATCH"]),
         Route("/api/v1/merchant-rules/{rule_id:int}", api_merchant_rules_delete, methods=["DELETE"]),
         Route("/api/v1/export/csv", api_export_csv, methods=["GET"]),
         Route("/api/v1/activity", api_activity_list, methods=["GET"]),

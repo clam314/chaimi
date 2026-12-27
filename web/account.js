@@ -9,6 +9,7 @@ import {
   guarded,
   isStandalone,
   openModal,
+  saveFile,
   showToast,
   state,
   todayStr,
@@ -234,13 +235,33 @@ export async function renderAccountCards() {
   if (isAdmin) {
     const backup = await api("/api/v1/backups").catch((err) => ({ error: err.message })); // 读不到也不能让整页空着
     const [problem] = adminProblems(backup, state.ai);
-    rows.push({
-      title: "管理后台",
-      hint: problem?.text || "成员、AI 与助理、备份与恢复，用电脑打开更方便",
-      icon: UI_ICONS.adminPortal,
-      alert: Boolean(problem),
-      open: () => location.assign(`/admin#${problem?.section || "overview"}`),
-    });
+    rows.push(
+      {
+        title: "管理后台",
+        hint: problem?.text || "成员、AI 与助理、自动备份与运转全景",
+        icon: UI_ICONS.adminPortal,
+        alert: Boolean(problem),
+        open: () => location.assign(`/admin#${problem?.section || "overview"}`),
+      },
+      {
+        title: "分类与归类规则",
+        hint: "分类标签、AI 判定说明、商户自动记忆与阈值参数",
+        icon: UI_ICONS.sortInto,
+        open: () => location.assign("/admin#rules"),
+      },
+      {
+        title: "跨月支出统计",
+        hint: "类别跨月对比热力矩阵与月度消费结构看板",
+        icon: UI_ICONS.tabStats,
+        open: () => location.assign("/admin#stats"),
+      },
+      {
+        title: "导出全部账单 CSV",
+        hint: "下载标准 UTF-8 CSV 表格供本地存档或分析",
+        icon: UI_ICONS.download,
+        open: () => saveFile("/api/v1/export/csv", `chaimi_${todayStr()}.csv`, "text/csv"),
+      }
+    );
   }
   renderRows($("account-rows"), rows);
 }

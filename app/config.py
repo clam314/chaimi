@@ -152,6 +152,23 @@ class Settings:
         default_factory=lambda: int(_env("INBOX_RETRY_INTERVAL_SECONDS", "600"))
     )
 
+    # 可在管理后台动态调整并保存到 data/preferences.json 的策略与规则参数
+    backup_enabled: bool = True
+    backup_interval_days: int = 1
+    backup_hour: int = 3
+    backup_keep_days: int = 30
+    large_transfer_yuan: int = 200
+    major_expense_yuan: int = 300
+    review_expire_hours: int = 72
+
+    @property
+    def large_transfer_cents(self) -> int:
+        return self.large_transfer_yuan * 100
+
+    @property
+    def major_expense_cents(self) -> int:
+        return self.major_expense_yuan * 100
+
     @property
     def usable_assistant_token(self) -> str:
         """.env 里的助理密钥；公开过的示例值等于没填。"""
@@ -174,6 +191,10 @@ class Settings:
     @property
     def ai_config_path(self) -> Path:
         return self.data_dir / "ai.json"
+
+    @property
+    def prefs_path(self) -> Path:
+        return self.data_dir / "preferences.json"
 
     @property
     def uploads_dir(self) -> Path:

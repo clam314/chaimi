@@ -1,6 +1,6 @@
 // 漏记提示：断档的日子，还有这个月没出现的固定账单。只安静地放在流水页，不推送，也不算进红点。
 
-import { $, api, escapeHtml, guarded, showToast } from "./core.js";
+import { $, api, escapeHtml, guarded, showToast, state } from "./core.js";
 import { post } from "./parts.js";
 
 /** onRecord({ date, category_id, note })：去记一笔，日期、分类、备注先填好 */
@@ -47,34 +47,14 @@ function gapHint({ from, to, text, usual }, refresh) {
 
 function billHint({ label, month, category_id, date, text, usual }, refresh) {
   const skip = (body, said) => () => answer("/hints/bills", { label, ...body }, "skip", said, refresh);
+  const others = [{ label: "这次没有", run: skip({ month }, `好，这次没有「${label}」`) }];
+  if (state.actor?.role === "admin") {
+    others.push({ label: "不再提醒", run: skip({}, `不再提醒「${label}」，在管理后台「分类与归类」里可以恢复`) });
+  }
   return {
     text,
     usual,
     record: { date, category_id, note: label },
-    others: [
-      { label: "这次没有", run: skip({ month }, `好，这次没有「${label}」`) },
-      { label: "不再提醒", run: skip({}, `不再提醒「${label}」，在设置里可以改回来`) },
-    ],
+    others,
   };
-}
-
-/** 设置页：点过“不再提醒”的固定账单，没有就不显示这一块 */
-export async function renderMutedHints() {
-  const { muted } = await api("/api/v1/hints");
-  $("muted-card").classList.toggle("hidden", !muted.length);
-  $("muted-list").innerHTML = muted
-    .map(
-      (label, i) => `
-      <div class="rule-row">
-        <strong>${escapeHtml(label)}</strong>
-        <button type="button" class="btn-mini" data-muted="${i}">恢复提醒</button>
-      </div>`
-    )
-    .join("");
-  $("muted-list").querySelectorAll("[data-muted]").forEach((btn) => {
-    btn.onclick = guarded(async () => {
-      await post("/hints/bills", { label: muted[Number(btn.dataset.muted)], skip: false });
-      await renderMutedHints();
-    });
-  });
 }

@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import tempfile
 import zipfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -21,7 +22,7 @@ from test_ai_setup import chat_reply, fake_provider
 from test_business_rules import PASSWORD, at, bill, env, run_tests
 
 from app import ai, backup
-from app.db import SCHEMA_VERSION, Database
+from app.db import CST, SCHEMA_VERSION, Database
 
 COFFEE = {"amount_yuan": 9, "category_name": "日常吃喝"}
 
@@ -484,8 +485,7 @@ async def test_history_can_be_filtered_and_expanded():
         bob_id = (await names(e))["小波"]
         bob = await e.join(user_id=bob_id)
         mine = [(await e.manual(n, at(1, "10:00"), note=f"第{n}笔"))["id"] for n in range(1, 11)]
-        changes = [{"id": i, "from_category_id": 2, "to_category_id": 1} for i in mine]
-        await e.req("POST", "/categories/reclassify", 200, headers=bob, json={"apply": changes})
+        await e.req("POST", "/expenses/batch", 200, headers=bob, json={"ids": mine, "category_id": 1})
         await e.req("PATCH", f"/expenses/{mine[0]}", 200, headers=e.assistant, json={"note": "助理改的"})
         await e.req("POST", "/merchant-rules", 201, json={"pattern": "李老师", "category_name": "孩子"})
 
@@ -493,19 +493,179 @@ async def test_history_can_be_filtered_and_expanded():
             r = await e.req("GET", f"/activity?{query}", 200, headers=headers or e.hdr)
             return [i["title"] for i in r["items"]]
 
-        assert await titles(f"by=user:{bob_id}&topic=expense") == ["批量调整了 10 笔的分类"]
+        assert await titles(f"by=user:{bob_id}&topic=expense") == ["把 10 笔改到「孩子」"]
         assert await titles("by=assistant") == ["修改 助理改的 ¥1.00"]
-        assert await titles("topic=ledger") == ["记住「李老师」归到「孩子」", "批量调整了 10 笔的分类"]
+        assert await titles("topic=ledger") == ["记住「李老师」归到「孩子」", "把 10 笔改到「孩子」"]
         assert all("链接" in t or "设置" in t or "管理员" in t for t in await titles("topic=account"))
         assert await titles("topic=account", bob) == []
 
-        big = next(i for i in (await e.req("GET", "/activity"))["items"] if i["title"].startswith("批量"))
+        big = next(i for i in (await e.req("GET", "/activity"))["items"] if "10 笔" in i["title"])
         assert len(big["lines"]) == 6 and big["more_lines"] == 4
         full = (await e.req("GET", f"/activity/{big['id']}", 200, headers=bob))["item"]
         assert len(full["lines"]) == 10 and full["more_lines"] == 0
         secret = (await e.req("GET", "/activity?topic=account"))["items"][0]
         await e.req("GET", f"/activity/{secret['id']}", 404, headers=bob)
         await e.req("GET", "/activity/99999", 404)
+
+
+async def test_admin_stats_matrix_and_structure():
+    """后台跨月统计：分类×月份矩阵、热力异常高亮、固定/日常/大额三层切分，且不把启用前的空白月算进月均。"""
+    async with env() as e:
+        bob_id = (await names(e))["小波"]
+        bob = await e.join(user_id=bob_id)
+
+        # 连续 3 个月记账：日常吃喝平稳，孩子在最后一个月明显高于前两月触发热力高亮，另有一笔固定账单和大额家电
+        await e.manual(200, "2026-10-12 12:00:00", category_name="日常吃喝", note="买菜")
+        await e.manual(100, "2026-10-15 12:00:00", category_name="孩子", note="绘本")
+        await e.manual(180, "2026-10-20 09:00:00", category_name="固定账单", note="电费")
+
+        await e.manual(220, "2026-11-10 12:00:00", category_name="日常吃喝", note="水果")
+        await e.manual(100, "2026-11-14 12:00:00", category_name="孩子", note="玩具")
+        await e.req(
+            "POST", "/expenses", 201, headers=bob,
+            json={"amount_yuan": 1200, "occurred_at": "2026-11-18 15:00:00", "category_name": "居家百货", "note": "洗衣机"},
+        )
+
+        await e.manual(210, "2026-12-05 12:00:00", category_name="日常吃喝", note="超市")
+        await e.manual(700, "2026-12-08 12:00:00", category_name="孩子", note="早教课")
+
+        # 挂起待确认和已删除的不能混进统计
+        with e.db.session() as c:
+            c.execute(
+                "INSERT INTO expenses (user_id, amount_cents, occurred_at, category_id, status, created_at, updated_at)"
+                " VALUES (1, 99900, '2026-12-09 10:00:00', 1, 'pending_confirm', '2026-12-09 10:00:00', '2026-12-09 10:00:00')"
+            )
+
+        res = await e.req("GET", "/admin/stats?window=6m")
+        assert len(res["months"]) == 6 and res["effective_months"] == 3, "10月才开始记账，月均按 3 个月算而非 6 个月"
+        s = res["summary"]
+        assert s["total_yuan"] == 2910.0 and s["total_count"] == 8
+        assert s["monthly_avg_yuan"] == 970.0
+        # 固定账单 180；非固定且 >=300 的大额：1200 + 700 = 1900；其余日常高频：200+100+220+100+210 = 830
+        assert (s["fixed_total_yuan"], s["everyday_total_yuan"], s["major_total_yuan"]) == (180.0, 830.0, 1900.0)
+        assert s["baseline_total_yuan"] == 1010.0
+
+        kid = next(c for c in res["categories"] if c["category_name"] == "孩子")
+        assert kid["total_yuan"] == 900.0 and kid["monthly_avg_yuan"] == 300.0
+        dec_cell = next(m for m in kid["by_month"] if m["ym"] == "2026-12")
+        assert dec_cell["amount_yuan"] == 700.0 and dec_cell["heat"] == 2, "700 >= 300*1.75 且超出 400 元，标深色热力"
+
+        only_bob = await e.req("GET", f"/admin/stats?window=2026&user_id={bob_id}")
+        assert len(only_bob["months"]) == 12 and only_bob["summary"]["total_yuan"] == 1200.0
+        await e.req("GET", "/admin/stats?window=bad", 400)
+        await e.req("GET", "/admin/stats?user_id=9999", 400)
+
+
+async def test_backup_schedule_snapshot_actions_and_storage_cleanup():
+    """自动备份策略动态调整、单份历史快照下载与删除、回收站与无引用截图清理。"""
+    from app import backup
+
+    async with env() as e:
+        # 1. 修改自动备份策略（每 3 天 22:00 后运行，保留 14 天）并持久化
+        st = await e.req("PUT", "/backups/schedule", 200, json={"enabled": True, "interval_days": 3, "hour": 22, "keep_days": 14})
+        assert st["schedule"] == {"enabled": True, "interval_days": 3, "hour": 22, "keep_days": 14}
+        await e.req("PUT", "/backups/schedule", 400, json={"enabled": True, "interval_days": 5, "hour": 22, "keep_days": 14})
+
+        keeper = e.app.state.backups
+
+        def run_at(text: str) -> bool:
+            now_dt = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=CST)
+            with patch.object(backup, "datetime", wraps=datetime) as fake:
+                fake.now.return_value = now_dt
+                return keeper.run_if_due()
+
+        assert not run_at("2026-06-01 21:50"), "没到 22:00 不触发"
+        assert run_at("2026-06-01 22:05"), "到了 22:00 触发首次自动备份"
+        assert not run_at("2026-06-02 22:30"), "间隔 3 天，第 2 天不触发"
+        assert not run_at("2026-06-03 23:00"), "第 3 天仍差 1 天"
+        assert run_at("2026-06-04 22:10"), "满 3 天再次触发"
+
+        await e.req("PUT", "/backups/schedule", 200, json={"enabled": False, "interval_days": 3, "hour": 22, "keep_days": 14})
+        assert not run_at("2026-06-10 23:00"), "关闭自动备份后不再定时触发"
+
+        # 重启后策略仍然保留
+        e.restart()
+        after_restart = await e.req("GET", "/backups")
+        assert after_restart["schedule"] == {"enabled": False, "interval_days": 3, "hour": 22, "keep_days": 14}
+        assert len(after_restart["files"]) == 2
+
+        # 2. 单份快照下载与删除
+        first_name = after_restart["files"][0]["name"]
+        dl = await e.client.get(f"/api/v1/backups/{first_name}/download", headers=e.hdr)
+        assert dl.status_code == 200 and dl.content[:16] == b"SQLite format 3\x00"
+        after_del = await e.req("DELETE", f"/backups/{first_name}", 200)
+        assert len(after_del["files"]) == 1
+
+        # 3. 回收站与无引用截图清理（保留正常账单及合并去重线索）
+        kept = await e.manual(60, at(1, "10:00"), note="保留的")
+        trashed = await e.manual(45, at(1, "11:00"), note="删掉的")
+        await e.req("DELETE", f"/expenses/{trashed['id']}", 200)
+
+        orphan_rel = "2026-01/orphan.jpg"
+        kept_rel = "2026-01/kept.jpg"
+        (e.cfg.uploads_dir / "2026-01").mkdir(parents=True, exist_ok=True)
+        (e.cfg.uploads_dir / orphan_rel).write_bytes(b"orphan-image-bytes")
+        (e.cfg.uploads_dir / kept_rel).write_bytes(b"kept-image-bytes")
+        with e.db.session() as c:
+            c.execute("UPDATE expenses SET image_path = ? WHERE id = ?", (kept_rel, kept["id"]))
+            # 作为合并线索的 deleted 行不能被清除
+            c.execute(
+                "INSERT INTO expenses (user_id, amount_cents, occurred_at, category_id, status, duplicate_of_id, created_at, updated_at)"
+                " VALUES (1, 6000, '2026-01-01 10:00:00', 2, 'deleted', ?, '2026-01-01 10:00:00', '2026-01-01 10:00:00')",
+                (kept["id"],),
+            )
+
+        pre_st = (await e.req("GET", "/backups"))["storage"]
+        assert pre_st["trash_count"] == 1 and pre_st["orphan_images_count"] == 1
+
+        clean = await e.req("POST", "/storage/cleanup", 200, json={"older_than_days": 0})
+        assert clean["purged_bills"] == 1 and clean["purged_images"] == 1 and clean["freed_bytes"] == len(b"orphan-image-bytes")
+        assert not (e.cfg.uploads_dir / orphan_rel).exists()
+        assert (e.cfg.uploads_dir / kept_rel).exists()
+        with e.db.session() as c:
+            merged_trail = c.execute("SELECT COUNT(*) FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NOT NULL").fetchone()[0]
+            assert merged_trail == 1, "合并线索保留完好"
+
+
+async def test_rule_preferences_and_merchant_rule_editing():
+    """动态调整个人转账核对线、大额支出分界线、公共互转称呼，以及原地编辑带金额条件的商户规则。"""
+    async with env() as e:
+        await e.manual(400, "2026-12-10 12:00:00", category_name="日常吃喝", note="山姆生鲜")
+        # 默认大额线 300 元：400 元算大额
+        s1 = await e.req("GET", "/stats/monthly?month=2026-12")
+        assert s1["structure"]["major_threshold_yuan"] == 300 and s1["structure"]["major_yuan"] == 400
+
+        # 调高大额分界线到 500 元：400 元立即变为日常开销
+        prefs = await e.req(
+            "PUT", "/preferences", 200,
+            json={
+                "large_transfer_yuan": 500,
+                "major_expense_yuan": 500,
+                "review_expire_hours": 48,
+                "couple_aliases": ["孩他爸", "孩他妈"],
+            },
+        )
+        assert prefs["rules"]["major_expense_yuan"] == 500 and prefs["rules"]["couple_aliases"] == ["孩他爸", "孩他妈"]
+        s2 = await e.req("GET", "/stats/monthly?month=2026-12")
+        assert s2["structure"]["major_threshold_yuan"] == 500 and s2["structure"]["everyday_yuan"] == 400
+        a2 = await e.req("GET", "/admin/stats?window=6m")
+        assert a2["summary"]["major_threshold_yuan"] == 500 and a2["summary"]["everyday_total_yuan"] == 400
+
+        # 编辑商户记忆规则（含金额上限）
+        cats = {c["name"]: c["id"] for c in (await e.req("GET", "/meta"))["categories"]}
+        made = await e.req("POST", "/merchant-rules", 201, json={"pattern": "新天地物业", "category_id": cats["固定账单"]})
+        await e.req(
+            "PATCH", f"/merchant-rules/{made['id']}", 200,
+            json={
+                "pattern": "新天地物业",
+                "category_id": cats["车与交通"],
+                "default_note": "临时停车",
+                "max_amount_yuan": 50,
+            },
+        )
+        rules = (await e.req("GET", "/merchant-rules"))["rules"]
+        edited = next(r for r in rules if r["id"] == made["id"])
+        assert edited["category_name"] == "车与交通" and edited["max_amount_cents"] == 5000 and edited["default_note"] == "临时停车"
 
 
 if __name__ == "__main__":

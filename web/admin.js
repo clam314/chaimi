@@ -1,8 +1,10 @@
-// 管理后台：概览、运转全景、成员与设备、AI 与助理、备份与恢复、导入账单、操作记录。主要在电脑上用，手机也能打开。
+// 管理后台：概览、支出统计、运转全景、分类与归类、成员与设备、AI 与助理、备份与恢复、导入账单、操作记录。主要在电脑上用，手机也能打开。
 //
 // 每一栏是一个返回 HTML 的函数，只读 state；按钮和下拉框用 data-do / data-change 标明动作，统一在 ACTIONS 里处理。
 // 改动之后一律 refresh()：重新取数据、重画当前栏目，不去猜页面上哪里要跟着变。
 
+import { RULES_ACTIONS, loadAdminRules, renderAdminRules } from "./admin-rules.js";
+import { STATS_ACTIONS, loadAdminStats, renderAdminStats } from "./admin-stats.js";
 import {
   $,
   api,
@@ -35,6 +37,7 @@ import {
   post,
   signOut,
   when,
+  yuan,
 } from "./parts.js";
 
 const BACKUPS_SHOWN = 8;
@@ -59,7 +62,15 @@ Object.assign(state, {
 /* ================= 取数据 ================= */
 
 async function loadState() {
-  const noBackupInfo = (err) => ({ error: err.message, last_at: "", count: 0, files: [], copied_at: "" });
+  const noBackupInfo = (err) => ({
+    error: err.message,
+    last_at: "",
+    count: 0,
+    files: [],
+    copied_at: "",
+    schedule: null,
+    storage: null,
+  });
   const get = (path) => api(`/api/v1${path}`);
   const [meta, people, { devices }, { keys }, models, backup, review, inbox, activity] = await Promise.all([
     get("/meta"),
@@ -112,7 +123,13 @@ async function reloadLog(fromTop = false) {
 }
 
 async function refresh() {
-  await Promise.all([loadState(), currentSection() === "activity" && reloadLog()]);
+  const sec = currentSection();
+  await Promise.all([
+    loadState(),
+    sec === "activity" && reloadLog(),
+    sec === "stats" && loadAdminStats(),
+    sec === "rules" && loadAdminRules(),
+  ]);
   render();
 }
 
@@ -120,7 +137,9 @@ async function refresh() {
 
 const SECTIONS = {
   overview: renderOverview,
+  stats: renderAdminStats,
   flow: () => pageHead("运转全景", "每个光点都是一笔真实的账，看它从哪里进来、一路经过什么、最后归到哪一类") + renderFlow(),
+  rules: renderAdminRules,
   members: renderMembers,
   ai: renderAi,
   backup: renderBackup,
@@ -216,9 +235,22 @@ function renderOverview() {
     : byModel
       ? escapeHtml(reason || "原图都在，会自动再试")
       : `最早一份 ${oldest(stuck)} 交上来`;
+  const sched = backup.schedule;
+  const schedHint = !sched
+    ? "每天凌晨 3 点后自动进行"
+    : !sched.enabled
+      ? "已关闭自动备份"
+      : `${sched.interval_days === 1 ? "每天" : `每 ${sched.interval_days} 天`} ${String(sched.hour).padStart(2, "0")}:00 后自动运行`;
 
   return [
-    pageHead("概览", "", `<a class="btn-outline" href="#flow">查看运转全景图 →</a>`),
+    pageHead(
+      "概览",
+      "",
+      `<div class="btn-row">
+        <a class="btn-outline" href="#stats">支出统计看板 →</a>
+        <a class="btn-outline" href="#flow">查看运转全景图 →</a>
+      </div>`
+    ),
     ...adminProblems(backup, ai).map(
       (p) => `<a class="notice is-alert" href="#${p.section}">${escapeHtml(p.text)}<span class="notice-go">去看看</span></a>`
     ),
@@ -226,7 +258,7 @@ function renderOverview() {
       ${tile(
         "上次备份",
         backup.last_at ? when(backup.last_at) : "还没有",
-        backup.last_at ? `保留着 ${backup.count} 份` : "每天凌晨 3 点后自动进行",
+        backup.last_at ? `保留着 ${backup.count} 份 · ${schedHint}` : schedHint,
         { href: "#backup", isWarn: Boolean(backup.error) }
       )}
       ${tile(
@@ -391,7 +423,7 @@ function openMemberForm(m) {
     <div class="field-group">
       <label for="member-role">身份</label>
       <select id="member-role">
-        <option value="member">成员：记账、改账、管分类</option>
+        <option value="member">成员：记账、改账、核对</option>
         <option value="admin" ${m.role === "admin" ? "selected" : ""}>管理员：还能进这个后台</option>
       </select>
     </div>`;
@@ -454,6 +486,61 @@ function renderAi() {
     : slots.main || slots.fallback
       ? "现在用的是 .env 里的配置。在这里改过之后，就以这里为准"
       : "";
+  const stuck = stuckJobs();
+  const byModel = state.ai.recognizer === "model";
+  const jobSkipped = (j) =>
+    (j.summary?.skipped_overlap || 0) + (j.summary?.skipped_non_expense || 0) + (j.summary?.refunds_matched || 0);
+  const jobBadge = (j) => {
+    if (j.status === "failed") return `<span class="mini-tag tag-danger">识别失败</span>`;
+    if (j.status === "waiting_retry") return `<span class="mini-tag tag-warn">等待重试</span>`;
+    if (j.status === "pending" || j.status === "processing") return `<span class="mini-tag tag-warn">${j.status === "processing" ? "识别中" : "排队中"}</span>`;
+    if (j.status === "discarded") return `<span class="mini-tag">已放弃</span>`;
+    return `<span class="mini-tag tag-ok">已完成</span>`;
+  };
+  const jobSummary = (j) => {
+    if (j.status === "discarded") return "已人工放弃识别";
+    if (j.status === "failed" || j.status === "waiting_retry") {
+      return j.error_msg ? `原因：${j.error_msg}` : "未识别成功，原图已保留";
+    }
+    if (j.status !== "done") {
+      return state.ai.recognizer === "assistant" ? `等待 ${state.ai.assistant.name || "助理"} 拉取识别` : "正在后台队列处理中";
+    }
+    const sk = jobSkipped(j);
+    if (!j.parsed_count && !sk) return "未认出有效消费行";
+    return `入账 ${j.parsed_count} 笔${sk ? `，过滤/抵扣 ${sk} 行` : ""}${j.provider_used ? ` · ${j.provider_used}` : ""}`;
+  };
+
+  const queueHtml = state.jobs.length
+    ? state.jobs
+        .map((j) => {
+          const canAct = ["pending", "waiting_retry", "failed"].includes(j.status);
+          const thumb = j.files.length
+            ? `<img src="${escapeHtml(j.files[0].url)}" class="record-thumb" loading="lazy" alt="" />`
+            : `<span class="record-thumb record-thumb-text">${UI_ICONS.sparkle}</span>`;
+          const titleText = j.files.length ? `${j.files.length} 张截图` : `「${j.raw_text_input}」`;
+          return `
+            <div class="rule-row ajob-row">
+              <div class="ajob-left">
+                ${thumb}
+                <div class="row-main">
+                  <div class="ajob-title-line">
+                    <strong>${escapeHtml(titleText)}</strong>
+                    ${jobBadge(j)}
+                  </div>
+                  <div class="hint-text ${j.status === "failed" ? "is-alert" : ""}">${escapeHtml(jobSummary(j))}</div>
+                  <div class="hint-text">${escapeHtml(j.user_name)} · ${when(j.created_at)}</div>
+                </div>
+              </div>
+              <div class="btn-row">
+                ${button("详情", "inspect-job", j.id)}
+                ${canAct && byModel ? button("重试", "retry-one-job", j.id, "btn-mini primary") : ""}
+                ${canAct ? button("放弃", "discard-job", j.id, "btn-mini danger") : ""}
+              </div>
+            </div>`;
+        })
+        .join("")
+    : `<p class="hint-text">还没有交过截图或一句话记账任务。</p>`;
+
   return [
     pageHead("AI 与助理", "截图和一句话由谁来认，哪些助理能连进来记账"),
     sideBySide(
@@ -472,7 +559,68 @@ function renderAi() {
         button("接入助理", "new-key", "assistant")
       )
     ),
+    card(
+      "识别队列与近期记录",
+      "未完成的任务全部置顶，下方展示最近 25 次提交；点「详情」可看原图与逐行去向",
+      queueHtml,
+      byModel && stuck.length ? button(`全部重试 (${stuck.length})`, "retry-jobs", "", "btn-primary") : ""
+    ),
   ].join("");
+}
+
+async function openJobDetail(jobId) {
+  const { job } = await api(`/api/v1/inbox/${jobId}`);
+  const canRecheck = state.ai.recognizer !== "none" && !["pending", "processing", "waiting_retry"].includes(job.status);
+
+  const rowLine = (r) => {
+    const isPlus = r.tx_type === "income" || (r.tx_type === "refund" && r.refunded_yuan < r.amount_yuan);
+    const time = r.occurred_at.slice(5, r.has_clock ? 16 : 10);
+    const outcome = r.expense && r.expense.status !== "deleted"
+      ? `${r.outcome_text}（${r.expense.category_name}${r.expense.needs_review ? " · 待核对" : ""}）`
+      : r.outcome_text;
+    return `
+      <div class="record-row">
+        <div class="row-main">
+          <strong>${escapeHtml(r.merchant || r.note || r.raw_excerpt || "未注明商户")}</strong>
+          <div class="hint-text">${escapeHtml(`${time} · ${outcome}`)}</div>
+        </div>
+        <strong class="record-amt ${isPlus ? "is-plus" : ""}">${isPlus ? "+" : ""}${yuan(r.amount_yuan)}</strong>
+      </div>`;
+  };
+
+  const shotsHtml = job.files
+    .map((f) => {
+      const fRows = job.rows.filter((r) => r.file_index === f.file_index);
+      const title = job.files.length > 1 ? `第 ${f.file_index + 1} 张截图` : "上传原图";
+      return `
+        <div class="record-shot">
+          <button type="button" class="record-pic" data-do="zoom-job-pic" aria-label="${title}，点击放大或收起">
+            <img src="${escapeHtml(f.url)}" loading="lazy" alt="" />
+          </button>
+          <div class="record-shot-head">
+            <strong>${title}</strong>
+            <span class="hint-text">${fRows.length ? `解析出 ${fRows.length} 行 · 点缩略图可放大` : "点缩略图可放大查看原图"}</span>
+          </div>
+          ${canRecheck ? button("重新识别", "recheck-job-shot", `${job.id}:${f.file_index}`) : ""}
+        </div>
+        ${fRows.map(rowLine).join("")}`;
+    })
+    .join("");
+
+  const looseRows = job.rows.filter((r) => r.file_index === null).map(rowLine).join("");
+
+  openModal(`
+    <h3>识别详情 #${job.id} · ${escapeHtml(job.user_name)}</h3>
+    <p class="sheet-text">提交时间：${escapeHtml(job.created_at)}${job.provider_used ? ` · 识别方：${escapeHtml(job.provider_used)}` : ""}</p>
+    ${job.error_msg ? `<p class="notice is-alert">${escapeHtml(job.error_msg)}</p>` : ""}
+    ${job.raw_text_input ? `<div class="copy-box">${escapeHtml(job.raw_text_input)}</div>` : ""}
+    ${shotsHtml}
+    ${looseRows}
+    ${!job.rows.length && !job.files.length ? `<p class="hint-text">暂无解析出的账单行。</p>` : ""}
+    <div class="btn-row mt-14">
+      ${button("关闭", "close", "", "btn-primary full-width")}
+    </div>
+  `);
 }
 
 const origin = (url) => {
@@ -632,37 +780,90 @@ function renderBackup() {
   const files = state.showAllBackups ? backup.files : backup.files.slice(0, BACKUPS_SHOWN);
   const status = backup.error
     ? `<p class="sheet-text is-alert">上次备份失败：${escapeHtml(backup.error)}</p>`
-    : `<p class="sheet-text">${backup.last_at ? `上次备份 ${when(backup.last_at)}，保留着 ${backup.count} 份。` : "还没有备份。"}</p>`;
+    : `<p class="sheet-text">${backup.last_at ? `上次备份 ${when(backup.last_at)}，保留着 ${backup.count} 份自动快照。` : "还没有自动备份记录。"}</p>`;
+
+  const sched = backup.schedule || { enabled: true, interval_days: 1, hour: 3, keep_days: 30 };
+  const schedSummary = sched.enabled
+    ? `${sched.interval_days === 1 ? "每天" : `每 ${sched.interval_days} 天`} ${String(sched.hour).padStart(2, "0")}:00 后自动备份，完整保留最近 ${sched.keep_days} 天（更早的按月留 1 份）`
+    : "已关闭定时自动备份（仅保留手动备份与外部设备拉取）";
+
+  const st = backup.storage;
+  const storageTiles = st
+    ? `<div class="tiles">
+        <div class="tile">
+          <span class="tile-label">账本数据库</span>
+          <strong class="tile-value">${fileSize(st.db_bytes)}</strong>
+          <span class="hint-text">SQLite 在线一致性保护中</span>
+        </div>
+        <div class="tile">
+          <span class="tile-label">上传凭证截图</span>
+          <strong class="tile-value">${st.uploads_count} 张 · ${fileSize(st.uploads_bytes)}</strong>
+          <span class="hint-text">${st.orphan_images_count ? `其中 ${st.orphan_images_count} 张（${fileSize(st.orphan_images_bytes)}）已无账单引用` : "全部与有效记录关联"}</span>
+        </div>
+        <div class="tile">
+          <span class="tile-label">本地备份与回收站</span>
+          <strong class="tile-value">${fileSize(st.backups_bytes)}</strong>
+          <span class="hint-text">${backup.files.length} 份快照 · ${st.trash_count ? `回收站有 ${st.trash_count} 笔已删账单` : "回收站为空"}</span>
+        </div>
+      </div>`
+    : "";
+
+  const cleanable = st && (st.trash_count > 0 || st.discarded_jobs_count > 0 || st.orphan_images_count > 0);
+  const cleanupCard = st
+    ? card(
+        "回收站与闲置空间清理",
+        "彻底清除已删除的账单、放弃的识别任务及不再被任何记录引用的截图（不影响正常账单和去重合并线索）",
+        `<p class="sheet-text">${
+          cleanable
+            ? `当前可清理范围：回收站 ${st.trash_count} 笔已删账单、${st.discarded_jobs_count} 条已放弃任务、${st.orphan_images_count} 张无引用原图。`
+            : "当前回收站为空，也没有闲置的无引用截图。"
+        }</p>
+        <div class="btn-row">
+          ${button("清理 30 天前已删项", "cleanup-storage", "30", "btn-outline")}
+          ${cleanable ? button("立即清空全部回收站", "cleanup-storage", "0", "btn-mini danger") : ""}
+        </div>`
+      )
+    : "";
+
   return [
-    pageHead("备份与恢复", "每天凌晨 3 点后自动备份账本和截图，存在服务器的 data/backups 里"),
+    pageHead("备份与恢复", "自动快照计划、异机下载、存储空间占用与历史恢复"),
     copied
       ? ""
       : `<p class="notice">这些备份和账本在同一台服务器上，硬盘坏了会一起丢。请隔一阵子下载一份存到别的机器，或者让 NAS 定时来取。已经用别的办法同步了 data/backups 的，可以不管这条。</p>`,
+    storageTiles,
     sideBySide(
       `<div>${card(
-        "备份",
+        "立即备份与导出",
         "",
         `${status}
          <div class="btn-row">
-           <a class="btn-primary" href="/api/v1/admin/backup" download data-do="download">下载完整备份</a>
+           <a class="btn-primary" href="/api/v1/admin/backup" download data-do="download">下载完整备份 (.zip)</a>
            ${button("立即备份", "backup-now", "", "btn-outline")}
          </div>
          <p class="hint-text card-note">压缩包里有全家的账单和截图，请妥善保管。${backup.copied_at ? `上次存到别处是 ${when(backup.copied_at)}` : ""}</p>`
+      )}${card(
+        "自动备份策略",
+        "到了设定时间若服务器正好休眠或关机，下次启动后会自动补跑",
+        row(sched.enabled ? "已开启自动备份" : "自动备份已关闭", escapeHtml(schedSummary), button("修改策略", "backup-schedule"))
       )}${card(
         "让别的设备定时来取",
         "NAS 或另一台电脑用密钥自动下载完整备份。这种密钥只能下载备份，看不了也改不了账",
         keyRows("backup") || `<p class="hint-text">还没有设备来取</p>`,
         button("生成密钥", "new-key", "backup")
-      )}</div>`,
+      )}${cleanupCard}</div>`,
       card(
-        "恢复到以前的样子",
-        `改错几笔账不用这样，在<a href="#activity">操作记录</a>里恢复就行`,
+        "历史快照与恢复",
+        `改错几笔账不用整库恢复，在<a href="#activity">操作记录</a>里单条撤销就行`,
         `${files
           .map((f) =>
             row(
               `${when(f.at)}${KIND_NAMES[f.kind] ? ` ${tag(KIND_NAMES[f.kind])}` : ""}`,
-              fileSize(f.size),
-              button("恢复…", "preview-backup", f.name)
+              `${fileSize(f.size)} · ${escapeHtml(f.name)}`,
+              `<div class="btn-row">
+                <a class="btn-mini" href="/api/v1/backups/${encodeURIComponent(f.name)}/download" download data-do="download">下载</a>
+                ${button("恢复…", "preview-backup", f.name)}
+                ${button("删除", "delete-backup", f.name, "btn-mini danger")}
+              </div>`
             )
           )
           .join("") || `<p class="hint-text">还没有备份</p>`}
@@ -671,6 +872,72 @@ function renderBackup() {
       )
     ),
   ].join("");
+}
+
+function openBackupScheduleForm() {
+  const s = state.backup?.schedule || { enabled: true, interval_days: 1, hour: 3, keep_days: 30 };
+  const modeVal = s.enabled ? String(s.interval_days) : "off";
+  const modes = [
+    ["1", "每天自动备份（推荐）"],
+    ["3", "每 3 天自动备份"],
+    ["7", "每 7 天（每周）自动备份"],
+    ["14", "每 14 天自动备份"],
+    ["off", "关闭定时自动备份"],
+  ];
+  const keeps = [
+    [7, "最近 7 天每日全留，更早按月留 1 份"],
+    [14, "最近 14 天每日全留，更早按月留 1 份"],
+    [30, "最近 30 天每日全留，更早按月留 1 份（默认）"],
+    [90, "最近 90 天每日全留，更早按月留 1 份"],
+    [180, "最近 180 天每日全留，更早按月留 1 份"],
+  ];
+  const hours = Array.from({ length: 24 }, (_, h) => [
+    h,
+    `${String(h).padStart(2, "0")}:00 之后${h === 3 ? "（默认凌晨空闲时段）" : ""}`,
+  ]);
+
+  const body = `
+    <div class="field-group">
+      <label for="bak-mode">自动备份频率</label>
+      <select id="bak-mode">
+        ${modes.map(([v, label]) => `<option value="${v}" ${v === modeVal ? "selected" : ""}>${label}</option>`).join("")}
+      </select>
+    </div>
+    <div id="bak-detail-fields" class="${s.enabled ? "" : "hidden"}">
+      <div class="field-group">
+        <label for="bak-hour">每日触发时间点</label>
+        <select id="bak-hour">
+          ${hours.map(([h, label]) => `<option value="${h}" ${h === s.hour ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+        <p class="hint-text">若家里 NAS 夜间定时关机休眠，可改为白天开机后的时段</p>
+      </div>
+      <div class="field-group">
+        <label for="bak-keep">快照完整保留天数</label>
+        <select id="bak-keep">
+          ${keeps.map(([d, label]) => `<option value="${d}" ${d === s.keep_days ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+      </div>
+    </div>`;
+
+  openForm({ title: "自动备份策略", body, submit: "保存策略" }, async () => {
+    const mode = $("bak-mode").value;
+    const enabled = mode !== "off";
+    state.backup = await api("/api/v1/backups/schedule", {
+      method: "PUT",
+      json: {
+        enabled,
+        interval_days: enabled ? Number(mode) : s.interval_days,
+        hour: Number($("bak-hour").value),
+        keep_days: Number($("bak-keep").value),
+      },
+    });
+    closeModal();
+    showToast("自动备份策略已更新");
+    await refresh();
+  });
+  $("bak-mode").onchange = () => {
+    $("bak-detail-fields").classList.toggle("hidden", $("bak-mode").value === "off");
+  };
 }
 
 async function openPreview(name) {
@@ -1001,6 +1268,8 @@ const ACTIONS = {
   close: closeModal,
   "sign-out": signOut,
   ...FLOW_ACTIONS,
+  ...STATS_ACTIONS,
+  ...RULES_ACTIONS,
 
   "retry-jobs": (_, btn) =>
     whileBusy(btn, "重试中…", async () => {
@@ -1009,6 +1278,28 @@ const ACTIONS = {
       const left = stuckJobs().length;
       showToast(left ? `还有 ${left} 份没识别成，原图都在，会自动再试` : "都识别好了");
     }),
+  "inspect-job": (id) => openJobDetail(Number(id)),
+  "zoom-job-pic": (_, btn) => btn.classList.toggle("is-full"),
+  "recheck-job-shot": (raw, btn) =>
+    whileBusy(btn, "识别中…", async () => {
+      const [jobId, idx] = String(raw).split(":").map(Number);
+      const res = await post(`/inbox/${jobId}/recheck`, { file_index: idx });
+      await refresh();
+      await openJobDetail(jobId);
+      showToast(res.status === "done" ? `重新识别完成（新增 ${res.inserted_count || 0} 笔）` : res.message || "已提交");
+    }),
+  "retry-one-job": (id, btn) =>
+    whileBusy(btn, "识别中…", async () => {
+      const res = await post(`/inbox/${id}/retry`);
+      await refresh();
+      showToast(res.status === "done" ? `识别完成，记了 ${res.inserted_count || 0} 笔` : `仍未识别成功：${res.error || "稍后自动再试"}`);
+    }),
+  async "discard-job"(id) {
+    if (!window.confirm("放弃这条识别任务？不再自动重试，已入账的部分不受影响。")) return;
+    await post(`/inbox/${id}/discard`);
+    showToast("已放弃该条识别任务");
+    await refresh();
+  },
 
   invite: openInvite,
   "edit-member": (id) => openMemberForm(memberById(id)),
@@ -1084,11 +1375,37 @@ const ACTIONS = {
   async download(_, link, e) {
     if (isStandalone()) {
       e.preventDefault(); // 主屏幕打开的没有下载管理，要走系统的分享面板存到“文件”
-      showToast("正在打包，截图多的话要等一会儿…", "", null, 6000);
-      await saveFile(link.href, `chaimi-${todayStr()}.zip`, "application/zip");
+      const isDb = link.href.endsWith("/download");
+      const fname = isDb ? decodeURIComponent(link.href.split("/").at(-2)) : `chaimi-${todayStr()}.zip`;
+      showToast("正在准备备份文件…", "", null, 5000);
+      await saveFile(link.href, fname, isDb ? "application/octet-stream" : "application/zip");
     }
     setTimeout(guarded(refresh), 3000); // 更新“上次存到别处”
   },
+  "backup-schedule": openBackupScheduleForm,
+  async "delete-backup"(name) {
+    if (!window.confirm(`删除历史备份快照「${name}」？删除后不可找回（不影响当前账本）。`)) return;
+    state.backup = await del(`/backups/${encodeURIComponent(name)}`);
+    showToast("已删除该份备份快照");
+    await refresh();
+  },
+  "cleanup-storage": (daysStr, btn) =>
+    whileBusy(btn, "清理中…", async () => {
+      const days = Number(daysStr) || 0;
+      const msg =
+        days === 0
+          ? "立即彻底清空回收站里的全部已删账单、已放弃任务及无引用截图？清空后不可从回收站找回。"
+          : `清理超过 ${days} 天的回收站已删账单及无引用截图？`;
+      if (!window.confirm(msg)) return;
+      const res = await post("/storage/cleanup", { older_than_days: days });
+      state.backup = res.backup;
+      showToast(
+        res.purged_bills || res.purged_images || res.purged_jobs
+          ? `已清理 ${res.purged_bills} 笔已删账单、${res.purged_images} 张闲置图（释放 ${fileSize(res.freed_bytes)}）`
+          : "没有需要清理的过期项"
+      );
+      await refresh();
+    }),
   "backup-now": (_, btn) =>
     whileBusy(btn, "正在备份…", async () => {
       try {
@@ -1176,6 +1493,7 @@ const ACTIONS = {
 for (const [event, attr] of [
   ["click", "do"],
   ["change", "change"],
+  ["input", "input"],
 ]) {
   document.addEventListener(event, (e) => {
     const el = e.target.closest(`[data-${attr}]`);
@@ -1206,6 +1524,11 @@ document.addEventListener("drop", (e) => {
 /* ================= 启动 ================= */
 
 document.addEventListener("signed-out", () => location.replace("/?next=admin"));
+document.addEventListener("admin-rerender", () => {
+  shown = "";
+  render();
+});
+document.addEventListener("admin-reload", guarded(refresh));
 
 window.addEventListener(
   "hashchange",
