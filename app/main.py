@@ -49,12 +49,14 @@ from app.ledger import (
     delete_expense,
     find_same_day_same_amount,
     get_expense,
+    goods_of,
     learn_rule_from_expense,
     merge_expense,
     normalize_occurred_at,
     restore_expense,
     rule_limits,
     save_merchant_rule,
+    split_bill,
 )
 from app.pipeline import InboxProcessor
 
@@ -83,7 +85,9 @@ def _collect_field_updates(conn: Any, existing: Any, body: dict[str, Any]) -> di
     if any(f"{name}_{unit}" in body for name in ("amount", "paid", "refunded") for unit in ("yuan", "cents")):
         updates["amount_cents"], updates["refunded_cents"] = amounts_from_body(body, existing)
     if "category_id" in body or "category_name" in body:
-        updates["category_id"] = resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
+        updates["category_id"] = resolve_category_id(
+            conn, body.get("category_id"), body.get("category_name"), keep=existing["category_id"]
+        )
     if "user_id" in body or "user_name" in body:
         updates["user_id"] = resolve_user_id(
             conn, existing["user_id"], body.get("user_id"), body.get("user_name")
@@ -505,6 +509,8 @@ async def api_expense_resolve(request: Request) -> JSONResponse:
             saved_rule_id = _maybe_learn_rule(
                 conn, eid, body, large_transfer_cents=request.app.state.settings.large_transfer_cents
             )
+            if action == "confirm" and "category_id" not in updates:  # 人自己定了分类的就不拆
+                split_bill(conn, eid, goods_of(conn, get_expense(conn, eid)))
         elif action == "merge_into_existing":
             target_id = body.get("target_expense_id") or exp["duplicate_of_id"]
             if not target_id:
@@ -930,7 +936,8 @@ async def api_categories_reclassify(request: Request) -> JSONResponse:
         changed = 0
         with db.session(actor) as conn:
             for c in changes:
-                to_id = resolve_category_id(conn, c.get("to_category_id"))
+                to_id = as_int(c.get("to_category_id"), "to_category_id")
+                resolve_category_id(conn, to_id, keep=to_id)  # 撤销时要放回原来的分类，停用了也得放回去
                 changed += conn.execute(
                     "UPDATE expenses SET category_id = ?, updated_at = ? WHERE id = ? AND category_id = ?",
                     (
@@ -1049,7 +1056,7 @@ async def api_merchant_rules_update(request: Request) -> JSONResponse:
         if match_type not in ("contains", "exact"):
             raise LedgerError("match_type 只支持 contains 或 exact")
         cat_id = (
-            resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
+            resolve_category_id(conn, body.get("category_id"), body.get("category_name"), keep=old["category_id"])
             if ("category_id" in body or "category_name" in body)
             else old["category_id"]
         )

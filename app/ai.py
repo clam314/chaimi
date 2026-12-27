@@ -6,7 +6,7 @@ import ipaddress
 import json
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,7 +15,7 @@ import httpx
 
 from app.config import AIModel, Settings
 from app.db import now_cst_str
-from app.ledger import EARLIEST_YEAR, MAX_BILL_CENTS
+from app.ledger import EARLIEST_YEAR, LARGE_TRANSFER_CENTS, MAX_BILL_CENTS, share_out
 
 logger = logging.getLogger("jizhang.ai")
 
@@ -40,6 +40,8 @@ class ParsedBillItem:
     low_confidence_reason: str = ""
     has_clock: bool = True  # 原图/原文是否真的写了具体时分；False 时 occurred_at 的时分只是占位
     refunded_cents: int = 0  # 这一行上标着已经退了多少，amount_cents 仍是当初付的
+    # 一单里有几类商品的，每类一条 {category_name, amount_cents, note}，加起来正好是 amount_cents；只有一类的是空的
+    parts: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def net_cents(self) -> int:
@@ -90,6 +92,7 @@ def build_extraction_prompt(
     family_aliases: list[str],
     extra_user_text: str = "",
     has_image: bool = False,
+    large_transfer_yuan: int = LARGE_TRANSFER_CENTS // 100,
 ) -> str:
     cat_lines = "\n".join(
         f"- {c['name']}：{c.get('ai_hint') or ''}" for c in categories
@@ -123,12 +126,19 @@ def build_extraction_prompt(
    - 收款、带 `+` 号入账、红包退回 -> `"income"`
    - 零钱提现、充值、信用卡还款、花呗还款、理财转入转出 -> `"repayment"`
    - 微信/支付宝好友转账、发红包、或向家庭内部成员({alias_str})转钱 -> `"transfer"`
-   - 线下扫个人收款码（如“二维码收款-向(*强)付款”）：金额 < 200 元视为路边摊日常消费 `"expense"`（但若无商品名则 confidence 设为 `"low"`，low_confidence_reason 写 `"陌生个人收款码"`）；金额 >= 200 元设为 `"transfer"`。
-3. 逐行如实输出：图上有几行交易就输出几条，即使两行的金额、商户、时间完全相同也都要输出；但不要把同一行输出两次。图片上下边缘被截断、看不清金额的行直接忽略。
-4. 严禁臆造商品名：
+   - 线下扫个人收款码（如“二维码收款-向(*强)付款”）：金额 < {large_transfer_yuan} 元视为路边摊日常消费 `"expense"`（但若无商品名则 confidence 设为 `"low"`，low_confidence_reason 写 `"陌生个人收款码"`）；金额 >= {large_transfer_yuan} 元设为 `"transfer"`。
+3. 归类看的是**买了什么**，不是在哪买的：写着具体商品的，按商品本身的类型和用途选分类，同一家超市买的奶粉和拖把就不是一类；只有看不出买了什么，才按店名和行业推断。
+4. 一单里有好几件商品（订单详情、购物小票、外卖明细）：仍然只输出一条，`amount_yuan` 填整单**实际付的钱**，不要把每件商品当成一笔交易。
+   - 这些商品**不属于同一个分类**时，把它们逐件列进 `goods`：`name` 商品简称（不超过12字）；`amount_yuan` 这件的小计（单价乘以数量，优惠和运费不用管，也不要自己分摊），看不清就填 0；`category_name` 按这件商品是什么来选。赠品不列。这时整条的 `category_name` 选花钱最多的那一类，`note` 概括主要商品。
+   - 都属于同一个分类、或者看不出有哪些商品时，`goods` 填 `[]`。
+   - 一页上有好几个订单、各付各的，是几笔交易，分开输出。
+5. 逐行如实输出：图上有几行交易就输出几条，即使两行的金额、商户、时间完全相同也都要输出；但不要把同一行输出两次。图片上下边缘被截断、看不清金额的行直接忽略。
+6. 严禁臆造商品名：
    - 如果账单列表某行只显示平台名称（如微信账单仅显示“拼多多”、“京东商城”、“美团”）且看不到具体买了什么物品，`merchant` 填平台名，`note` 必须留空 `""`，`confidence` 必须设为 `"low"`，`low_confidence_reason` 填 `"仅显示平台名无商品明细"`。
    - 如果有明确商品说明（如淘宝订单图“公牛插排”、一句话“买猫砂 68”）或行业特征极其明确的连锁商户（如“特来电”、“瑞幸咖啡”、“中国电信”），提取简短物品/用途到 `note`（不超过20字），`confidence` 设为 `"high"`。
-5. 如果用户输入的是一句话（例如“今天买插排 89，停车 10 块”），按语义拆分为多条 `tx_type="expense"` 记录。
+7. 如果用户输入的是一句话（例如“今天买插排 89，停车 10 块”），按语义拆分为多条 `tx_type="expense"` 记录。
+
+`goods` 里每一项的格式：{{"name": "儿童牙膏", "amount_yuan": 19.90, "category_name": "从上面的分类里选"}}
 
 请严格输出如下 JSON 对象结构（不要包含额外解释）：
 {{
@@ -143,6 +153,7 @@ def build_extraction_prompt(
       "note": "具体物品或简短用途",
       "raw_excerpt": "原图该行或原句摘要",
       "category_name": "日常吃喝",
+      "goods": [],
       "confidence": "high",
       "low_confidence_reason": ""
     }}
@@ -170,6 +181,18 @@ EXTRACT_RESPONSE_SCHEMA: dict[str, Any] = {
                     "note": {"type": "STRING"},
                     "raw_excerpt": {"type": "STRING"},
                     "category_name": {"type": "STRING"},
+                    "goods": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "name": {"type": "STRING"},
+                                "amount_yuan": {"type": "NUMBER"},
+                                "category_name": {"type": "STRING"},
+                            },
+                            "required": ["name", "amount_yuan", "category_name"],
+                        },
+                    },
                     "confidence": {"type": "STRING", "enum": ["high", "low"]},
                     "low_confidence_reason": {"type": "STRING"},
                 },
@@ -232,6 +255,45 @@ def _text(value: Any, limit: int) -> str:
     return str(value or "").encode("utf-8", "ignore").decode("utf-8").strip()[:limit]
 
 
+def _parts_by_category(
+    goods: Any, total_cents: int, valid_categories: set[str], default_cat: str
+) -> tuple[list[dict[str, Any]], str]:
+    """
+    把一单里的商品按分类合起来，返回 (每类多少钱, 拿不准的地方)。只有一类、或者没法拆的，前一项是空的。
+
+    图上是商品标价，加起来往往不等于实付：优惠和运费按各类的价钱分摊，保证每类加起来正好是付的钱。
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    doubt, priced = "", True
+    for g in goods if isinstance(goods, list) else []:
+        if not isinstance(g, dict):
+            continue
+        category = str(g.get("category_name") or "").strip()
+        if category not in valid_categories:
+            category, doubt = default_cat, "有几样商品 AI 没能判断分类，暂归默认分类"
+        cents = _cents(g.get("amount_yuan"))
+        priced = priced and cents > 0
+        group = groups.setdefault(category, {"cents": 0, "names": []})
+        group["cents"] += cents
+        if name := _text(g.get("name"), 20):
+            group["names"].append(name)
+    if len(groups) < 2:
+        return [], ""
+    listed = sum(g["cents"] for g in groups.values())
+    if not priced or listed * 2 < total_cents:  # 标价加起来还不到实付的一半，多半是商品没显示全
+        return [], f"这一单里有{'、'.join(groups)}几类商品，看不全各花了多少，先都算在一起"
+
+    ranked = sorted(groups.items(), key=lambda g: -g[1]["cents"])
+    while 0 in (shares := share_out(total_cents, [g["cents"] for _, g in ranked])):
+        ranked.pop()  # 一两分钱的搭售，分摊完优惠就不剩什么了
+    if len(ranked) < 2:
+        return [], ""
+    return [
+        {"category_name": name, "amount_cents": cents, "note": "、".join(dict.fromkeys(g["names"]))[:60]}
+        for (name, g), cents in zip(ranked, shares)
+    ], doubt
+
+
 def normalize_parsed_items(
     raw_items: list[Any], reference_time: str, valid_categories: set[str], default_cat: str
 ) -> list[ParsedBillItem]:
@@ -264,19 +326,29 @@ def normalize_parsed_items(
             # 模型给了不存在的分类：归到默认分类，但必须留个问号，不能装作有把握
             cat_name, conf, reason = default_cat, "low", reason or "AI 没能判断分类，暂归默认分类"
 
+        note = _text(it.get("note"), 150)
+        parts: list[dict[str, Any]] = []
+        if tx_type == "expense":
+            parts, doubt = _parts_by_category(it.get("goods"), amt_cents, valid_categories, default_cat)
+            if doubt:
+                conf, reason = "low", reason or doubt
+            if parts and not note:
+                note = "、".join(p["note"] for p in parts if p["note"])[:60]
+
         result.append(
             ParsedBillItem(
                 occurred_at=occ,
                 amount_cents=amt_cents,
                 tx_type=tx_type,
                 merchant=_text(it.get("merchant"), 100),
-                note=_text(it.get("note"), 150),
+                note=note,
                 raw_excerpt=_text(it.get("raw_excerpt"), 240),
                 category_name=cat_name,
                 confidence=conf,
                 low_confidence_reason=reason,
                 has_clock=has_clock,
                 refunded_cents=refunded,
+                parts=parts,
             )
         )
     return result
@@ -458,6 +530,7 @@ async def parse_with_ai(
         family_aliases=family_aliases,
         extra_user_text=raw_text,
         has_image=bool(images),
+        large_transfer_yuan=settings.large_transfer_yuan,
     )
     rows, provider = await _ask_models(settings, prompt, images, EXTRACT_RESPONSE_SCHEMA, "items")
     return normalize_parsed_items(rows, reference_time, set(names), default_category_name(names)), provider

@@ -38,7 +38,9 @@ from app.ledger import (
     follow_merge,
     get_expense,
     paid_cents,
+    payment_of,
     refund_candidates,
+    split_bill,
 )
 from app.pipeline import (
     EMPTY_SUMMARY,
@@ -48,7 +50,7 @@ from app.pipeline import (
     classify,
     family_aliases,
     ingest_parsed_items,
-    insert_expense,
+    insert_payment,
     row_item,
     save_progress,
     save_tally,
@@ -301,7 +303,8 @@ def _row_action(row: sqlite3.Row, item: ParsedBillItem, bill: sqlite3.Row | None
     """
     这一行还能怎么处理，网页照这个显示按钮，没有就是空的。
 
-    record：当时跳过的，或者记过又彻底清掉的，还是记上；correct：按重新识别的结果改；refund：指明退的是哪一笔；restore：恢复被删掉的那笔
+    record：当时跳过的，或者记过又彻底清掉的，还是记上；correct：按重新识别的结果改；refund：指明退的是哪一笔；
+    restore：恢复被删掉的那笔；split：一单里有几类商品，现在是合在一起记的，按商品拆开
     """
     outcome = row["outcome"]
     if outcome == "refund_unmatched":
@@ -312,8 +315,12 @@ def _row_action(row: sqlite3.Row, item: ParsedBillItem, bill: sqlite3.Row | None
         return ""
     if bill["status"] == "deleted":
         return "record" if bill["purged_at"] else "restore"  # 回收站里已经清掉的恢复不了，只能重新记
+    if bill["split_of_id"]:  # 拆开记了的，要改就去改那几笔
+        return "record" if outcome == "overlap" else ""
     if outcome == "differs" and _what_and_when(item) != (paid_cents(bill), bill["occurred_at"][:10]):
         return "correct"
+    if item.parts and bill["status"] == "active" and item.amount_cents == paid_cents(bill):
+        return "split"
     return "record" if outcome == "overlap" else ""
 
 
@@ -341,8 +348,14 @@ def _serialize_row(conn: sqlite3.Connection, row: sqlite3.Row, user_id: int) -> 
         "outcome": row["outcome"],
         "outcome_text": OUTCOMES[row["outcome"]],
         "expense": serialize_expense(get_expense(conn, bill["id"])) if bill else None,
+        # 这一单里有哪几类商品，以及拆开后记成了哪几笔。只有一类的、没拆的是空的
+        "goods": [{**p, "amount_yuan": yuan(p["amount_cents"])} for p in item.parts],
+        "split_into": [],
         "action": _row_action(row, item, bill),
     }
+    if bill and bill["split_of_id"] and not row["outcome"].startswith("refund"):
+        order = [b["id"] for b in payment_of(conn, bill) if not b["purged_at"]]
+        out["split_into"] = [serialize_expense(get_expense(conn, i)) for i in order]
     if out["action"] == "refund":
         out["candidates"] = [serialize_expense(r) for r in refund_candidates(conn, user_id, item)]
     return out
@@ -406,6 +419,7 @@ async def api_inbox_pending(request: Request) -> JSONResponse:
             family_aliases=aliases,
             extra_user_text=job["raw_text_input"],
             has_image=bool(job["files"]),
+            large_transfer_yuan=settings.large_transfer_yuan,
         )
         jobs.append(job)
     return JSONResponse({"recognizer": recognized_by, "pending_jobs": jobs})
@@ -548,6 +562,7 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
       - "record": 当时跳过了，其实该记，按识别出的样子记一笔；记过又从回收站里清掉的，也这样重新记
       - "correct": 把账单改成重新识别出的金额和日期
       - "refund": 指明这笔退款退的是哪一笔（expense_id），从那笔里扣掉；整笔退掉的直接移除
+      - "split": 一单里有几类商品，现在合在一起记的，按商品类别拆成几笔
     返回的 batch 可以用 POST /activity/{batch}/undo 撤销。
     """
     actor = require_actor(request)
@@ -558,7 +573,7 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
         if not row:
             raise HTTPException(status_code=404, detail="这一行已经不在了，请刷新看看")
         item, bill = row_item(row), _linked_bill(conn, row)
-        if action not in ("record", "correct", "refund") or action != _row_action(row, item, bill):
+        if action not in ("record", "correct", "refund", "split") or action != _row_action(row, item, bill):
             raise HTTPException(status_code=409, detail="这一行已经处理过了，请刷新看看")
         job = _find_job(conn, row["inbox_job_id"])
         if action == "record":
@@ -567,7 +582,7 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
             category_id, note, _ = classify(conn, item)
             files = json.loads(job["files_json"] or "[]")
             image = files[row["file_index"]]["rel_path"] if row["file_index"] is not None else ""
-            bill_id, outcome = insert_expense(conn, job, image, item, category_id, note), "recorded"
+            bill_id, outcome = insert_payment(conn, job, image, item, category_id, note)[0], "recorded"
             what = "把识别时跳过的一行记上了" if bill is None or not bill["purged_at"] else "把清掉的一行重新记上了"
         elif action == "correct":
             correct_expense(conn, bill["id"], item)
@@ -575,6 +590,10 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
                 "UPDATE expenses SET bill_key = ? WHERE id = ? AND bill_key != ''", (row["bill_key"], row["expense_id"])
             )
             bill_id, outcome, what = row["expense_id"], "recorded", "按重新识别的结果改了一笔"
+        elif action == "split":
+            if not split_bill(conn, bill["id"], item.parts):
+                raise HTTPException(status_code=409, detail="这一单拆不开了，请在流水里手动改")
+            bill_id, outcome, what = row["expense_id"], row["outcome"], f"把一单按商品拆成了 {len(item.parts)} 类"
         else:
             bill_id = as_int(body.get("expense_id"), "expense_id")
             assign_refund(conn, bill_id, item)
@@ -583,7 +602,7 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
         change = {"outcome": (row["outcome"], outcome), "expense_id": (row["expense_id"], bill_id)}
         log(conn, "ledger", what, also=[("inbox_rows", row["id"], change)])
         save_tally(conn, job["id"])
-        expense = serialize_expense(get_expense(conn, bill_id))
+        expense = serialize_expense(get_expense(conn, follow_merge(conn, bill_id)["id"]))
         batch = conn.batch()
     return JSONResponse({"ok": True, "expense": expense, "batch": batch})
 

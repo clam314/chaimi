@@ -58,7 +58,7 @@ def _bill_changes(rows: list[sqlite3.Row]) -> dict[int, tuple[dict[str, Any] | N
 
 
 def _bill(snapshot: str) -> dict[str, Any]:
-    return {"refunded_cents": 0, **json.loads(snapshot)}  # 旧版留下的记录里没有退款这一项
+    return {"refunded_cents": 0, "split_of_id": None, **json.loads(snapshot)}  # 旧版留下的记录里没有这两项
 
 
 def _was_there(before: dict[str, Any] | None) -> bool:
@@ -216,8 +216,11 @@ def undo(conn: sqlite3.Connection, batch: int) -> None:
 
     log(conn, "ledger", f"恢复了 {rows[0]['actor_name']} 在 {rows[0]['at'][5:16]} 的操作", also=_revert(conn, side))
     columns = ", ".join(f"{c} = ?" for c in EXPENSE_SNAPSHOT)
-    for eid, (before, _) in reversed(changes.items()):
-        if before is None and eid in imported:
+    for eid, (before, after) in reversed(changes.items()):
+        whole = changes.get(after["split_of_id"], (None, None))[0]
+        # 那次把一单拆成了几笔的，拆出来的也整条去掉：留在回收站里，一恢复就和整单算重了
+        carved = whole is not None and not whole["split_of_id"]
+        if before is None and (eid in imported or carved):
             forget_expense(conn, eid)
         elif before is None:
             delete_expense(conn, eid)

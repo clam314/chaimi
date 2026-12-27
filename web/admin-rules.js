@@ -29,6 +29,16 @@ function reloadAdmin() {
   document.dispatchEvent(new CustomEvent("admin-reload"));
 }
 
+/** 做的时候按钮按不动，没做成的还能再按 */
+async function onceOnly(btn, work) {
+  btn.disabled = true;
+  try {
+    return await work();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 export async function loadAdminRules() {
   const [prefs, rulesData, hintsData] = await Promise.all([
     api("/api/v1/preferences"),
@@ -557,8 +567,7 @@ export const RULES_ACTIONS = {
     const source = (state.categories || []).find((c) => c.id === sourceId);
     const target = (state.categories || []).find((c) => c.id === targetId);
     if (!source || !target) return;
-    btn.disabled = true;
-    const { changed, batch } = await post(`/categories/${sourceId}/merge`, { into_category_id: targetId });
+    const { changed, batch } = await onceOnly(btn, () => post(`/categories/${sourceId}/merge`, { into_category_id: targetId }));
     closeModal();
     reloadAdmin();
     offerUndo(`「${source.name}」已并入「${target.name}」（搬移 ${changed} 笔）`, batch, reloadAdmin);
@@ -586,8 +595,7 @@ export const RULES_ACTIONS = {
       (el) => res.changes[Number(el.dataset.reclassIdx)]
     );
     if (!picked.length) return closeModal();
-    btn.disabled = true;
-    const done = await post("/categories/reclassify", { apply: picked });
+    const done = await onceOnly(btn, () => post("/categories/reclassify", { apply: picked }));
     closeModal();
     reloadAdmin();
     showToast(

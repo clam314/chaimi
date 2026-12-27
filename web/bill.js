@@ -1,7 +1,7 @@
 // 一笔账单的详情弹窗：看原图，改金额、退款、分类、时间，删除。流水、待核对、识别记录里都会打开它。
 
 import { $, api, closeModal, escapeHtml, guarded, openModal, showToast, state } from "./core.js";
-import { ledgerChanged, yuan } from "./parts.js";
+import { ledgerChanged, orderNote, yuan } from "./parts.js";
 
 export function openImage(url) {
   openModal(`
@@ -26,7 +26,7 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
     .map((c) => `<option value="${c.id}" ${c.id === exp.category_id ? "selected" : ""}>${escapeHtml(c.name)}</option>`)
     .join("");
   // 只有核对“陌生商户/收款人”时才默认勾选记住；平时改个金额不应顺带教会一条规则
-  const suggestRemember = isResolving && ["category", "transfer"].includes(exp.review_kind);
+  const suggestRemember = isResolving && ["category", "transfer"].includes(exp.review_kind) && !exp.split_of_id;
   const userOpts = state.users
     .filter((u) => u.is_active || u.id === exp.user_id)
     .map((u) => `<option value="${u.id}" ${u.id === exp.user_id ? "selected" : ""}>${escapeHtml(u.name)}</option>`)
@@ -35,6 +35,7 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
   openModal(`
     <h3>${isResolving ? "核对并入账" : "账单详情"}</h3>
     ${exp.status === "pending_confirm" && !isResolving ? `<p class="sheet-text">这笔还没计入总额，等你在「待核对」里确认。</p>` : ""}
+    ${orderNote(exp) ? `<p class="sheet-text">这笔${escapeHtml(orderNote(exp))} 的一单：里面有几类商品，分开记了。在这里只改这一部分。</p>` : ""}
     ${
       exp.image_url
         ? `<div class="receipt-preview-box">

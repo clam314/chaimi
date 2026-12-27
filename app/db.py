@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 CST = timezone(timedelta(hours=8))
 
 # 改了表结构就加一：服务启动时据此判断要不要先备份、再升级
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def now_cst_str() -> str:
@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
 );
 
 -- amount_cents 是实际计入的金额。退过一部分款的，当初付的是 amount_cents + refunded_cents
+-- split_of_id：一次付款里有几类商品，按类拆成了几笔，这几笔都填第一笔的编号（包括第一笔自己）；没拆过的为空
 -- purged_at 是从回收站里清掉的时间：不再显示、不能恢复，但这一行要留着，重传截图或重复导入时才认得出它
 CREATE TABLE IF NOT EXISTS expenses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -264,6 +265,7 @@ CREATE TABLE IF NOT EXISTS expenses (
     refund_at TEXT NOT NULL DEFAULT '',
     status_before_delete TEXT NOT NULL DEFAULT '',
     purged_at TEXT NOT NULL DEFAULT '',
+    split_of_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -313,6 +315,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("expenses", "status_before_delete", "TEXT NOT NULL DEFAULT ''"),
     ("expenses", "refunded_cents", "INTEGER NOT NULL DEFAULT 0"),
     ("expenses", "purged_at", "TEXT NOT NULL DEFAULT ''"),
+    ("expenses", "split_of_id", "INTEGER REFERENCES expenses(id) ON DELETE SET NULL"),
     ("users", "role", "TEXT NOT NULL DEFAULT 'member'"),
     ("users", "password_hash", "TEXT NOT NULL DEFAULT ''"),
     ("users", "disabled_at", "TEXT NOT NULL DEFAULT ''"),
@@ -326,7 +329,7 @@ EXPENSE_TRACKED = (
 # 记录改动时连同这些一起存下来，恢复时才能还原到完全一样的状态
 EXPENSE_SNAPSHOT = (
     *EXPENSE_TRACKED, "raw_excerpt", "image_path", "needs_review", "review_kind", "review_reason",
-    "duplicate_of_id", "reviewed", "refund_at", "status_before_delete",
+    "duplicate_of_id", "reviewed", "refund_at", "status_before_delete", "split_of_id",
 )
 
 
@@ -350,6 +353,7 @@ LATE_INDEXES_SQL = [
     "CREATE INDEX IF NOT EXISTS idx_expenses_job ON expenses(inbox_job_id)",
     "CREATE INDEX IF NOT EXISTS idx_expenses_bill_key ON expenses(bill_key)",
     "CREATE INDEX IF NOT EXISTS idx_expenses_duplicate_of ON expenses(duplicate_of_id)",
+    "CREATE INDEX IF NOT EXISTS idx_expenses_split_of ON expenses(split_of_id) WHERE split_of_id IS NOT NULL",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_request_id ON inbox_jobs(request_id) WHERE request_id IS NOT NULL",
     "CREATE INDEX IF NOT EXISTS idx_activity_batch ON activity(batch)",
 ]

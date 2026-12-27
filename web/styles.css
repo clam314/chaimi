@@ -2580,6 +2580,7 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
 }
 .record-amt { font-weight: 680; }
 .record-amt.is-plus { color: #059669; }
+.record-part { padding-left: 14px; margin-left: 4px; border-left: 2px solid var(--line-strong); }
 .is-quiet .record-main, .is-quiet .record-amt { color: var(--ink-3); }
 
 .toast-container {

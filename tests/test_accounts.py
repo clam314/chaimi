@@ -221,6 +221,7 @@ ASSISTANT_MAY = {
     "POST /inbox/1/complete", "GET /hints", "POST /hints/days", "POST /hints/bills",
     "GET /expenses", "POST /expenses", "PATCH /expenses/1", "DELETE /expenses/1",
     "POST /expenses/1/restore", "POST /expenses/1/resolve", "GET /review-queue", "GET /stats/monthly", "GET /uploads/1",
+    "GET /assistant-skill",
 }
 PUBLIC = {
     "GET /health", "GET /auth/status", "POST /auth/setup", "POST /auth/login", "POST /auth/logout",
@@ -262,7 +263,7 @@ async def test_every_endpoint_has_the_intended_audience():
             assert await status({}) == 401, endpoint
             assert (await status(e.assistant) != 403) == (endpoint in ASSISTANT_MAY), f"助理 {endpoint}"
             assert (await status(backup_key) != 403) == (endpoint == "GET /admin/backup"), f"备份密钥 {endpoint}"
-            if endpoint in ADMIN_ONLY:
+            if endpoint in ADMIN_ONLY or endpoint == "GET /assistant-skill":
                 assert await status(bob) == 403, f"普通成员 {endpoint}"
 
 

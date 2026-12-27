@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from app.db import CST
-from app.ledger import LedgerError, match_merchant_rule
+from app.ledger import LedgerError, match_merchant_rule, payment_of
 
 # 全景图里入口的顺序，bills 里用它的下标指代
 SOURCES = ("manual", "assistant", "csv_import", "ai_image", "ai_text")
@@ -152,6 +152,7 @@ def recent_stories(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     singles = conn.execute(
         """
         SELECT id FROM expenses WHERE status != 'deleted' AND source IN ('manual', 'assistant')
+          AND (split_of_id IS NULL OR split_of_id = id)
         ORDER BY id DESC LIMIT ?
         """,
         (RECENT_STORIES - len(batches),),
@@ -184,7 +185,8 @@ def news(conn: sqlite3.Connection, cursor: str) -> dict[str, Any]:
     bills = conn.execute(
         """
         SELECT e.id, e.source, e.user_id FROM activity a JOIN expenses e ON e.id = a.expense_id
-        WHERE a.id > ? AND a.topic = 'expense' AND a.before_json = '' AND e.status != 'deleted' ORDER BY a.id
+        WHERE a.id > ? AND a.topic = 'expense' AND a.before_json = '' AND e.status != 'deleted'
+          AND (e.split_of_id IS NULL OR e.split_of_id = e.id) ORDER BY a.id
         """,
         (after_change,),
     ).fetchall()
@@ -237,19 +239,23 @@ def _batch(conn: sqlite3.Connection, job_id: int, after_row: int = 0) -> dict[st
         "SELECT outcome, item_json, expense_id FROM inbox_rows WHERE inbox_job_id = ? AND id > ? ORDER BY id",
         (job_id, after_row),
     ).fetchall()
-    rows = [row for r in found if (row := _found_row(conn, r))]
+    rows = [row for r in found for row in _found_rows(conn, r)]
     if not rows:
         return None
     return {"job": job_id, "kind": _job_source(job), "who": job["who"], "at": job["created_at"],
             "images": _images(job), "said": _said(job), "count": len(rows), "rows": rows[:MAX_STORY_ROWS]}
 
 
-def _found_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any] | None:
+def _found_rows(conn: sqlite3.Connection, row: sqlite3.Row) -> list[dict[str, Any]]:
+    """识别出的一行去了哪。一单里有几类商品的，拆成几笔各去各的分类。"""
     if row["outcome"] in SKIPPED:
         item = json.loads(row["item_json"])
-        return {"name": item["note"] or item["merchant"] or "一笔账", "yuan": item["amount_cents"] / 100,
-                "to": SKIPPED[row["outcome"]]}
-    return _bill_row(conn, row["expense_id"]) if row["expense_id"] else None
+        return [{"name": item["note"] or item["merchant"] or "一笔账", "yuan": item["amount_cents"] / 100,
+                 "to": SKIPPED[row["outcome"]]}]
+    if not row["expense_id"]:
+        return []
+    bill = conn.execute("SELECT * FROM expenses WHERE id = ?", (row["expense_id"],)).fetchone()
+    return [shown for b in payment_of(conn, bill) if (shown := _bill_row(conn, b["id"]))]
 
 
 def _bill_row(conn: sqlite3.Connection, expense_id: int) -> dict[str, Any] | None:

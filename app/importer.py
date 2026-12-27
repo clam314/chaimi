@@ -290,11 +290,15 @@ def _split_recorded(
 
     以前从同一个文件导入的不参与，否则一天里两笔同样金额的，第二笔会被当成第一笔。
     """
-    recorded = defaultdict(list)
+    recorded, orders = defaultdict(list), defaultdict(list)
     for b in conn.execute("SELECT * FROM expenses WHERE status != 'deleted' ORDER BY id"):
         if b["external_id"] not in keys:
             for cents in {b["amount_cents"], paid_cents(b)}:
                 recorded[b["user_id"], b["occurred_at"][:10], cents].append(b["id"])
+            if b["split_of_id"]:
+                orders[b["split_of_id"]].append(b)
+    for order in orders.values():  # 文件里是一整单，账本里按商品拆成了几笔
+        recorded[order[0]["user_id"], order[0]["occurred_at"][:10], sum(map(paid_cents, order))].append(order[0]["id"])
     fresh, twins, used = [], [], set()
     for e in entries:
         same = [

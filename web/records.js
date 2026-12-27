@@ -118,6 +118,7 @@ function describeRow(row) {
   const back = (n) => (n ? `，已退 ${yuan(n)}` : "");
   if (!bill) return row.outcome_text + back(row.refunded_yuan < row.amount_yuan && row.refunded_yuan);
   if (bill.status === "deleted") return `${row.outcome_text}，后来删掉了`;
+  if (row.split_into.length) return `${row.outcome === "recorded" ? "按商品拆开记的" : row.outcome_text}：`;
   if (row.outcome === "recorded") return `记到「${bill.category_name}」${back(bill.refunded_yuan)}${bill.needs_review ? "，待核对" : ""}`;
   return `${row.outcome_text}：${bill.occurred_at.slice(5, 10)} ${billName(bill)} ${yuan(bill.amount_yuan)}`;
 }
@@ -127,6 +128,7 @@ const QUIET = ["overlap", "income", "repayment", "family", "refund_seen", "refun
 const isRefundArrival = (row) => row.tx_type === "refund" && row.refunded_yuan < row.amount_yuan;
 
 function actionLabel(row) {
+  if (row.action === "split") return `按商品拆成 ${row.goods.length} 类`;
   if (row.action !== "correct") return { record: "还是记上", refund: "指明是哪笔", restore: "恢复这笔" }[row.action];
   const day = row.occurred_at.slice(0, 10);
   const was = row.expense.occurred_at.slice(0, 10);
@@ -138,7 +140,7 @@ function actionLabel(row) {
 }
 
 function rowHtml(row) {
-  const live = row.expense && row.expense.status !== "deleted";
+  const live = row.expense && row.expense.status !== "deleted" && !row.split_into.length;
   const time = row.occurred_at.slice(5, row.has_clock ? 16 : 10);
   const isPlus = row.tx_type === "income" || isRefundArrival(row);
   return `
@@ -151,6 +153,21 @@ function rowHtml(row) {
         <span class="record-amt ${isPlus ? "is-plus" : ""}">${isPlus ? "+" : ""}${yuan(row.amount_yuan)}</span>
         ${row.action ? `<button type="button" class="btn-mini" data-do="${row.action}" data-id="${row.id}">${escapeHtml(actionLabel(row))}</button>` : ""}
       </div>
+    </div>
+    ${row.split_into.map(partHtml).join("")}`;
+}
+
+/** 一单里有几类商品的，每类记成了一笔，点开能单独改 */
+function partHtml(bill) {
+  const gone = bill.status === "deleted";
+  const about = [bill.note, bill.refunded_yuan && `已退 ${yuan(bill.refunded_yuan)}`, gone ? "后来删掉了" : bill.needs_review && "待核对"];
+  return `
+    <div class="record-row record-part ${gone ? "is-quiet" : ""}">
+      <button type="button" class="record-main" ${gone ? "disabled" : `data-do="part" data-id="${bill.id}"`}>
+        <strong>${escapeHtml(bill.category_name)}</strong>
+        <span class="hint-text">${escapeHtml(about.filter(Boolean).join(" · "))}</span>
+      </button>
+      <div class="record-side"><span class="record-amt">${yuan(bill.amount_yuan)}</span></div>
     </div>`;
 }
 
@@ -198,11 +215,14 @@ function renderRecord(job) {
   const rowOf = (id) => job.rows.find((r) => r.id === Number(id));
   onEach("zoom", (_, btn) => btn.classList.toggle("is-full"));
   onEach("bill", (id) => openBill(rowOf(id).expense, false, wayBack(job)));
+  onEach("part", (id) => openBill(job.rows.flatMap((r) => r.split_into).find((b) => b.id === Number(id)), false, wayBack(job)));
   onEach("record", (id) => settle(rowOf(id), "record", "记上了"));
+  onEach("split", (id) => settle(rowOf(id), "split", "拆开了"));
   onEach("correct", (id) => settle(rowOf(id), "correct", "改好了"));
   onEach("refund", (id) => pickRefunded(rowOf(id), wayBack(job)));
   onEach("restore", async (id) => {
-    await post(`/expenses/${rowOf(id).expense.id}/restore`);
+    const { expense, split_into: parts } = rowOf(id);
+    for (const bill of parts.length ? parts : [expense]) await post(`/expenses/${bill.id}/restore`);
     showToast("已恢复");
     ledgerChanged();
   });
@@ -213,7 +233,8 @@ function renderRecord(job) {
 
 async function settle(row, action, done, expenseId) {
   const { expense, batch } = await post(`/inbox/rows/${row.id}/resolve`, { action, expense_id: expenseId });
-  offerUndo(`${done} · ${billName(expense)} ${yuan(expense.amount_yuan)}`, batch);
+  const what = action === "split" ? `${row.goods.length} 笔，一共还是 ${yuan(row.amount_yuan)}` : `${billName(expense)} ${yuan(expense.amount_yuan)}`;
+  offerUndo(`${done} · ${what}`, batch);
   ledgerChanged();
 }
 
@@ -264,10 +285,12 @@ function recheckResult(res, rows) {
   if (res.status === "queued") return res.message;
   if (res.status !== "done") return `这次没识别成功，稍后会自动再试：${res.error || "原因不明"}`;
   const count = (outcome) => rows.filter((r) => r.outcome === outcome).length;
+  const mixed = rows.filter((r) => r.action === "split").length;
   const found = [
     res.inserted_count && `补记了 ${res.inserted_count} 笔`,
     count("differs") && `${count("differs")} 行和记下的不一样，看看要不要改`,
     count("missing") && `${count("missing")} 笔这次没认出来，仍然留着`,
+    mixed && `${mixed} 单里有好几类商品，可以拆开`,
   ];
   return found.filter(Boolean).join("，") || "重新识别完了，记下的账没有变化";
 }

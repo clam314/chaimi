@@ -1,6 +1,7 @@
 """整理账单的接口：漏记提示、批量改分类和删除、合并分类。"""
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -70,11 +71,13 @@ async def api_hint_bills(request: Request) -> JSONResponse:
     label, month = str(body.get("label") or "").strip(), str(body.get("month") or "").strip()
     if not label:
         raise HTTPException(status_code=400, detail="缺少 label")
+    if month and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        raise HTTPException(status_code=400, detail="month 的格式应为 YYYY-MM，照抄提示里的就行")
     sql = "INSERT OR IGNORE INTO skipped_bills (label, month) VALUES (?, ?)"
     if not body.get("skip", True):
         sql = "DELETE FROM skipped_bills WHERE label = ? AND month = ?"
     with request.app.state.db.session(actor) as conn:
-        conn.execute(sql, (label[:50], month[:7]))
+        conn.execute(sql, (label[:50], month))
     return JSONResponse({"ok": True})
 
 

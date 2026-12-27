@@ -1,4 +1,4 @@
-"""管理后台的接口：AI 模型、备份与恢复、导入账单。成员、设备和密钥在 api_accounts.py，操作记录在 main.py。"""
+"""管理后台的接口：AI 模型、助理用的 Skill、备份与恢复、导入账单。成员、设备和密钥在 api_accounts.py，操作记录在 main.py。"""
 from __future__ import annotations
 
 import itertools
@@ -12,10 +12,10 @@ from typing import Any, Callable
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from app import admin_prefs, admin_stats, ai_settings, flow, importer, restore
+from app import admin_prefs, admin_stats, ai_settings, assistant_skill, flow, importer, restore
 from app.activity import log
 from app.ai import check_model
 from app.api_common import as_int, json_body, require_admin
@@ -318,7 +318,27 @@ async def api_admin_stats(request: Request) -> JSONResponse:
         )
 
 
+async def api_assistant_skill(request: Request) -> Response:
+    """
+    下载给 AI 助理用的 Skill。?format=zip（默认，一个文件夹）|md（合成一个文件）；?base= 是助理连过来用的地址，不给就用现在访问的。
+
+    里面没有密钥，也没有家里的任何信息。对助理开放，升级后它能自己来取新的。
+    """
+    require_admin(request, "assistant")
+    scheme = request.headers.get("X-Forwarded-Proto", request.url.scheme).split(",")[0].strip()
+    base = request.query_params.get("base", "").strip() or f"{scheme}://{request.headers.get('Host', '')}"
+    origin = assistant_skill.clean_origin(base)
+    if not origin:
+        raise HTTPException(status_code=400, detail="服务地址不对，要像 https://jz.example.com 或 http://192.168.1.10:8000 这样")
+    if request.query_params.get("format", "zip") == "md":
+        body, kind, name = assistant_skill.as_markdown(origin).encode(), "text/markdown; charset=utf-8", "chaimi-skill.md"
+    else:
+        body, kind, name = assistant_skill.as_zip(origin), "application/zip", "chaimi-skill.zip"
+    return Response(body, media_type=kind, headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
 ROUTES = [
+    Route("/api/v1/assistant-skill", api_assistant_skill, methods=["GET"]),
     Route("/api/v1/admin/stats", api_admin_stats, methods=["GET"]),
     Route("/api/v1/preferences", api_preferences_get, methods=["GET"]),
     Route("/api/v1/preferences", api_preferences_save, methods=["PUT"]),

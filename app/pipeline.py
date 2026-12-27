@@ -15,6 +15,7 @@ from app.config import Settings
 from app.db import CST, Database, now_cst_str
 from app.ledger import (
     LARGE_TRANSFER_CENTS,
+    active_category_id,
     apply_refund_mark,
     find_cross_screenshot_duplicate,
     find_overlapping_rows,
@@ -23,11 +24,14 @@ from app.ledger import (
     is_family_transfer,
     is_personal_payee,
     make_bill_key,
+    mark_refunded,
     match_merchant_rule,
     merchants_compatible,
     money,
-    paid_cents,
+    payment_cents,
+    payment_of,
     settle_refund,
+    split_payments,
 )
 
 logger = logging.getLogger("jizhang.pipeline")
@@ -71,6 +75,7 @@ EMPTY_SUMMARY = {
     "flagged_review": 0,
     "refunds_matched": 0,
     "refunds_unmatched": 0,
+    "split_orders": 0,  # 一单里有几类商品、拆成了几笔的，有几单
 }
 
 
@@ -127,6 +132,8 @@ def ingest_parsed_items(
         if item.tx_type in ("income", "repayment"):
             keep(item, item.tx_type)
             continue
+        if item.parts and not from_image:
+            item = replace(item, parts=[])  # 一句话里说了好几样的，本来就该是分开的几行
         if item.tx_type == "transfer" and is_family_transfer(item.merchant, aliases):
             keep(item, "family")
             continue
@@ -212,16 +219,20 @@ def ingest_parsed_items(
             reason = reason or "缺少商品明细或陌生收款方，请顺手核对分类"
         else:
             reason = ""
+        if item.parts and status != "active":
+            reason += f"。要是计入，会按商品拆成 {len(item.parts)} 类"
 
-        expense_id = insert_expense(
-            conn, job, image_path, item, category_id, note,
+        review = dict(
             status=status, needs_review=1 if kind else 0, review_kind=kind, review_reason=reason,
             duplicate_of_id=duplicate_of_id,
         )
-        keep(item, "recorded", expense_id)
-        batch_rows.append((expense_id, item))
-        summary["inserted_ids"].append(expense_id)
-        summary["flagged_review"] += 1 if kind else 0
+        ids = insert_payment(conn, job, image_path, item, category_id, note, **review)
+        summary["split_orders"] += len(ids) > 1
+        keep(item, "recorded", ids[0])
+        batch_rows.append((ids[0], item))
+        summary["inserted_ids"] += ids
+        # 一单里退了一部分的，拆开后说不清退的是哪几样，也要问，见 ledger.mark_refunded()
+        summary["flagged_review"] += 1 if kind or (item.refunded_cents and len(ids) > 1) else 0
 
     # Step 6: 退款不单独记账，但要落到当初那笔消费上。先看原消费行，再看退款到账的那行，都按时间先后
     seen_refunds: set[int] = set()
@@ -246,9 +257,12 @@ def row_item(row: sqlite3.Row) -> ParsedBillItem:
 
 def classify(conn: sqlite3.Connection, item: ParsedBillItem) -> tuple[int, str, dict[str, Any] | None]:
     """这一行该归到哪个分类，返回 (分类 ID, 备注, 用上的商户规则)。"""
-    names = conn.execute("SELECT id, name FROM categories ORDER BY is_active DESC, sort_order ASC, id ASC").fetchall()
-    by_name = {r["name"]: r["id"] for r in names}
-    category_id = by_name.get(item.category_name) or by_name[default_category_name(list(by_name))]
+    category_id = active_category_id(conn, item.category_name)  # 识别之后分类可能停用了，不能再往里记
+    if category_id is None:
+        names = conn.execute("SELECT name FROM categories WHERE is_active = 1 ORDER BY sort_order, id").fetchall()
+        category_id = active_category_id(conn, default_category_name([r["name"] for r in names]))
+    if item.parts:
+        return category_id, item.note, None  # 看得清买了哪几类东西，就按商品分，不按店名归到一类
     rule = match_merchant_rule(conn, item.merchant, item.note, item.amount_cents)
     if rule and rule["origin"] != "user":
         # 内置品牌规则只在“看不出买了什么”时兜底：山姆买的奶粉应归孩子，不能因为是山姆就归吃喝。
@@ -294,18 +308,50 @@ def insert_expense(
     return conn.execute(sql, tuple(values.values())).lastrowid
 
 
+def insert_payment(
+    conn: sqlite3.Connection, job: sqlite3.Row, image_path: str, item: ParsedBillItem, category_id: int, note: str, **review: Any
+) -> list[int]:
+    """
+    把识别出的一行（一次付款）记进账本，返回账单编号。一单里有几类商品的，每类记一笔，见 ledger.py「一单里有几类商品」。
+
+    还挂着的先不拆，等人确认了要计入再拆，见 main.api_expense_resolve()。
+    """
+    if not item.parts or review.get("status", "active") != "active":
+        return [insert_expense(conn, job, image_path, item, category_id, note, **review)]
+    ids: list[int] = []
+    for part in item.parts:
+        one = replace(item, amount_cents=part["amount_cents"], refunded_cents=0)
+        first = {**review, "bill_key": _key(job["user_id"], item)}
+        ids.append(insert_expense(
+            conn, job, image_path, one, active_category_id(conn, part["category_name"]) or category_id,
+            part["note"] or item.note, **({"bill_key": "", "split_of_id": ids[0]} if ids else first),
+        ))
+        conn.execute("UPDATE expenses SET split_of_id = ? WHERE id = ?", (ids[0], ids[0]))
+    if item.refunded_cents:
+        mark_refunded(conn, conn.execute("SELECT * FROM expenses WHERE id = ?", (ids[0],)).fetchone(), item.refunded_cents)
+    return ids
+
+
 def _same_day_same_category(
     conn: sqlite3.Connection, user_id: int, item: ParsedBillItem, category_id: int, max_id: int
-) -> sqlite3.Row | None:
-    return conn.execute(
+) -> Any | None:
+    day = item.occurred_at[:10]
+    same = conn.execute(
         """
         SELECT id, occurred_at FROM expenses
         WHERE user_id = ? AND ? IN (amount_cents, amount_cents + refunded_cents) AND category_id = ?
           AND status = 'active' AND substr(occurred_at, 1, 10) = ? AND id <= ?
         ORDER BY id DESC LIMIT 1
         """,
-        (user_id, item.amount_cents, category_id, item.occurred_at[:10], max_id),
+        (user_id, item.amount_cents, category_id, day, max_id),
     ).fetchone()
+    return same or next(  # 按商品拆开记的，说的可能是整单
+        (
+            order for order in split_payments(conn, user_id, item.amount_cents, day, day, max_id)
+            if any(b["category_id"] == category_id for b in payment_of(conn, order))
+        ),
+        None,
+    )
 
 
 # === 重新识别 ===
@@ -374,7 +420,8 @@ def _compare_with_last_time(
             todo.append(item)
             continue
         if changed:
-            fixed_by_hand = (item.amount_cents, item.occurred_at[:10]) == (paid_cents(bill), bill["occurred_at"][:10])
+            now_is = (payment_cents(conn, bill), bill["occurred_at"][:10])
+            fixed_by_hand = (item.amount_cents, item.occurred_at[:10]) == now_is
             outcome = "recorded" if fixed_by_hand else "differs"
         conn.execute(
             "UPDATE inbox_rows SET file_index = ?, bill_key = ?, item_json = ?, outcome = ? WHERE id = ?",
@@ -418,6 +465,9 @@ def tally(conn: sqlite3.Connection, job_id: int) -> dict[str, int]:
     ):
         for name in _COUNTED_AS.get(r["outcome"], ("skipped_non_expense",)):
             total[name] += r["n"]
+    total["split_orders"] = conn.execute(
+        "SELECT COUNT(DISTINCT split_of_id) FROM expenses WHERE inbox_job_id = ? AND split_of_id IS NOT NULL", (job_id,)
+    ).fetchone()[0]
     total["flagged_review"] = conn.execute(
         "SELECT COUNT(*) FROM expenses WHERE inbox_job_id = ? AND needs_review = 1", (job_id,)
     ).fetchone()[0]

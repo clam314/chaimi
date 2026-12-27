@@ -12,7 +12,7 @@ jizhang/
 ├── .env.example                # 环境变量配置模板（不含任何真实密钥与个人信息）
 ├── Dockerfile                  # 单容器镜像构建文件 (Python 3.13 slim，前后端一体托管)
 ├── docker-compose.yml          # Docker Compose 启动编排，持久化挂载 ./data
-├── ASSISTANT_SKILL.md          # 供任意外部 AI 助理直接挂载的接口使用规范、代识别流程与定时复核流程
+├── ASSISTANT_SKILL.md          # 写给人看的：怎么把外部 AI 助理接进来
 ├── docs/
 │   ├── REQUIREMENTS.md         # 产品业务需求与状态流转契约文档
 │   └── CODE_GUIDE.md           # 代码架构与二次开发指南（本文档）
@@ -24,8 +24,9 @@ jizhang/
 │   ├── ai_settings.py          # 管理后台里保存的模型配置 (data/ai.json)，保存后立即生效
 │   ├── admin_prefs.py          # 管理后台里保存的判定参数和备份计划 (data/preferences.json)，保存后立即生效
 │   ├── admin_stats.py          # 管理后台「支出统计」的数据：分类 × 月份、每月的固定 / 日常 / 大额构成。只读账本
+│   ├── assistant_skill/        # 写给助理看的 Skill：SKILL.md + references/，__init__.py 负责填地址、打包
 │   ├── ai_test.png             # 测试连接用的假账单截图，金额要和 ai.py 里的 _TEST_AMOUNT_CENTS 一致
-│   ├── ledger.py               # 业务规则层：金额/时间校验、商户识别、熟店记忆、重复与退款匹配、删除/恢复/合并
+│   ├── ledger.py               # 业务规则层：金额/时间校验、商户识别、熟店记忆、重复与退款匹配、按商品拆开、删除/恢复/合并
 │   ├── pipeline.py             # 收件箱异步任务调度器、定时自愈重试循环、去重与分级落库流水线、重新识别时的逐行对照
 │   ├── hints.py                # 漏记提示：断档的日子、没出现的固定账单。只读账本，不靠 AI
 │   ├── importer.py             # 导入别的软件导出的 CSV：认表头、预览、写入
@@ -35,7 +36,7 @@ jizhang/
 │   ├── restore.py              # 从备份恢复：比较差异、整体换回、检查上传的备份
 │   ├── api_common.py           # 接口层共用：读请求体、按身份放行 (require_actor / require_admin)、账单怎么返回
 │   ├── api_accounts.py         # 账号接口：首次设置、登录、密码、设备、成员、访问密钥
-│   ├── api_admin.py            # 管理后台接口：支出统计、运转全景、判定参数、AI 模型、备份与恢复、导入账单
+│   ├── api_admin.py            # 管理后台接口：支出统计、运转全景、判定参数、AI 模型、下载 Skill、备份与恢复、导入账单
 │   ├── api_inbox.py            # 收件箱与识别记录接口：提交、重试、助理代识别、逐行处理、重新识别
 │   ├── api_tidy.py             # 整理账单的接口：漏记提示、批量改分类和删除、合并分类
 │   ├── manage.py               # 服务器命令行：重设密码
@@ -67,6 +68,8 @@ jizhang/
 └── tests/
     ├── test_e2e.py             # 全链路端到端异步测试套件（覆盖鉴权、去重、撞车合并、模型降级、统计与热备）
     ├── test_business_rules.py  # 业务规则回归测试，每个用例对应一条“总支出必须算对”的规则
+    ├── test_goods.py           # 一单里有几类商品：怎么拆，拆开后去重、退款、撤销还对不对
+    ├── test_skill.py           # 给助理用的 Skill：格式、地址，提到的接口是不是都在
     ├── test_ai_setup.py        # AI 接入方式测试：模型可不配/可换服务商、外部助理可替换、旧变量名兼容
     ├── test_accounts.py        # 账号、权限、操作记录、备份与升级测试；其中一条会遍历全部接口核对谁能调用
     ├── test_admin.py           # 管理后台测试：改名与停用、换模型、恢复备份、上传备份、操作记录筛选
@@ -174,8 +177,9 @@ jizhang/
 | `review_kind` | `TEXT` | 待核对类型：`category`（分类拿不准）、`duplicate`（疑似重复）、`transfer`（大额个人转账）、`refund`（疑似整笔退了）、`partial_refund`（已扣掉部分退款，请人确认）、`released`（原重复对象被删而放行）。只有 `category` / `released` 会过期，默认 72 小时，由 `settings.review_expire_hours` 决定 |
 | `review_reason` | `TEXT` | 标记待核对的具体原因说明 |
 | `duplicate_of_id` | `INTEGER FK` | 当因疑似重记而挂起时，指向疑似撞车的已有 `expenses.id` |
+| `split_of_id` | `INTEGER FK` | 一单里有几类商品、拆成几笔记的：同一单的几笔都填第一笔的 `id`，包括第一笔自己。没拆过的为空，见 4.3 |
 | `reviewed` | `INTEGER` | 是否已被核对流程确认过 (`0`/`1`) |
-| `bill_key` | `TEXT` | 截图原始行身份 `上传成员\|时间\|当初付的金额\|商户`，重叠去重只认它。编辑账单时**不能跟着改**，只有按重新识别的结果改账时才更新 |
+| `bill_key` | `TEXT` | 截图原始行身份 `上传成员\|时间\|当初付的金额\|商户`，重叠去重只认它。编辑账单时**不能跟着改**，只有按重新识别的结果改账时才更新。拆开记的，只有第一笔有，写的是整单的金额 |
 | `refund_at` | `TEXT` | 问过“是不是整笔退了”的退款时间（分钟）。不为空的不再问，防止同一条退款被反复处理 |
 | `status_before_delete` | `TEXT` | 软删除前的状态，恢复时还原 |
 | `purged_at` | `TEXT` | 从回收站里清掉的时间，空 = 没清。清掉的不再列出、不能恢复，但这一行要留着参与去重，不能 `DELETE` |
@@ -248,13 +252,17 @@ jizhang/
   1. **Step 1**：过滤 `income / repayment` 及收款方命中家庭成员的内部互转；`refund` 留到最后处理；
   2. **Step 2**（仅截图）：用 `bill_key` 与之前截图比对，同成员、同分钟、同金额、`merchants_compatible()` 相容则跳过；已删除的行也参与比对，一行只抵一行；
   3. **Step 3**（仅截图）：与 `HAND_SOURCES`（`manual / assistant / ai_text / csv_import`）前后 `±1 天` 同金额账单按时间就近一对一配对，命中则 `pending_confirm` 并记录 `duplicate_of_id`；
-  4. **Step 4**：`match_merchant_rule()` 匹配熟店字典，用户规则始终覆盖，内置规则仅在缺少具体商品时兜底（带金额区间的除外）；
+  4. **Step 4**：`classify()` 定分类。看得清一单里有几类商品的按商品分；其余用 `match_merchant_rule()` 匹配熟店字典，用户规则始终覆盖，内置规则仅在缺少具体商品时兜底（带金额区间的除外）；
   5. **Step 5**：按顺序判定：手记撞车 → 同图两行相同 → 与另一种截图撞车 → 满 `settings.large_transfer_cents`（默认 200 元）的个人转账（以上均挂起）→ 低置信度（计入并打问号）→ 正常入账；
   6. **Step 6**：`settle_refund()` 为每条退款找回当初的消费，见 4.3。
 - **一张图出错不连累别的**：`InboxProcessor._recognize()` 里每张图各用一个事务，识别或入库出了任何意外都只让这一张留着重试，任务记成 `waiting_retry`。`recover_interrupted_jobs()` 每轮轮询开头都把写着 `processing`、却不在 `_running` 里的任务放回队列，所以不重启也不会一直停在“识别中”。
 - 删除、恢复、合并必须走 `ledger.delete_expense / restore_expense / merge_expense`，不要直接 `UPDATE status`，它们负责维护重复项的挂起与放行。清空回收站走 `ledger.purge_trash()`，只记下 `purged_at`、放掉截图。
 
-### 4.3 退款 (`app/ledger.py`)
+### 4.3 一单里有几类商品与退款 (`app/ledger.py`)
+- **识别**：模型在 `goods` 里逐件列出商品、标价和分类，`ai._parts_by_category()` 合成每类一份的 `ParsedBillItem.parts`，用 `share_out()` 把优惠和运费摊进去。金额由代码算，不让模型算。只有一类，或者标价看不清、差得太多的，`parts` 是空的。
+- **一次付款始终是 `inbox_rows` 里的一行**，金额是整单的；`pipeline.insert_payment()` 入账时才拆成几笔 `expenses`，用 `split_of_id` 串起来。已经记下的用 `split_bill()` 拆，它只在金额对得上时才动手。
+- **凡是拿一笔账和截图上的一行比，都要先想到它可能只是一单的一部分**：整单付了多少用 `payment_cents()`，同一单的几笔用 `payment_of()`，按整单的金额找用 `split_payments()`。
+- 撤销拆开时，拆出来的几笔直接去掉，不进回收站，否则一恢复就和整单算重了。
 - **净额与付款金额**：`amount_cents` 是扣掉退款之后的，求总额只用它；凡是判断“是不是同一笔”，都要比 `paid_cents()`，因为截图上显示的一直是付款金额。接口收发金额统一经过 `amounts_from_body()` 和 `serialize_expense()`，`amount`（实际计入）、`paid`（当初付的）、`refunded`（退掉的）只传要改的那一项就行，其余的会推出来。
 - **`ParsedBillItem.amount_cents` 是当初付的**，`refunded_cents` 是这一行上标着已退的，`net_cents` 才是要计入的。`voided` 为真表示这是标着“已全额退款”的原消费行，区别于退款到账的那一行。
 - **`settle_refund()`** 决定一行退款落到哪笔账上，返回 `(outcome, expense_id)`：整笔退掉的移出总额请人确认；退了一部分的，同一家店、付的比退的多、只有一笔符合，才用 `deduct_refund()` 扣掉；都不是就返回 `refund_unmatched`，不猜。
@@ -341,8 +349,8 @@ jizhang/
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | 公开 | 健康检查及当前由谁识别 (`recognizer`) |
 | `GET` | `/meta` | 助理 | 获取当前登录者信息、成员表、分类表、待核对数量、收件箱排队数量与 AI 接入情况 (`ai`) |
-| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`；`limit` 默认 100、最多 5000；`keyword` 按原样找，`%` 和 `_` 不是通配符），返回列表及匹配的 `active_sum_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前。从回收站里清掉的，怎么查都不列出 |
-| `POST` | `/expenses` | 助理 | 直接新增单笔或批量 (`{"items": [...]}`) 正式支出；支持中文 `category_name`、`user_name`（不存在的成员返回 400）与幂等 `request_id`；返回 `possible_duplicates` 提示当天同额记录 |
+| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`；`limit` 默认 100、最多 5000；`keyword` 按原样找，`%` 和 `_` 不是通配符），返回列表及匹配的 `active_sum_yuan`；一单拆成几笔的，每笔带着 `split_of_id` 和整单付了多少 `order_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前。从回收站里清掉的，怎么查都不列出 |
+| `POST` | `/expenses` | 助理 | 直接新增单笔或批量 (`{"items": [...]}`) 正式支出；支持中文 `category_name`、`user_name`（不存在的成员、不存在或停用的分类返回 400，分类的会列出能选哪些）与幂等 `request_id`；返回 `possible_duplicates` 提示当天同额记录 |
 | `PATCH` | `/expenses/{id}` | 助理 | 修改单笔支出字段；退了一部分的只传 `{"refunded_yuan": 30}`，付款金额不变、计入的自动减少；支持 `save_merchant_rule: true` 同步写入记忆字典。不传 `status` 就不改变是否计入：挂起的仍旧挂起，已删除的返回 409；`{"status": "active"}` 才是同意计入或恢复 |
 | `DELETE` | `/expenses/{id}` | 助理 | 软删除账单 (`status='deleted'`) |
 | `POST` | `/expenses/{id}/restore` | 助理 | 撤销软删除，恢复到删除前的状态 |
@@ -367,8 +375,8 @@ jizhang/
 | :--- | :--- | :--- | :--- |
 | `POST` | `/inbox` | 助理 | 上传图片 (`multipart/form-data` 字段 `files`) 或文本 JSON (`{"text": "..."}`)；传 `sync=1`/`true` 可同步等待解析结果；文本可带 `request_id` 防重提；`recognizer` 为 `none` 时返回 409 |
 | `GET` | `/inbox` | 助理 | 识别记录：交过的每一批，新的在前；`?before=<上一页最后一条的 id>` 往下翻 |
-| `GET` | `/inbox/{job_id}` | 助理 | 这一批认出的每一行：识别出的样子、处理结果 `outcome` / `outcome_text`、对应的账单 `expense`、还能怎么处理 `action`；没配上的退款另带候选账单 `candidates` |
-| `POST` | `/inbox/rows/{row_id}/resolve` | 成员 | 处理一行：`{"action": "record"}` 还是记上，`"correct"` 按重新识别的结果改，`"refund"` 加 `expense_id` 指明退的是哪笔。返回 `{expense, batch}`；这一行已经处理过的返回 409 |
+| `GET` | `/inbox/{job_id}` | 助理 | 这一批认出的每一行：识别出的样子、处理结果 `outcome` / `outcome_text`、对应的账单 `expense`、一单里有哪几类商品 `goods`、拆开后记成了哪几笔 `split_into`、还能怎么处理 `action`；没配上的退款另带候选账单 `candidates` |
+| `POST` | `/inbox/rows/{row_id}/resolve` | 成员 | 处理一行：`{"action": "record"}` 还是记上，`"correct"` 按重新识别的结果改，`"refund"` 加 `expense_id` 指明退的是哪笔，`"split"` 把合在一起记的一单按商品拆开。返回 `{expense, batch}`；这一行已经处理过的返回 409 |
 | `POST` | `/inbox/{job_id}/recheck` | 成员 | 把一张图重新识别一遍：`{"file_index": 0}`。配了模型的识别完才返回，只接了助理的放回队列 |
 | `GET` | `/inbox/recent` | 助理 | 收件箱任务状态：没识别完的全部列出并排在前面，再加上最近 25 条 |
 | `GET` | `/inbox/pending` | 助理 | 供外部助理拉取所有 `pending / waiting_retry / failed` 任务，每条附带识别要求 `instructions`（与服务端模型同一份提示词） |
@@ -396,6 +404,7 @@ jizhang/
 | `GET` / `PUT` | `/preferences` | 管理员 | 判定参数，见 4.12。`PUT` 只传要改的，有一项不对就整个不存 |
 | `GET` | `/flow` | 管理员 | 「运转全景」整张图的数据，`?days=7`、`30` 或 `0`（全部），按记进来的时间算：总数 `total`、各入口 `sources`、各分类 `categories`、每一笔 `bills`、认出却没另记的 `skipped`、收件箱现状、等人确认的 `held`、最近几次记账 `stories`，以及接着问新动静用的 `cursor` |
 | `GET` | `/flow/news` | 管理员 | `?after=<上一次的 cursor>`：之后刚交上来的素材 `arrived`、记完的 `stories`、收件箱现状，和新的 `cursor`。`cursor` 不对返回 400 |
+| `GET` | `/assistant-skill` | 管理员、助理 | 下载给助理用的 Skill：`?format=zip`（默认）或 `md`，`?base=` 是助理连过来用的地址，只留协议、主机和端口，不给就用现在访问的。不含密钥和家里的信息 |
 | `GET` | `/ai` | 管理员 | 主模型和备用模型的配置（密钥只给末 4 位）、配置问题、是否以后台保存的为准 |
 | `PUT` / `DELETE` | `/ai/{slot}` | 管理员 | `slot` 为 `main` 或 `fallback`。`PUT` 保存 `{protocol, base_url, model, api_key}`，立即生效；`DELETE` 不再使用这一个 |
 | `POST` | `/ai/{slot}/test` | 管理员 | 用假账单截图试一遍，返回 `{ok, message, seconds}`，不保存 |
@@ -434,7 +443,7 @@ jizhang/
 8. **留痕守则**：写库一律用 `db.session(actor)`，不能省掉 `actor`，否则操作记录里只会显示“直接改库”。会话里不做耗时的事。一次改动很多笔的接口要能整批撤销：返回 `conn.batch()`，账单以外的改动写进 `log(…, also=[…])`。
 9. **改表结构守则**：改了 `db.py` 里的表，要把 `SCHEMA_VERSION` 加一、在 `ADDED_COLUMNS` 或 `_migrate()` 里写好旧库怎么升，这样升级前才会自动备份。给 `expenses` 加了影响总额或归属的字段，要同时加进 `EXPENSE_TRACKED` 或 `EXPENSE_SNAPSHOT`，否则恢复时会漏掉它。
 10. **不打扰守则**：漏记提示、待核对都只在人打开网页或问起时出现，不推送。漏记提示宁可少提，加新的提示之前先想清楚会不会误报。
-11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`，改动运转全景时补充 `test_flow.py`。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
+11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`，改动运转全景时补充 `test_flow.py`，改动按商品拆开时补充 `test_goods.py`。**助理用得到的接口变了，要一并改 `app/assistant_skill/`**，`test_skill.py` 会核对里面提到的接口。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
    ```bash
    for f in web/*.js; do node --input-type=module --check < "$f" || echo "$f 有语法错误"; done
    .venv/bin/python tests/test_e2e.py
@@ -445,4 +454,6 @@ jizhang/
    .venv/bin/python tests/test_tidy.py
    .venv/bin/python tests/test_import.py
    .venv/bin/python tests/test_flow.py
+   .venv/bin/python tests/test_goods.py
+   .venv/bin/python tests/test_skill.py
    ```

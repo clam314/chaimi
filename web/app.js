@@ -16,7 +16,7 @@ import {
 } from "./core.js";
 import { loadHints } from "./hints.js";
 import { UI_ICONS, getCategoryVisual } from "./icons.js";
-import { ledgerChanged, when, yuan } from "./parts.js";
+import { ledgerChanged, orderNote, when, yuan } from "./parts.js";
 import { openRecord, openRecords } from "./records.js";
 import { cancelPicking, isPicking, syncPicks, togglePick } from "./tidy.js";
 
@@ -764,7 +764,7 @@ function announceFinishedJobs(jobs) {
     if (s.skipped_overlap) skipped.push(`重复 ${s.skipped_overlap}`);
     if (s.skipped_non_expense) skipped.push(`非消费 ${s.skipped_non_expense}`);
     const parts = [];
-    if (s.inserted_count) parts.push(`识别入账 ${s.inserted_count} 笔`);
+    if (s.inserted_count) parts.push(`识别入账 ${s.inserted_count} 笔${s.split_orders ? `（${s.split_orders} 单按商品拆开记）` : ""}`);
     if (s.flagged_review) parts.push(`${s.flagged_review} 笔待核对`);
     if (s.refunds_matched) parts.push(`${s.refunds_matched} 笔有退款`);
     if (s.refunds_unmatched) parts.push(`${s.refunds_unmatched} 笔退款没找到原来那笔`);
@@ -972,7 +972,7 @@ async function loadReviewQueue() {
               <div>
                 ${pill}
                 <div class="review-title">${escapeHtml(title)}</div>
-                <div class="review-meta">${escapeHtml(it.occurred_at.slice(0, 16))} · ${escapeHtml(it.user_name)}</div>
+                <div class="review-meta">${escapeHtml([it.occurred_at.slice(0, 16), it.user_name, orderNote(it)].filter(Boolean).join(" · "))}</div>
               </div>
             </div>
             <span class="review-amt">${formatAmountHtml(it.amount_yuan)}</span>
@@ -983,7 +983,8 @@ async function loadReviewQueue() {
               ? `<div class="dup-target">对照已有记录：${escapeHtml(
                   [target.note, target.merchant].filter(Boolean).join(" · ") || target.category_name
                 )}（${escapeHtml(target.occurred_at.slice(0, 16))} · ${escapeHtml(target.user_name)}${
-                  target.status === "deleted" ? " · 已删除" : ""
+                  orderNote(target) ? ` · ${orderNote(target)}` : ""
+                }${target.status === "deleted" ? " · 已删除" : ""
                 }）</div>`
               : ""
           }
@@ -1135,6 +1136,7 @@ async function loadExpensesList({ append = false, keep = false } = {}) {
                       <span>${escapeHtml(it.user_name)}</span>
                       ${it.merchant && it.note ? `<span>· ${escapeHtml(it.merchant)}</span>` : ""}
                       ${srcTag}
+                      ${orderNote(it) ? `<span class="mini-tag">${orderNote(it)}</span>` : ""}
                       ${refundTag}
                       ${qMark}
                     </div>

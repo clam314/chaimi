@@ -36,6 +36,9 @@ export const yuan = (n) => `¥${Number(n).toLocaleString("zh-CN", { minimumFract
 /** 一笔账叫什么：备注最具体，其次是商户 */
 export const billName = (e) => e.note || e.merchant || e.category_name;
 
+/** 一单里有几类商品、拆成几笔记的，说明这笔出自多少钱的一单。没拆过、或者只剩这一笔的是空的 */
+export const orderNote = (e) => (e.order_yuan && e.order_yuan !== e.paid_yuan ? `拆自 ${yuan(e.order_yuan)}` : "");
+
 /** 账单有变动：记账页会跟着刷新当前这一页、待核对的数字，还有正开着的识别记录 */
 export const ledgerChanged = () => document.dispatchEvent(new Event("ledger-changed"));
 

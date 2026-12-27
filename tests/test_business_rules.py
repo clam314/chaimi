@@ -657,6 +657,70 @@ def test_old_database_is_upgraded_in_place():
             assert c.execute("SELECT COUNT(*) FROM merchant_rules WHERE origin != 'builtin'").fetchone()[0] == 0
 
 
+async def test_disabled_categories_take_no_new_bills():
+    async with env() as e:
+        cats = {c["name"]: c["id"] for c in (await e.req("GET", "/meta"))["categories"]}
+        old = await e.manual(10, at(2, "10:00"), category_name="孝亲人情")
+        other = await e.manual(11, at(2, "11:00"))
+        await e.req("POST", "/merchant-rules", 201, json={"pattern": "某花店", "category_name": "孝亲人情"})
+        rule = (await e.req("GET", "/merchant-rules"))["rules"][0]
+        await e.req("PATCH", f"/categories/{cats['孝亲人情']}", 200, json={"is_active": False})
+
+        wants = {"amount_yuan": 5, "category_id": cats["孝亲人情"]}
+        said = (await e.req("POST", "/expenses", 400, json=wants))["error"]
+        assert "已停用" in said and "日常吃喝" in said and "孝亲人情、" not in said, "要告诉助理有哪些能选"
+        await e.req("POST", "/expenses", 400, json={"amount_yuan": 5, "category_name": "孝亲人情"})
+        assert "日常吃喝" in (await e.req("POST", "/expenses", 400, json={"amount_yuan": 5, "category_name": "没这个"}))["error"]
+        await e.req("PATCH", f"/expenses/{other['id']}", 400, json={"category_id": cats["孝亲人情"]})
+        await e.req("POST", "/expenses/batch", 400, json={"ids": [other["id"]], "category_id": cats["孝亲人情"]})
+        await e.req("POST", "/merchant-rules", 400, json={"pattern": "某礼品店", "category_name": "孝亲人情"})
+        # 旧账和旧规则原样保存不受影响
+        kept = await e.req("PATCH", f"/expenses/{old['id']}", 200, json={"note": "鲜花", "category_id": cats["孝亲人情"]})
+        assert kept["expense"]["category_name"] == "孝亲人情"
+        await e.req("PATCH", f"/merchant-rules/{rule['id']}", 200, json={"pattern": "某鲜花店", "category_id": cats["孝亲人情"]})
+        # 截图识别完才停用的，归到兜底分类
+        await e.images([bill(at(0, "10:00"), 7, "某店", category_name="孝亲人情")])
+        assert (await e.req("GET", "/expenses?limit=1"))["expenses"][0]["category_name"] != "孝亲人情"
+
+
+async def test_row_deleted_then_recorded_again_matches_the_live_bill():
+    async with env() as e:
+        first = await e.images([bill(at(2, "10:00"), 100, "某某店")])
+        eid = (await e.req("GET", "/expenses"))["expenses"][0]["id"]
+        await e.req("DELETE", f"/expenses/{eid}", 200)
+        await e.req("POST", "/storage/cleanup", 200, json={"older_than_days": 0})  # 从回收站里清掉，再重新记上
+        row = (await e.req("GET", f"/inbox/{first['job_id']}"))["job"]["rows"][0]
+        await e.req("POST", f"/inbox/rows/{row['id']}/resolve", 200, json={"action": "record"})
+        assert await e.total() == 100
+        # 又截了一次，这回标着退了 30：要从还留着的那笔里扣，不能对到删掉的那笔上
+        await e.images([bill(at(2, "10:00"), 100, "某某店", refunded_yuan=30)])
+        assert await e.total() == 70
+
+
+async def test_undoing_a_pointed_out_refund_leaves_no_trace():
+    async with env() as e:
+        await e.images([bill(at(3, "10:00"), 60, "某某店")])
+        r = await e.images([bill(at(1, "09:00"), 60, "拼多多", tx_type="refund"), bill(at(1, "09:30"), 60, "淘宝", tx_type="refund")])
+        for q in await e.queue():
+            await e.resolve(q["id"], "confirm")
+        before = (await e.req("GET", "/expenses"))["expenses"]
+        rows = (await e.req("GET", f"/inbox/{r['job_id']}"))["job"]["rows"]
+        row = next(x for x in rows if x["action"] == "refund")
+        done = await e.req("POST", f"/inbox/rows/{row['id']}/resolve", 200, json={"action": "refund", "expense_id": before[0]["id"]})
+        assert await e.total() == 0
+        await e.req("POST", f"/activity/{done['batch']}/undo", 200)
+        after = (await e.req("GET", "/expenses"))["expenses"]
+        kinds = [(b["status"], b["review_kind"], b["needs_review"]) for b in after]
+        assert kinds == [(b["status"], b["review_kind"], b["needs_review"]) for b in before], "撤销后不能还带着退款的标记"
+
+
+async def test_hint_month_must_be_a_month():
+    async with env() as e:
+        for bad in ("2026", "2026-13", "2026-1", "上个月", "2026-11-01"):
+            await e.req("POST", "/hints/bills", 400, json={"label": "电费", "month": bad})
+        await e.req("POST", "/hints/bills", 200, json={"label": "电费", "month": "2026-11"})
+
+
 def run_tests(namespace: dict[str, Any]) -> None:
     tests = [(n, f) for n, f in namespace.items() if n.startswith("test_") and callable(f)]
     for name, fn in tests:

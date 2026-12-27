@@ -557,8 +557,9 @@ function renderAi() {
       card(
         "AI 助理",
         "语音音箱、聊天机器人用密钥连进来，只能记账、查账、核对和识别截图",
-        keyRows("assistant") || `<p class="hint-text">还没有接助理</p>`,
-        button("接入助理", "new-key", "assistant")
+        `${keyRows("assistant") || `<p class="hint-text">还没有接助理</p>`}
+         <p class="hint-text card-note">Skill 是写给助理看的说明书，教它怎么记账、查账和每晚核对。升级柴米以后，重新下载一份给它。</p>`,
+        `<div class="btn-row">${button("下载 Skill", "get-skill")}${button("接入助理", "new-key", "assistant")}</div>`
       )
     ),
     card(
@@ -577,7 +578,9 @@ async function openJobDetail(jobId) {
   const rowLine = (r) => {
     const isPlus = r.tx_type === "income" || (r.tx_type === "refund" && r.refunded_yuan < r.amount_yuan);
     const time = r.occurred_at.slice(5, r.has_clock ? 16 : 10);
-    const outcome = r.expense && r.expense.status !== "deleted"
+    const outcome = r.split_into.length
+      ? `按商品拆成 ${r.split_into.map((b) => `${b.category_name} ${yuan(b.amount_yuan)}${b.status === "deleted" ? "（已删）" : ""}`).join("、")}`
+      : r.expense && r.expense.status !== "deleted"
       ? `${r.outcome_text}（${r.expense.category_name}${r.expense.needs_review ? " · 待核对" : ""}）`
       : r.outcome_text;
     return `
@@ -733,6 +736,58 @@ const keyRows = (scope) =>
     })
     .join("");
 
+/** 助理连过来用的地址，会写进 Skill 里。这台电脑能打开的地址，助理不一定连得上 */
+const skillFields = () => `
+  <div class="field-group">
+    <label for="skill-base">助理用哪个地址连过来</label>
+    <input id="skill-base" type="text" inputmode="url" value="${escapeHtml(location.origin)}" autocomplete="off" spellcheck="false" required />
+    <p id="skill-base-hint" class="hint-text"></p>
+  </div>
+  <div class="field-group">
+    <label for="skill-format">Skill 的格式</label>
+    <select id="skill-format">
+      <option value="zip">Skill 包（.zip），助理支持导入 Skill 的选这个</option>
+      <option value="md">一个文件（.md），贴进助理的说明或知识库</option>
+    </select>
+  </div>`;
+
+function watchSkillAddress() {
+  const show = () => {
+    $("skill-base-hint").textContent = addressHint($("skill-base").value.trim());
+  };
+  $("skill-base").oninput = show;
+  show();
+}
+
+const isWebAddress = (text) => /^https?:\/\/[^\s/]/i.test(text) && origin(text) !== "";
+
+function addressHint(text) {
+  if (!isWebAddress(text)) return "";
+  const url = new URL(text);
+  const host = url.hostname;
+  if (/^(localhost|127\..*|\[::1\])$/.test(host)) return "这个地址只有运行柴米的这台电脑自己连得上，请换成助理能访问到的";
+  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) || !host.includes(".") || host.endsWith(".local"))
+    return "这是家里的内网地址。助理要是在云端运行（多数聊天助理都是），得换成外网能访问的";
+  return url.protocol === "http:" ? "http 不加密，密钥会明文经过网络，外网使用请换成 https 的地址" : "";
+}
+
+/** 先把表单里选的记下来，弹窗换掉以后还能下载 */
+const skillDownload = () => {
+  const [base, format] = [$("skill-base").value.trim(), $("skill-format").value];
+  if (!isWebAddress(base)) throw new Error("地址要写全，像 https://jz.example.com 或 http://192.168.1.10:8000 这样");
+  const type = format === "md" ? "text/markdown" : "application/zip";
+  return () => saveFile(`/api/v1/assistant-skill?${new URLSearchParams({ base, format })}`, `chaimi-skill.${format}`, type);
+};
+
+function openSkillForm() {
+  const body = `<p class="sheet-text">里面没有密钥，密钥要另外给助理。</p>${skillFields()}`;
+  openForm({ title: "下载 Skill", body, submit: "下载" }, async () => {
+    await skillDownload()();
+    closeModal();
+  });
+  watchSkillAddress();
+}
+
 function openKeyForm(scope) {
   const forAssistant = scope === "assistant";
   const body = `
@@ -745,15 +800,17 @@ function openKeyForm(scope) {
         ? `<div class="field-group">
              <label for="key-owner">没说是谁花的，记给</label>
              <select id="key-owner">${memberOptions(state.actor.user_id)}</select>
-           </div>`
+           </div>
+           ${skillFields()}`
         : ""
     }`;
   openForm({ title: forAssistant ? "接入 AI 助理" : "让别的设备定时取备份", body, submit: "生成密钥" }, async () => {
+    const download = forAssistant && skillDownload();
     const { key } = await post("/keys", { scope, name: $("key-name").value, user_id: $("key-owner")?.value });
     const address = `${location.origin}/api/v1`;
     const command = `curl -fOJ -H "Authorization: Bearer ${key}" ${address}/admin/backup`;
     const [text, usage, label] = forAssistant
-      ? [key, `把密钥、服务地址 ${escapeHtml(address)} 和项目里的 ASSISTANT_SKILL.md 一起交给助理。`, "复制密钥"]
+      ? [key, "再下载 Skill，两样一起交给助理：Skill 教它怎么用，密钥让它连得上。", "复制密钥"]
       : [command, "在那台设备上每天定时运行这条命令，密钥已经写在里面；文件存到运行时所在的文件夹，名字带日期。", "复制命令"];
     openModal(
       `
@@ -762,13 +819,16 @@ function openKeyForm(scope) {
       <div class="copy-box">${escapeHtml(text)}</div>
       <div class="btn-row">
         <button type="button" id="key-copy-btn" class="btn-primary grow">${label}</button>
+        ${download ? `<button type="button" id="key-skill-btn" class="btn-outline">下载 Skill</button>` : ""}
         ${button("已保存，关闭", "close", "", "btn-outline")}
       </div>`,
       { sticky: true }
     );
     $("key-copy-btn").onclick = copier(text, "已复制");
+    if (download) $("key-skill-btn").onclick = guarded(download);
     await refresh();
   });
+  if (forAssistant) watchSkillAddress();
 }
 
 /* ================= 备份与恢复 ================= */
@@ -1371,6 +1431,7 @@ const ACTIONS = {
       await refresh();
     }
   },
+  "get-skill": openSkillForm,
   async "revoke-key"(id) {
     const key = state.keys.find((k) => k.id === Number(id));
     if (!window.confirm(`停用「${key.name}」的密钥？它会立刻连不上，已经记的账不受影响。`)) return;

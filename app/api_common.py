@@ -74,18 +74,20 @@ def yuan(cents: int | None) -> float:
     return round((cents or 0) / 100.0, 2)
 
 
-def resolve_category_id(conn: Any, category_id: Any = None, category_name: Any = None) -> int:
+def resolve_category_id(conn: Any, category_id: Any = None, category_name: Any = None, keep: int | None = None) -> int:
+    """
+    停用的分类不能再往里记：助理手里的分类表可能是旧的，网页也可能好几天没刷新。
+    keep：账单现在的分类。修改旧账时原样传回来，停用了也照旧。
+    """
+    found = None
     if category_id is not None and str(category_id).strip() != "":
-        row = conn.execute(
-            "SELECT id FROM categories WHERE id = ?", (as_int(category_id, "category_id"),)
-        ).fetchone()
-        if row:
-            return row["id"]
-    if category_name:
+        found = conn.execute("SELECT * FROM categories WHERE id = ?", (as_int(category_id, "category_id"),)).fetchone()
+    if not found and category_name:
         cname = str(category_name).strip()
-        row = conn.execute("SELECT id FROM categories WHERE name = ?", (cname,)).fetchone()
-        if row:
-            return row["id"]
+        found = conn.execute("SELECT * FROM categories WHERE name = ?", (cname,)).fetchone()
+    if found and (found["is_active"] or found["id"] == keep):
+        return found["id"]
+    if category_name:
         # Fuzzy contains fallback for voice input (e.g. "吃喝" -> "日常吃喝", "交通" -> "车与交通")
         row = conn.execute(
             """
@@ -96,7 +98,12 @@ def resolve_category_id(conn: Any, category_id: Any = None, category_name: Any =
         ).fetchone()
         if row:
             return row["id"]
-    raise HTTPException(status_code=400, detail=f"找不到对应分类: {category_name or category_id}")
+    names = "、".join(
+        r["name"] for r in conn.execute("SELECT name FROM categories WHERE is_active = 1 ORDER BY sort_order, id")
+    )
+    if found:
+        raise HTTPException(status_code=400, detail=f"分类「{found['name']}」已停用，可选：{names}")
+    raise HTTPException(status_code=400, detail=f"找不到分类「{category_name or category_id or ''}」，可选：{names}")
 
 
 def resolve_user_id(conn: Any, default_user_id: int, user_id: Any = None, user_name: Any = None) -> int:
@@ -133,6 +140,9 @@ def serialize_expense(row: Any) -> dict[str, Any]:
         "refunded_cents": d["refunded_cents"],
         "refunded_yuan": yuan(d["refunded_cents"]),
         "paid_yuan": yuan(paid_cents(d)),
+        # 一单里有几类商品、拆成几笔记的：split_of_id 相同的是同一单，order_yuan 是整单付了多少。没拆过的两项都是空的
+        "split_of_id": d["split_of_id"],
+        "order_yuan": yuan(d["order_cents"]) if d.get("order_cents") else None,
         "occurred_at": d["occurred_at"],
         "category_id": d["category_id"],
         "category_name": d.get("category_name", ""),
