@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 
 from app.config import AIModel, Settings
-
+from app.db import now_cst_str
 
 logger = logging.getLogger("jizhang.ai")
 
@@ -37,6 +37,16 @@ class ParsedBillItem:
     confidence: str  # high | low
     low_confidence_reason: str = ""
     has_clock: bool = True  # 原图/原文是否真的写了具体时分；False 时 occurred_at 的时分只是占位
+    refunded_cents: int = 0  # 这一行上标着已经退了多少，amount_cents 仍是当初付的
+
+    @property
+    def net_cents(self) -> int:
+        return self.amount_cents - self.refunded_cents
+
+    @property
+    def voided(self) -> bool:
+        """是标着“已全额退款”的原消费行。区别于退款到账的那一行，那行的 refunded_cents 是 0。"""
+        return self.tx_type == "refund" and self.refunded_cents == self.amount_cents
 
 
 def describe_ai_error(exc: Exception) -> str:
@@ -45,7 +55,7 @@ def describe_ai_error(exc: Exception) -> str:
         return "请求超时"
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
-        hint = {400: "请求被拒绝（检查模型名与密钥）", 401: "密钥无效或没填", 403: "密钥无权限或地区受限", 404: "模型不存在或已下线", 429: "额度用尽或请求过快"}
+        hint = {400: "请求被拒绝（检查模型名、密钥，以及模型能不能看图）", 401: "密钥无效或没填", 403: "密钥无权限或地区受限", 404: "模型不存在或已下线", 429: "额度用尽或请求过快"}
         return f"HTTP {code} {hint.get(code, '服务异常' if code >= 500 else '')}".strip()
     if isinstance(exc, httpx.HTTPError):
         return f"网络连接失败 ({type(exc).__name__})"
@@ -75,14 +85,14 @@ def _rows(reply: Any, key: str) -> list[Any]:
 def build_extraction_prompt(
     reference_time: str,
     categories: list[dict[str, Any]],
-    couple_aliases: list[str],
+    family_aliases: list[str],
     extra_user_text: str = "",
     has_image: bool = False,
 ) -> str:
     cat_lines = "\n".join(
         f"- {c['name']}：{c.get('ai_hint') or ''}" for c in categories
     )
-    alias_str = "、".join(couple_aliases) if couple_aliases else "无"
+    alias_str = "、".join(family_aliases) or "无"
     text = extra_user_text.strip()
     if text and has_image:
         note_section = f"\n用户对图片的补充说明（只用来辅助判断分类和备注，不要当成独立交易输出）：\n{text}\n"
@@ -105,7 +115,9 @@ def build_extraction_prompt(
    - `has_clock_time`：图上或文字里明确写了几点几分才为 true；只有日期、或完全没写时间一律为 false。
 2. 交易类型 (tx_type) 判定：
    - 普通商品/服务付款 -> `"expense"`
-   - 退款到账、或原消费行标注了“已全额退款” -> `"refund"`（部分退款的原消费行仍算 `"expense"`）
+   - 退款到账的那一行 -> `"refund"`，`refunded_yuan` 填 0
+   - 原消费行标注了“已全额退款” -> `"refund"`，`refunded_yuan` 填和 `amount_yuan` 一样的数，`raw_excerpt` 里保留“已全额退款”这几个字
+   - 原消费行标注了只退一部分（如“已退款(¥30.00)”） -> 仍算 `"expense"`，`amount_yuan` 照填当初付的金额，不要自己减，退掉的 30 填在 `refunded_yuan`
    - 收款、带 `+` 号入账、红包退回 -> `"income"`
    - 零钱提现、充值、信用卡还款、花呗还款、理财转入转出 -> `"repayment"`
    - 微信/支付宝好友转账、发红包、或向家庭内部成员({alias_str})转钱 -> `"transfer"`
@@ -123,6 +135,7 @@ def build_extraction_prompt(
       "occurred_at": "YYYY-MM-DD HH:MM:SS",
       "has_clock_time": true,
       "amount_yuan": 38.50,
+      "refunded_yuan": 0,
       "tx_type": "expense",
       "merchant": "商户或收款方名称",
       "note": "具体物品或简短用途",
@@ -146,6 +159,7 @@ EXTRACT_RESPONSE_SCHEMA: dict[str, Any] = {
                     "occurred_at": {"type": "STRING"},
                     "has_clock_time": {"type": "BOOLEAN"},
                     "amount_yuan": {"type": "NUMBER"},
+                    "refunded_yuan": {"type": "NUMBER"},
                     "tx_type": {
                         "type": "STRING",
                         "enum": ["expense", "refund", "income", "transfer", "repayment"],
@@ -198,18 +212,21 @@ def _normalize_occurred_at(raw: Any, reference_time: str) -> tuple[str, bool]:
     return reference_time, False
 
 
+def _cents(yuan: Any) -> int:
+    """看不懂的当作 0。"""
+    try:
+        return round(abs(float(yuan)) * 100)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def normalize_parsed_items(
     raw_items: list[Any], reference_time: str, valid_categories: set[str], default_cat: str
 ) -> list[ParsedBillItem]:
     """把模型（或外部助理）返回的 JSON 规范成 ParsedBillItem；单条不合法则跳过该条。"""
     result: list[ParsedBillItem] = []
     for it in raw_items:
-        if not isinstance(it, dict):
-            continue
-        try:
-            amt_cents = int(round(abs(float(it.get("amount_yuan", 0))) * 100))
-        except (TypeError, ValueError, OverflowError):
-            continue
+        amt_cents = _cents(it.get("amount_yuan")) if isinstance(it, dict) else 0
         if amt_cents <= 0:
             continue
 
@@ -220,6 +237,10 @@ def normalize_parsed_items(
         tx_type = str(it.get("tx_type") or "expense").strip().lower()
         if tx_type not in {"expense", "refund", "income", "transfer", "repayment"}:
             tx_type = "expense"
+        # 有的模型会把退款到账的那行也填上 refunded_yuan，所以本来就是 refund 的只认“全额退款”这几个字
+        refunded = _cents(it.get("refunded_yuan")) if tx_type in ("expense", "transfer") else 0
+        if refunded >= amt_cents or "全额退款" in f"{it.get('raw_excerpt')}{it.get('note')}":
+            tx_type, refunded = "refund", amt_cents
 
         conf = str(it.get("confidence") or "high").strip().lower()
         if conf not in {"high", "low"}:
@@ -243,6 +264,7 @@ def normalize_parsed_items(
                 confidence=conf,
                 low_confidence_reason=reason,
                 has_clock=has_clock,
+                refunded_cents=refunded,
             )
         )
     return result
@@ -313,18 +335,65 @@ async def _call_openai_compatible(
 
 
 async def _call_model(
-    model: AIModel, timeout: float, prompt: str, images: list[tuple[bytes, str]], schema: dict[str, Any]
+    model: AIModel,
+    timeout: float,
+    prompt: str,
+    images: list[tuple[bytes, str]],
+    schema: dict[str, Any],
+    retry: bool = True,
 ) -> Any:
     """调用一个模型，瞬时故障重试一次。"""
     call = _call_gemini if model.protocol == "gemini" else _call_openai_compatible
-    for attempt in range(2):
+    for last in (not retry, True):
         try:
             return await call(model, timeout, prompt, images, schema)
         except Exception as exc:
             # 4xx（密钥/模型名/额度）立刻重试也不会好，直接换下一个模型
-            if attempt or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500):
+            if last or (isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500):
                 raise
             await asyncio.sleep(1.2)
+
+
+# 测试连接用的假账单截图：一行“测试超市 -12.34”
+_TEST_IMAGE = Path(__file__).with_name("ai_test.png")
+_TEST_AMOUNT_CENTS = 1234
+
+
+def _provider_message(exc: Exception, api_key: str) -> str:
+    """服务商自己给的说明，如“未开通该模型”，比状态码更能看出问题在哪。只在测试时给管理员看，先抹掉密钥。"""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return ""
+    try:
+        body = exc.response.json()
+    except ValueError:
+        return ""
+    body = body[0] if isinstance(body, list) and body else body
+    error = body.get("error") or body if isinstance(body, dict) else body
+    text = error.get("message") if isinstance(error, dict) else error
+    if not isinstance(text, str):
+        return ""
+    return (text.replace(api_key, "***") if api_key else text).strip()[:200]
+
+
+async def check_model(model: AIModel, timeout: float) -> tuple[bool, str]:
+    """
+    用一张自带的假账单截图完整走一遍识别，返回 (是否可用, 说明)。
+    光能连上不算数：地址、密钥、模型名都对，而且真的看得懂截图，才算通过。不会用到家里的任何数据。
+    """
+    now, category = now_cst_str(), "日常吃喝"
+    prompt = build_extraction_prompt(now, [{"name": category}], [], has_image=True)
+    images = [(_TEST_IMAGE.read_bytes(), "image/png")]
+    try:
+        reply = await _call_model(model, timeout, prompt, images, EXTRACT_RESPONSE_SCHEMA, retry=False)
+        items = normalize_parsed_items(_rows(reply, "items"), now, {category}, category)
+    except httpx.HTTPError as exc:
+        detail = _provider_message(exc, model.api_key)
+        return False, describe_ai_error(exc) + (f"。对方的说明：{detail}" if detail else "")
+    except Exception:
+        return False, "连上了，但返回的内容不对。请检查服务地址和接口格式，或者换一个模型"
+    if all(i.amount_cents != _TEST_AMOUNT_CENTS for i in items):
+        return False, "连上了，但没认出测试截图里的金额。这个模型可能不能看图，请换一个支持图片的"
+    return True, "能连上，也看得懂账单截图"
 
 
 async def _ask_models(
@@ -349,6 +418,7 @@ async def parse_with_ai(
     settings: Settings,
     reference_time: str,
     categories: list[dict[str, Any]],
+    family_aliases: list[str],
     image_file: tuple[Path, str] | None = None,
     raw_text: str = "",
 ) -> tuple[list[ParsedBillItem], str]:
@@ -364,7 +434,7 @@ async def parse_with_ai(
     prompt = build_extraction_prompt(
         reference_time=reference_time,
         categories=categories,
-        couple_aliases=settings.couple_aliases,
+        family_aliases=family_aliases,
         extra_user_text=raw_text,
         has_image=bool(images),
     )

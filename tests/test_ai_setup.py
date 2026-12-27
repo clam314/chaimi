@@ -56,8 +56,10 @@ def test_old_env_names_still_work():
     new, _ = load(GEMINI_API_KEY="g", AI_BASE_URL="https://a.example/v1", AI_MODEL="m1", AI_API_KEY="k1")
     assert [m.model for m in new] == ["m1"], "填了新变量就整组按新变量"
     with patch.dict(os.environ, {"MUSE_API_TOKEN": "old-token"}, clear=True):
+        assert Settings().usable_assistant_token == "old-token"
+    with patch.dict(os.environ, {"ASSISTANT_API_TOKEN": "jz_muse_secret_change_me"}, clear=True):
         s = Settings()
-        assert s.assistant_api_token == "old-token" and s.assistant_enabled and s.recognizer == "assistant"
+        assert s.usable_assistant_token == "" and "示例值" in s.config_warnings()[0], "公开过的示例密钥等于没填"
 
 
 def test_wrong_config_is_reported_not_guessed():
@@ -154,6 +156,7 @@ async def test_wrong_shape_switches_to_next_model():
 async def test_without_model_assistant_recognizes_everything():
     async with env() as e:
         e.cfg.ai_models, e.cfg.assistant_name = [], "小管家"
+        e.restart()
         r = await e.req("POST", "/inbox", 202, json={"text": "早餐 15"})
         assert "小管家" in r["message"]
         assert await e.processor.retry_pending_jobs_once(ignore_backoff=True) == 0
@@ -186,6 +189,7 @@ async def test_adding_a_model_later_picks_up_waiting_jobs():
 async def test_without_any_ai_manual_bookkeeping_still_works():
     async with env() as e:
         e.cfg.ai_models, e.cfg.assistant_api_token = [], ""
+        e.restart()
         assert (await e.req("GET", "/meta"))["ai"]["recognizer"] == "none"
         for kw in ({"json": {"text": "早餐 15"}}, {"files": [("files", ("a.jpg", b"img", "image/jpeg"))]}):
             r = await e.req("POST", "/inbox", 409, **kw)
@@ -204,6 +208,7 @@ async def test_replacing_the_assistant_keeps_history_and_revokes_old_token():
         first = await e.req("POST", "/expenses", 201, headers=e.assistant, json=ok)
         assert first["expense"]["source"] == "assistant"
         e.cfg.assistant_api_token, e.cfg.assistant_name = "another_tok", "新助理"
+        e.restart()
         await e.req("GET", "/meta", 401, headers=e.assistant)
         new = {"Authorization": "Bearer another_tok"}
         assert (await e.req("GET", "/meta", 200, headers=new))["ai"]["assistant"] == {"enabled": True, "name": "新助理"}

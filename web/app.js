@@ -1,15 +1,30 @@
+import { openInviteLink, renderAccountCards, showStartupTips } from "./account.js";
+import { openBill, openImage } from "./bill.js";
 import { prepareImageFile } from "./compress.js";
+import {
+  $,
+  AuthError,
+  api,
+  closeModal,
+  escapeHtml,
+  guarded,
+  openModal,
+  retireLegacyToken,
+  saveFile,
+  showToast,
+  state,
+  todayStr,
+} from "./core.js";
+import { loadHints, renderMutedHints } from "./hints.js";
 import { UI_ICONS, getCategoryVisual } from "./icons.js";
+import { describeAi, ledgerChanged, yuan } from "./parts.js";
+import { openRecord, openRecords } from "./records.js";
+import { isPicking, openMergeCategory, syncPicks, togglePick } from "./tidy.js";
 
-const TOKEN_KEY = "jz_auth_token";
 const LAST_CAT_KEY = "jz_last_cat_id";
 
-const state = {
-  token: localStorage.getItem(TOKEN_KEY) || "",
-  actor: null,
-  users: [],
-  categories: [],
-  ai: null, // 谁来识别截图和一句话：见 /meta 的 ai.recognizer
+// 记账、流水、统计、设置这几页自己用的状态
+Object.assign(state, {
   selectedCatId: Number(localStorage.getItem(LAST_CAT_KEY)) || null,
   calcExpr: "",
   reviewOpen: false,
@@ -19,25 +34,7 @@ const state = {
   availableMonths: [],
   pollTimer: null,
   watchedJobs: new Set(), // 本机刚提交、等待播报识别结果的收件箱任务
-};
-
-const $ = (id) => document.getElementById(id);
-
-function escapeHtml(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function todayStr() {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
+});
 
 function formatDayLabel(dayStr) {
   const curYear = todayStr().slice(0, 4);
@@ -55,136 +52,8 @@ function formatAmountHtml(yuan, prefix = "", decClass = "amt-dec") {
   return `${prefix}¥${intPart}<span class="${decClass}">.${decPart}</span>`;
 }
 
-function showToast(msg, actionText = "", onAction = null, duration = 3200) {
-  const box = $("toast-container");
-  const el = document.createElement("div");
-  el.className = "toast";
-  const span = document.createElement("span");
-  span.textContent = msg;
-  el.appendChild(span);
-  if (actionText && onAction) {
-    const btn = document.createElement("button");
-    btn.className = "toast-action";
-    btn.textContent = actionText;
-    btn.onclick = () => {
-      el.remove();
-      onAction();
-    };
-    el.appendChild(btn);
-  }
-  box.appendChild(el);
-  setTimeout(() => el.remove(), duration);
-}
-
-/** 给按钮事件统一兜底：任何接口失败都要让人看到原因，而不是点了没反应。 */
-function guarded(fn) {
-  return async (...args) => {
-    try {
-      return await fn(...args);
-    } catch (err) {
-      showToast(err.message || "操作失败，请重试");
-    }
-  };
-}
-
 function newRequestId(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
-class AuthError extends Error {}
-
-async function api(path, options = {}) {
-  const headers = { ...(options.headers || {}) };
-  if (state.token) {
-    headers["Authorization"] = `Bearer ${state.token}`;
-  }
-  if (options.json !== undefined) {
-    headers["Content-Type"] = "application/json";
-    options.body = JSON.stringify(options.json);
-    delete options.json;
-  }
-  let resp;
-  try {
-    resp = await fetch(path, { ...options, headers });
-  } catch {
-    throw new Error("网络不通，请稍后重试");
-  }
-  if (resp.status === 401) {
-    state.token = "";
-    localStorage.removeItem(TOKEN_KEY);
-    showPairScreen();
-    throw new AuthError("请先输入家庭配对码");
-  }
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data.error || `请求失败 (${resp.status})`);
-  }
-  return data;
-}
-
-/* ================= 首次配对登录 ================= */
-
-async function showPairScreen() {
-  // 从设置页主动“切换身份”时仍持有凭证，允许反悔返回
-  const cancelBtn = $("pair-cancel-btn");
-  cancelBtn.classList.toggle("hidden", !state.token);
-  cancelBtn.onclick = () => {
-    $("pair-screen").classList.add("hidden");
-    $("app-shell").classList.remove("hidden");
-  };
-  $("app-shell").classList.add("hidden");
-  $("pair-screen").classList.remove("hidden");
-  const res = await fetch("/api/v1/auth/members").then((r) => r.json()).catch(() => ({ members: [] }));
-  const members = res.members || [];
-  let chosen = state.actor?.user_name || members[0]?.name || "";
-  const container = $("pair-members");
-
-  const renderChoices = () => {
-    container.innerHTML = members
-      .map(
-        (m) =>
-          `<button type="button" class="member-choice-btn ${m.name === chosen ? "selected" : ""}" data-name="${escapeHtml(m.name)}">${escapeHtml(m.name)}</button>`
-      )
-      .join("");
-    container.querySelectorAll(".member-choice-btn").forEach((btn) => {
-      btn.onclick = () => {
-        chosen = btn.dataset.name;
-        renderChoices();
-      };
-    });
-  };
-  renderChoices();
-
-  const submitPair = async () => {
-    $("pair-error").textContent = "";
-    const code = $("pair-code-input")
-      .value.trim()
-      .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
-    if (!chosen || !code) {
-      $("pair-error").textContent = "请选择成员并输入家庭口令";
-      return;
-    }
-    try {
-      const data = await api("/api/v1/auth/pair", {
-        method: "POST",
-        json: { pair_code: code, user_name: chosen, device_label: navigator.userAgent },
-      });
-      state.token = data.token;
-      localStorage.setItem(TOKEN_KEY, data.token);
-      $("pair-code-input").value = "";
-      await bootApp();
-    } catch (err) {
-      $("pair-error").textContent = err.message;
-    }
-  };
-
-  $("pair-submit-btn").onclick = submitPair;
-  $("pair-code-input").onkeydown = (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      submitPair();
-    }
-  };
 }
 
 /* ================= 主界面初始化 ================= */
@@ -232,25 +101,47 @@ function updateBadgeCount(cnt) {
 }
 
 async function bootApp() {
-  if (!state.token) return showPairScreen();
+  if (await openInviteLink()) return;
   try {
     await refreshMeta();
   } catch (err) {
-    // 地铁里断网不等于退出登录：保留凭证，等网络恢复后重试
+    // 地铁里断网不等于退出登录：等网络恢复后重试。真的没登录时，登录页已经显示出来了
     if (!(err instanceof AuthError)) {
       showToast(err.message, "重试", bootApp, 24 * 3600 * 1000);
     }
     return;
   }
-  $("pair-screen").classList.add("hidden");
+  $("auth-screen").classList.add("hidden");
   $("app-shell").classList.remove("hidden");
+  retireLegacyToken();
   resetManualDate();
   renderRecordCategories();
   populateFilterSelects();
+  showStartupTips();
+  // 管理后台里点“去核对”过来的，直接打开流水
+  if (new URLSearchParams(location.search).get("tab") === "list") {
+    history.replaceState(null, "", "/");
+    await switchTab("tab-list");
+  }
 }
 
-/* 记账日期：WebApp 常驻后台几天不重载，日期必须在回到前台时跟着翻到今天，否则会悄悄记到旧日期 */
+// 弹窗里改了账单、撤销了操作、整理了一批：现在这一页和待核对的数字都要跟着变
+document.addEventListener(
+  "ledger-changed",
+  guarded(async () => {
+    await refreshMeta();
+    populateFilterSelects();
+    await switchTab(document.querySelector(".tab-page.active").id);
+  })
+);
+
+/*
+ * 记账日期：WebApp 常驻后台几天不重载，回到前台时要翻回今天，否则会悄悄记到旧日期。
+ * 同一天里隔了半小时以上再打开，也多半是来记新的一笔了，不再停在上次补记的那天。
+ */
+const BACKDATE_KEEP_MS = 30 * 60000;
 let manualDateSetOn = "";
+let manualDateUsedAt = 0;
 function resetManualDate() {
   manualDateSetOn = todayStr();
   $("manual-date-input").value = manualDateSetOn;
@@ -258,7 +149,18 @@ function resetManualDate() {
   markBackdated();
 }
 
+/** 从漏记提示过来：日期、分类、备注先填好，只差金额 */
+async function recordMissed({ date, category_id: categoryId, note = "" }) {
+  resetManualDate();
+  $("manual-date-input").value = date;
+  markBackdated();
+  $("manual-note-input").value = note;
+  if (categoryId) state.selectedCatId = categoryId;
+  await switchTab("tab-record");
+}
+
 function markBackdated() {
+  manualDateUsedAt = Date.now();
   const val = $("manual-date-input").value;
   const isBack = Boolean(val) && val !== todayStr();
   $("date-capsule-wrap")?.classList.toggle("backdated", isBack);
@@ -269,9 +171,8 @@ function markBackdated() {
 
 $("manual-date-input").addEventListener("change", markBackdated);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible" && manualDateSetOn && manualDateSetOn !== todayStr()) {
-    resetManualDate();
-  }
+  if (document.visibilityState !== "visible" || !manualDateSetOn) return;
+  if (manualDateSetOn !== todayStr() || Date.now() - manualDateUsedAt > BACKDATE_KEEP_MS) resetManualDate();
 });
 
 /* ================= Tab 切换 ================= */
@@ -493,6 +394,7 @@ async function submitManualExpense() {
       },
     });
     lastFailedSubmit = null;
+    manualDateUsedAt = Date.now(); // 一连补记好几笔时，日期不要半路跳回今天
     state.calcExpr = "";
     $("manual-note-input").value = "";
     updateCalcDisplay();
@@ -559,7 +461,7 @@ $("quick-text-form").addEventListener("submit", async (e) => {
     showToast(res.message || "已收进收件箱，后台识别归类中");
     watchInboxJob(res.job_id);
   } catch (err) {
-    lastFailedText = { text, requestId };
+    lastFailedText = { text: txt, requestId };
     $("quick-text-input").value = txt;
     showToast(err.message);
   }
@@ -577,8 +479,9 @@ function watchInboxJob(jobId) {
       announceFinishedJobs(jobs);
       await refreshMeta();
       if (document.querySelector("#tab-list.active")) await refreshListTab();
-    } catch {
-      /* ignore transient poll error */
+    } catch (err) {
+      if (err instanceof AuthError) return;
+      /* 其他多半是网络抖动，下一轮再查 */
     }
     // 多张截图逐张识别可能要一两分钟，先密后疏地查
     if (state.watchedJobs.size && checks < 40) {
@@ -604,46 +507,58 @@ function announceFinishedJobs(jobs) {
     const parts = [];
     if (s.inserted_count) parts.push(`识别入账 ${s.inserted_count} 笔`);
     if (s.flagged_review) parts.push(`${s.flagged_review} 笔待核对`);
-    if (s.refunds_matched) parts.push(`${s.refunds_matched} 笔疑似已退款`);
+    if (s.refunds_matched) parts.push(`${s.refunds_matched} 笔有退款`);
+    if (s.refunds_unmatched) parts.push(`${s.refunds_unmatched} 笔退款没找到原来那笔`);
     if (skipped.length) parts.push(`跳过${skipped.join("、")}`);
     showToast(
       parts.length ? parts.join("，") : "未识别到有效账单，可换张清晰的图或手动记一笔",
-      s.inserted_count || s.refunds_matched ? "查看" : "",
-      () => switchTab("tab-list"),
-      6000
+      "查看",
+      guarded(async () => {
+        await switchTab("tab-list");
+        await openRecord(job.id);
+      }),
+      8000
     );
   }
 }
 
 async function refreshListTab() {
-  await Promise.all([loadInboxStatus(), loadReviewQueue(), loadExpensesList()]);
+  await Promise.all([
+    loadMonthFilterOptions(),
+    loadHints(recordMissed),
+    loadInboxStatus(),
+    loadReviewQueue(),
+    loadExpensesList({ keep: true }),
+  ]);
 }
 
 /* ================= Tab 2: 流水与核对 ================= */
 
-function populateFilterSelects() {
-  const userSel = $("filter-user");
-  userSel.innerHTML =
-    `<option value="">全部成员</option>` +
-    state.users.map((u) => `<option value="${u.id}">${escapeHtml(u.name)}</option>`).join("");
+/** 换掉下拉框里的选项，原来选着的还在就继续选着 */
+function setOptions(select, html) {
+  const chosen = select.value;
+  select.innerHTML = html;
+  if (chosen) select.value = chosen;
+  if (select.selectedIndex < 0) select.selectedIndex = 0;
+}
 
-  const catSel = $("filter-category");
-  catSel.innerHTML =
-    `<option value="">全部分类</option>` +
-    state.categories.map((c) => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join("");
+function populateFilterSelects() {
+  const options = (all, items) =>
+    `<option value="">${all}</option>` + items.map((x) => `<option value="${x.id}">${escapeHtml(x.name)}</option>`).join("");
+  setOptions($("filter-user"), options("全部成员", state.users));
+  setOptions($("filter-category"), options("全部分类", state.categories));
 }
 
 async function loadMonthFilterOptions() {
   const stats = await api("/api/v1/stats/monthly");
   state.availableMonths = stats.available_months || [];
-  const sel = $("filter-month");
-  const cur = sel.value;
   const years = Array.from(new Set(state.availableMonths.map((m) => m.slice(0, 4))));
-  sel.innerHTML =
+  setOptions(
+    $("filter-month"),
     `<option value="">全部时间</option>` +
-    years.map((y) => `<option value="${y}">${y} 全年</option>`).join("") +
-    state.availableMonths.map((m) => `<option value="${m}">${m}</option>`).join("");
-  if (cur) sel.value = cur;
+      years.map((y) => `<option value="${y}">${y} 全年</option>`).join("") +
+      state.availableMonths.map((m) => `<option value="${m}">${m}</option>`).join("")
+  );
 }
 
 ["filter-month", "filter-user", "filter-category"].forEach((id) => {
@@ -658,6 +573,7 @@ $("filter-keyword").addEventListener("input", () => {
 
 async function loadInboxStatus() {
   const data = await api("/api/v1/inbox/recent");
+  $("records-btn").classList.toggle("hidden", !data.jobs.length); // 从没交过截图的，不必多看一个按钮
   const byModel = state.ai.recognizer === "model";
   const unfinished = (data.jobs || []).filter((j) => !["done", "discarded"].includes(j.status));
   // 没配模型时服务端不会自己识别，所有未完成的素材都在等助理，不存在“正在识别”或“重试”
@@ -742,6 +658,7 @@ async function loadReviewQueue() {
       const isHeld = it.status === "pending_confirm";
       const isDup = it.review_kind === "duplicate" && it.duplicate_target;
       const isRefund = it.review_kind === "refund";
+      const isPartialRefund = it.review_kind === "partial_refund";
       const target = it.duplicate_target;
       const vis = getCategoryVisual(it.category_name, it.category_icon);
       const pill = isHeld
@@ -777,6 +694,9 @@ async function loadReviewQueue() {
               isRefund
                 ? `<button type="button" class="btn-mini primary" data-act="discard" data-id="${it.id}">确认已退·移除</button>
                    <button type="button" class="btn-mini" data-act="confirm" data-id="${it.id}">未退款·保留</button>`
+                : isPartialRefund
+                ? `<button type="button" class="btn-mini primary" data-act="confirm" data-id="${it.id}">没错</button>
+                   <button type="button" class="btn-mini" data-act="edit" data-id="${it.id}">改一下</button>`
                 : isDup
                 ? `<button type="button" class="btn-mini primary" data-act="merge" data-id="${it.id}">确认重复·合并</button>
                    <button type="button" class="btn-mini" data-act="confirm" data-id="${it.id}">非重复·留两笔</button>`
@@ -797,11 +717,11 @@ async function loadReviewQueue() {
       const id = Number(btn.dataset.id);
       const item = data.items.find((x) => x.id === id);
       if (act === "img") {
-        openImageModal(btn.dataset.url);
+        openImage(btn.dataset.url);
         return;
       }
       if (act === "edit" && item) {
-        openEditExpenseModal(item, true);
+        openBill(item, true);
         return;
       }
       const actionMap = {
@@ -817,8 +737,7 @@ async function loadReviewQueue() {
         showToast("已核对处理");
       } finally {
         // 即使失败（如另一半刚处理过同一条）也刷新，别让人对着过期的卡片反复点
-        await refreshMeta();
-        await Promise.all([loadReviewQueue(), loadExpensesList()]);
+        ledgerChanged();
       }
     });
   });
@@ -830,14 +749,10 @@ const SOURCE_LABELS = { ai_image: "识图", ai_text: "快记", assistant: "助�
 const LIST_PAGE_SIZE = 200;
 let listedExpenses = [];
 
-async function loadExpensesList(append = false) {
-  if (!$("filter-month").options.length) {
-    await loadMonthFilterOptions();
-  }
-  const params = new URLSearchParams({
-    limit: String(LIST_PAGE_SIZE),
-    offset: String(append ? listedExpenses.length : 0),
-  });
+/** append：接着往下翻；keep：只是刷新，已经翻出来的还照样列着，不用重新往下翻 */
+async function loadExpensesList({ append = false, keep = false } = {}) {
+  const limit = keep ? Math.min(500, Math.max(LIST_PAGE_SIZE, listedExpenses.length)) : LIST_PAGE_SIZE;
+  const params = new URLSearchParams({ limit, offset: append ? listedExpenses.length : 0 });
   if ($("filter-month").value) params.set("month", $("filter-month").value);
   if ($("filter-user").value) params.set("user_id", $("filter-user").value);
   if ($("filter-category").value) params.set("category_id", $("filter-category").value);
@@ -856,6 +771,7 @@ async function loadExpensesList(append = false) {
         ${UI_ICONS.emptyLedger}
         <p>暂无符合筛选条件的支出记录</p>
       </div>`;
+    syncPicks([]);
     return;
   }
 
@@ -890,11 +806,13 @@ async function loadExpensesList(append = false) {
               const srcTag = SOURCE_LABELS[it.source]
                 ? `<span class="mini-tag">${SOURCE_LABELS[it.source]}</span>`
                 : "";
+              const refundTag = it.refunded_cents ? `<span class="mini-tag">已退 ${yuan(it.refunded_yuan)}</span>` : "";
               const qMark = it.needs_review
                 ? `<span class="mini-tag tag-warn">待核对</span>`
                 : "";
               return `
                 <div class="exp-row" data-exp-id="${it.id}">
+                  <span class="exp-check"></span>
                   <div class="exp-badge" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
                   <div class="exp-main">
                     <div class="exp-title-line">
@@ -906,6 +824,7 @@ async function loadExpensesList(append = false) {
                       <span>${escapeHtml(it.user_name)}</span>
                       ${it.merchant && it.note ? `<span>· ${escapeHtml(it.merchant)}</span>` : ""}
                       ${srcTag}
+                      ${refundTag}
                       ${qMark}
                     </div>
                   </div>
@@ -923,143 +842,16 @@ async function loadExpensesList(append = false) {
       加载更多（已显示 ${listedExpenses.length} / ${data.total_count} 笔）</button>`;
   }
   listEl.innerHTML = html;
-  if (hasMore) $("list-more-btn").onclick = guarded(() => loadExpensesList(true));
+  if (hasMore) $("list-more-btn").onclick = guarded(() => loadExpensesList({ append: true }));
+  syncPicks(listedExpenses);
 
   const byId = new Map(listedExpenses.map((x) => [x.id, x]));
   listEl.querySelectorAll(".exp-row").forEach((row) => {
     row.onclick = () => {
       const exp = byId.get(Number(row.dataset.expId));
-      if (exp) openEditExpenseModal(exp, false);
+      if (isPicking()) togglePick(exp.id);
+      else openBill(exp);
     };
-  });
-}
-
-/* ================= 账单详情编辑弹窗 & 原图查看 ================= */
-
-function openModal(innerHtml) {
-  $("modal-sheet").innerHTML = innerHtml;
-  $("modal-backdrop").classList.remove("hidden");
-}
-
-function closeModal() {
-  $("modal-backdrop").classList.add("hidden");
-  $("modal-sheet").innerHTML = "";
-}
-
-$("modal-backdrop").addEventListener("click", (e) => {
-  if (e.target === $("modal-backdrop")) closeModal();
-});
-
-function openImageModal(url) {
-  openModal(`
-    <h3>原始账单凭证</h3>
-    <img src="${escapeHtml(url)}" class="receipt-preview-img" alt="凭证原图" />
-    <button type="button" class="btn-outline full-width" id="close-img-modal">关闭预览</button>
-  `);
-  $("close-img-modal").onclick = closeModal;
-}
-
-function openEditExpenseModal(exp, isResolving = false) {
-  const catOpts = state.categories
-    .filter((c) => c.is_active || c.id === exp.category_id)
-    .map(
-      (c) =>
-        `<option value="${c.id}" ${c.id === exp.category_id ? "selected" : ""}>${escapeHtml(c.name)}</option>`
-    )
-    .join("");
-  // 只有核对“陌生商户/收款人”时才默认勾选记住；平时改个金额不应顺带教会一条规则
-  const suggestRemember = isResolving && ["category", "transfer"].includes(exp.review_kind);
-  const userOpts = state.users
-    .map((u) => `<option value="${u.id}" ${u.id === exp.user_id ? "selected" : ""}>${escapeHtml(u.name)}</option>`)
-    .join("");
-
-  openModal(`
-    <h3>${isResolving ? "核对并入账" : "账单详情"}</h3>
-    ${exp.image_url ? `<img src="${escapeHtml(exp.image_url)}" class="receipt-preview-img" alt="凭证原图" />` : ""}
-    <div class="field-group">
-      <label>支出金额 (元)</label>
-      <input id="edit-amt" type="number" step="0.01" value="${exp.amount_yuan}" />
-    </div>
-    <div class="field-group">
-      <label>所属分类</label>
-      <select id="edit-cat">${catOpts}</select>
-    </div>
-    <div class="field-group">
-      <label>物品或用途备注</label>
-      <input id="edit-note" type="text" value="${escapeHtml(exp.note)}" placeholder="如：插排、停车费、托育餐费" />
-    </div>
-    <div class="field-group">
-      <label>商户或收款方</label>
-      <input id="edit-merchant" type="text" value="${escapeHtml(exp.merchant)}" placeholder="选填" />
-    </div>
-    <div class="field-group">
-      <label>消费时间</label>
-      <input id="edit-date" type="datetime-local" value="${escapeHtml(exp.occurred_at.slice(0, 16).replace(" ", "T"))}" />
-    </div>
-    <div class="field-group">
-      <label>记账成员</label>
-      <select id="edit-user">${userOpts}</select>
-    </div>
-    ${
-      exp.merchant
-        ? `<label class="check-line">
-             <input id="edit-save-rule" type="checkbox" ${suggestRemember ? "checked" : ""} />
-             <span>记住「${escapeHtml(exp.merchant)}」，今后自动归入所选分类</span>
-           </label>`
-        : ""
-    }
-    <div class="btn-row">
-      <button type="button" id="edit-save-btn" class="btn-primary" style="flex:1;">保存修改</button>
-      <button type="button" id="edit-del-btn" class="btn-outline" style="color:var(--danger);">删除</button>
-      <button type="button" id="edit-cancel-btn" class="btn-outline">取消</button>
-    </div>
-  `);
-
-  $("edit-cancel-btn").onclick = closeModal;
-
-  $("edit-save-btn").onclick = guarded(async () => {
-    const dateInput = $("edit-date").value;
-    const wantRule = Boolean($("edit-save-rule")?.checked);
-    const payload = {
-      amount_yuan: parseFloat($("edit-amt").value),
-      category_id: Number($("edit-cat").value),
-      note: $("edit-note").value.trim(),
-      merchant: $("edit-merchant").value.trim(),
-      // 控件只精确到分钟，没改动时保留原来的秒
-      occurred_at:
-        dateInput === exp.occurred_at.slice(0, 16).replace(" ", "T") ? exp.occurred_at : dateInput,
-      user_id: Number($("edit-user").value),
-      needs_review: false,
-      status: "active",
-      save_merchant_rule: wantRule,
-    };
-    const res = isResolving
-      ? await api(`/api/v1/expenses/${exp.id}/resolve`, { method: "POST", json: { action: "update", ...payload } })
-      : await api(`/api/v1/expenses/${exp.id}`, { method: "PATCH", json: payload });
-    closeModal();
-    showToast(
-      wantRule && !res.saved_merchant_rule_id
-        ? "已保存（综合电商平台品类不固定，未写入固定规则）"
-        : "已保存修改"
-    );
-    await refreshMeta();
-    await Promise.all([loadReviewQueue(), loadExpensesList()]);
-  });
-
-  $("edit-del-btn").onclick = guarded(async () => {
-    await api(`/api/v1/expenses/${exp.id}`, { method: "DELETE" });
-    closeModal();
-    showToast(
-      "已删除该笔账单",
-      "撤销",
-      guarded(async () => {
-        await api(`/api/v1/expenses/${exp.id}/restore`, { method: "POST" });
-        await Promise.all([loadReviewQueue(), loadExpensesList()]);
-      }),
-      6000
-    );
-    await refreshMeta();
-    await Promise.all([loadReviewQueue(), loadExpensesList()]);
   });
 }
 
@@ -1256,51 +1048,12 @@ async function loadStatsPage() {
 
 /* ================= Tab 4: 设置页 ================= */
 
-$("switch-user-btn").onclick = () => showPairScreen();
-
-$("export-csv-btn").onclick = guarded(async () => {
-  const resp = await fetch("/api/v1/export/csv", { headers: { Authorization: `Bearer ${state.token}` } });
-  if (!resp.ok) throw new Error(`导出失败 (${resp.status})`);
-  const file = new File([await resp.blob()], `chaimi_${todayStr()}.csv`, { type: "text/csv" });
-  // 主屏幕全屏模式下直接打开文件会没有返回键，iPhone 上优先用系统分享面板存到“文件”
-  if (navigator.canShare?.({ files: [file] })) {
-    await navigator.share({ files: [file] }).catch((err) => {
-      if (err.name !== "AbortError") throw err;
-    });
-    return;
-  }
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(file);
-  link.download = file.name;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
-});
-
-function renderAiStatus() {
-  const { recognizer, models, problems, assistant } = state.ai;
-  const row = (title, value, isOn) =>
-    `<div class="rule-row">
-       <strong><span class="status-dot ${isOn ? "on" : "off"}"></span>${escapeHtml(title)}</strong>
-       <span class="hint-text">${escapeHtml(value)}</span>
-     </div>`;
-  const summary = {
-    model: assistant.enabled ? `截图和一句话由模型自动识别，模型断联时 ${assistant.name} 可接手` : "截图和一句话由服务端模型自动识别",
-    assistant: `未配置内置模型，截图和一句话交由 ${assistant.name} 识别`,
-    none: "暂未配置 AI，截图与一句话入口已自动隐藏，纯手动记账正常使用",
-  };
-  $("ai-status-list").innerHTML = [
-    `<p class="hint-text mb-8">${escapeHtml(summary[recognizer])}</p>`,
-    ...models.map((m) => row(m.role, `${m.model} · ${m.host}`, true)),
-    models.length ? "" : row("内置识别模型", "未配置", false),
-    row("外部助理接口", assistant.enabled ? `${assistant.name}（已启用）` : "未接入", assistant.enabled),
-    ...problems.map((p) => `<p class="form-error">${escapeHtml(p)}</p>`),
-  ].join("");
-}
+$("export-csv-btn").onclick = guarded(() => saveFile("/api/v1/export/csv", `chaimi_${todayStr()}.csv`, "text/csv"));
 
 async function loadSettingsPage() {
   await refreshMeta();
-  renderAiStatus();
-  const rulesData = await api("/api/v1/merchant-rules");
+  $("ai-status").textContent = describeAi(state.ai);
+  const [rulesData] = await Promise.all([api("/api/v1/merchant-rules"), renderAccountCards(), renderMutedHints()]);
 
   const allRules = rulesData.rules || [];
   const visibleRules = state.rulesExpanded ? allRules : allRules.slice(0, 6);
@@ -1441,7 +1194,8 @@ function openCategoryModal(cat) {
         ? `<label class="check-line">
              <input id="cat-active" type="checkbox" ${cat.is_active ? "checked" : ""} />
              <span>启用此分类（停用后不在记账页展示，历史账单保留）</span>
-           </label>`
+           </label>
+           <button type="button" id="cat-merge-btn" class="link-btn field-note">和别的分类重了？并到另一个分类里</button>`
         : ""
     }
     <div class="btn-row">
@@ -1450,6 +1204,7 @@ function openCategoryModal(cat) {
     </div>
   `);
   $("cat-cancel-btn").onclick = closeModal;
+  if (cat) $("cat-merge-btn").onclick = () => openMergeCategory(cat);
   $("cat-save-btn").onclick = guarded(async () => {
     const payload = {
       icon: $("cat-icon").value.trim() || "📌",
@@ -1533,6 +1288,8 @@ function openReclassifyModal(res) {
     showToast(`已调整 ${done.changed_count} 笔分类`, "撤销", undo, 10000);
   });
 }
+
+$("records-btn").onclick = guarded(openRecords);
 
 /* 启动 */
 bootApp();

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,7 +21,7 @@ async def run_all_tests() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         cfg = Settings(
             data_dir=Path(tmpdir),
-            pair_code="2468",
+            setup_code="SETUP246",
             assistant_api_token="test_assistant_tok",
             family_members=["Alice", "Bob"],
             couple_aliases=["Alice", "Bob", "老婆", "老公"],
@@ -36,18 +38,27 @@ async def run_all_tests() -> None:
             r_icon = await client.get("/apple-touch-icon.png")
             assert r_icon.status_code == 200 and r_icon.content[:4] == b"\x89PNG"
 
-            # 2. Pairing & multi-device auth
-            r_bad = await client.post("/api/v1/auth/pair", json={"pair_code": "0000", "user_name": "Bob"})
+            # 2. 首次设置管理员 -> 给另一位成员发链接 -> 对方自己设密码 -> 之后用名字和密码登录
+            first = {"name": "Bob", "password": "bob-secret-1"}
+            r_bad = await client.post("/api/v1/auth/setup", json={"code": "WRONG000", **first})
             assert r_bad.status_code == 403
+            r_bob = await client.post("/api/v1/auth/setup", json={"code": "SETUP246", **first})
+            assert r_bob.status_code == 200 and "httponly" in r_bob.headers["set-cookie"].lower()
+            bob_hdr = {"Authorization": f"Bearer {r_bob.cookies['jz_token']}"}
+            client.cookies.clear()
 
-            r_bob = await client.post("/api/v1/auth/pair", json={"pair_code": "2468", "user_name": "Bob"})
-            assert r_bob.status_code == 200
-            bob_tok = r_bob.json()["token"]
-            bob_hdr = {"Authorization": f"Bearer {bob_tok}"}
-
-            r_alice = await client.post("/api/v1/auth/pair", json={"pair_code": "2468", "user_name": "Alice"})
+            alice_id = next(
+                u["id"] for u in (await client.get("/api/v1/meta", headers=bob_hdr)).json()["users"] if u["name"] == "Alice"
+            )
+            r_link = await client.post("/api/v1/members/invites", headers=bob_hdr, json={"user_id": alice_id})
+            await client.post(
+                "/api/v1/auth/invite/accept", json={"token": r_link.json()["token"], "password": "alice-secret-1"}
+            )
+            client.cookies.clear()
+            r_alice = await client.post("/api/v1/auth/login", json={"name": "alice", "password": "alice-secret-1"})
             assert r_alice.status_code == 200
-            alice_hdr = {"Authorization": f"Bearer {r_alice.json()['token']}"}
+            alice_hdr = {"Authorization": f"Bearer {r_alice.cookies['jz_token']}"}
+            client.cookies.clear()
             assistant_hdr = {"Authorization": "Bearer test_assistant_tok"}
 
             # 3. 成员手动快记 + request_id 幂等防重 + 删改恢复
@@ -323,11 +334,14 @@ async def run_all_tests() -> None:
                 # 因为 (*强) 已被写入记忆表，不仅自动归入“日常吃喝/买菜”，而且 flagged_review == 0！
                 assert fb_body["flagged_review"] == 0
 
-            # 8. 测试在线 SQLite 热备份与 CSV 导出
+            # 8. CSV 导出与完整备份（账本 + 截图），助理密钥拿不到备份
             r_csv = await client.get("/api/v1/export/csv", headers=alice_hdr)
             assert r_csv.status_code == 200 and "猪脚饭" in r_csv.text
-            r_bak = await client.get("/api/v1/admin/backup", headers=assistant_hdr)
-            assert r_bak.status_code == 200 and r_bak.content[:16] == b"SQLite format 3\x00"
+            assert (await client.get("/api/v1/admin/backup", headers=assistant_hdr)).status_code == 403
+            r_bak = await client.get("/api/v1/admin/backup", headers=bob_hdr)
+            with zipfile.ZipFile(io.BytesIO(r_bak.content)) as z:
+                assert z.testzip() is None and z.read("jizhang.db")[:16] == b"SQLite format 3\x00"
+                assert fake_img in [z.read(n) for n in z.namelist() if n.startswith("uploads/")]
 
     print("ALL E2E TESTS PASSED!")
 

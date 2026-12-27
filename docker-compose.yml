@@ -9,3 +9,5 @@ services:
       - .env
     volumes:
       - ./data:/srv/jizhang/data
+      # 每日备份默认也在 ./data 里，硬盘坏了会一起丢。有第二块盘的话，去掉下一行的 #，把左边改成那块盘上的目录
+      # - /mnt/disk2/jizhang-backups:/srv/jizhang/data/backups

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import secrets
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -20,6 +22,15 @@ def _env(name: str, default: str = "") -> str:
     return os.getenv(name, "").strip() or default
 
 
+def _env_list(name: str, default: str = "") -> list[str]:
+    return [x.strip() for x in _env(name, default).split(",") if x.strip()]
+
+
+def _new_setup_code() -> str:
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"  # 去掉了容易看错的 0/O、1/I
+    return "".join(secrets.choice(alphabet) for _ in range(8))
+
+
 @dataclass(frozen=True)
 class AIModel:
     """一个可用的识别模型。换服务商只需要换这四项配置，代码里不出现任何厂商特判。"""
@@ -35,28 +46,51 @@ class AIModel:
         return urlsplit(self.base_url).hostname or ""
 
 
-def _load_model_slot(role: str, prefix: str) -> tuple[AIModel | None, str]:
-    """读取一组模型配置，返回 (模型, 配置问题)。整组留空表示不用这个模型，不算问题。"""
-    protocol = _env(f"{prefix}_PROTOCOL").lower()
-    api_key, base_url, model = (_env(f"{prefix}_{k}") for k in ("API_KEY", "BASE_URL", "MODEL"))
-    if not (protocol or api_key or base_url or model):
-        return None, ""
+_FIELD_NAMES = {"protocol": "接口格式", "base_url": "服务地址", "model": "模型名", "api_key": "密钥"}
 
-    protocol = protocol or "openai"
+
+def _is_web_address(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0 and not re.search(r"\s", url)
+    except ValueError:  # 端口不是数字之类
+        return False
+
+
+def make_model(
+    role: str, protocol: str, base_url: str, model: str, api_key: str, names: dict[str, str] | None = None
+) -> AIModel:
+    """检查并规范一组模型配置，不合格抛 ValueError。names 是报错时对各项的叫法：后台里用中文，.env 里用变量名。"""
+    names = names or _FIELD_NAMES
+    protocol = protocol.lower() or "openai"
     if protocol not in ("gemini", "openai"):
-        return None, f"{role}：{prefix}_PROTOCOL 只能填 gemini 或 openai"
+        raise ValueError(f"{names['protocol']} 只能填 gemini 或 openai")
     if protocol == "gemini":
         base_url = base_url or GEMINI_OFFICIAL_URL
-    missing = [f"{prefix}_{k}" for k, v in (("BASE_URL", base_url), ("MODEL", model)) if not v]
+    missing = [names[k] for k, v in (("base_url", base_url), ("model", model)) if not v]
     if protocol == "gemini" and not api_key:
-        missing.append(f"{prefix}_API_KEY")  # openai 格式允许不填，本机部署的模型通常没有密钥
+        missing.append(names["api_key"])  # openai 格式允许不填，本机部署的模型通常没有密钥
     if missing:
-        return None, f"{role}：缺少 {'、'.join(missing)}"
-    if not base_url.startswith(("http://", "https://")):
-        return None, f"{role}：{prefix}_BASE_URL 要以 http:// 或 https:// 开头"
+        raise ValueError(f"缺少 {'、'.join(missing)}")
+    if not _is_web_address(base_url):
+        raise ValueError(f"{names['base_url']} 不是完整的网址，要以 http:// 或 https:// 开头")
+    if not api_key.isascii() or any(c.isspace() for c in api_key):
+        raise ValueError(f"{names['api_key']} 里有中文或空格，可能多复制了内容")
     # 服务商文档里常给出完整接口地址，照抄进来也能用
-    base_url = base_url.rstrip("/").removesuffix("/chat/completions").rstrip("/")
-    return AIModel(role, protocol, model, base_url, api_key), ""
+    base_url = base_url.rstrip("/").removesuffix("/v1beta" if protocol == "gemini" else "/chat/completions")
+    return AIModel(role, protocol, model, base_url.rstrip("/"), api_key)
+
+
+def _load_model_slot(role: str, prefix: str) -> tuple[AIModel | None, str]:
+    """读取一组模型配置，返回 (模型, 配置问题)。整组留空表示不用这个模型，不算问题。"""
+    names = {field_name: f"{prefix}_{field_name.upper()}" for field_name in _FIELD_NAMES}
+    values = {field_name: _env(variable) for field_name, variable in names.items()}
+    if not any(values.values()):
+        return None, ""
+    try:
+        return make_model(role, **values, names=names), ""
+    except ValueError as exc:
+        return None, f"{role}：{exc}"
 
 
 def _load_legacy_model(role: str) -> AIModel | None:
@@ -95,28 +129,23 @@ class Settings:
     port: int = field(default_factory=lambda: int(os.getenv("PORT", "8000")))
     data_dir: Path = field(default_factory=lambda: Path(os.getenv("DATA_DIR", "./data")).resolve())
 
-    pair_code: str = field(default_factory=lambda: os.getenv("FAMILY_PAIR_CODE", "8888"))
+    # 首次设置口令，每次启动随机生成并打印在日志里，用来证明“我能管这台服务器”。有了能登录的管理员后就不再有任何作用
+    setup_code: str = field(default_factory=_new_setup_code)
 
-    # 外部 AI 助理（语音终端 / 聊天机器人等，可随时换成另一个）；MUSE_API_TOKEN 是旧变量名
+    # 写在 .env 里的外部助理密钥，启动时导入密钥表；更推荐在管理后台里生成。MUSE_API_TOKEN 是旧变量名
     assistant_api_token: str = field(
         default_factory=lambda: _env("ASSISTANT_API_TOKEN") or _env("MUSE_API_TOKEN")
     )
     assistant_name: str = field(default_factory=lambda: _env("ASSISTANT_NAME", "AI 助理")[:20])
 
-    family_members: list[str] = field(
-        default_factory=lambda: [
-            x.strip() for x in os.getenv("FAMILY_MEMBERS", "成员A,成员B").split(",") if x.strip()
-        ]
-    )
-    couple_aliases: list[str] = field(
-        default_factory=lambda: [
-            x.strip() for x in os.getenv("COUPLE_PAYMENT_ALIASES", "成员A,成员B,老婆,老公").split(",") if x.strip()
-        ]
-    )
+    # 只在账本还没有任何成员时使用，之后在管理后台里邀请
+    family_members: list[str] = field(default_factory=lambda: _env_list("FAMILY_MEMBERS"))
+    couple_aliases: list[str] = field(default_factory=lambda: _env_list("COUPLE_PAYMENT_ALIASES", "老婆,老公"))
 
     # 按顺序尝试，前一个失败才用后一个；可以为空
     ai_models: list[AIModel] = field(default_factory=lambda: load_ai_models()[0])
     ai_problems: list[str] = field(default_factory=lambda: load_ai_models()[1])
+    ai_saved: bool = False  # 上面两项来自管理后台里保存的配置（ai_settings.py），而不是 .env
     ai_timeout_seconds: float = field(default_factory=lambda: float(_env("AI_TIMEOUT_SECONDS", "45")))
 
     inbox_retry_interval_seconds: int = field(
@@ -124,25 +153,18 @@ class Settings:
     )
 
     @property
-    def assistant_enabled(self) -> bool:
-        return bool(self.assistant_api_token) and self.assistant_api_token not in PUBLIC_EXAMPLE_TOKENS
-
-    @property
-    def recognizer(self) -> str:
-        """
-        截图和一句话由谁识别：
-        model（服务端模型，失败时助理可接管）/ assistant（没配模型，全部交给助理）/ none（都没有，入口收起）
-        """
-        if self.ai_models:
-            return "model"
-        return "assistant" if self.assistant_enabled else "none"
+    def usable_assistant_token(self) -> str:
+        """.env 里的助理密钥；公开过的示例值等于没填。"""
+        return "" if self.assistant_api_token in PUBLIC_EXAMPLE_TOKENS else self.assistant_api_token
 
     def config_warnings(self) -> list[str]:
         warnings = [f"AI 模型配置有误，已忽略。{p}" for p in self.ai_problems]
-        if self.pair_code == "8888" or len(self.pair_code) < 6:
-            warnings.append("FAMILY_PAIR_CODE 过于简单，部署在公网时请改为 6 位以上且不是默认值的口令")
-        if self.assistant_api_token and not self.assistant_enabled:
-            warnings.append("ASSISTANT_API_TOKEN 仍是公开的示例值，已停用外部助理接口，请换成随机长字符串")
+        if self.ai_saved and any(load_ai_models()):
+            warnings.append("AI 模型以管理后台里保存的为准，.env 里的 AI_* 没有生效")
+        if self.assistant_api_token and not self.usable_assistant_token:
+            warnings.append("ASSISTANT_API_TOKEN 仍是公开的示例值，已忽略，请改在管理后台里生成密钥")
+        if _env("FAMILY_PAIR_CODE"):
+            warnings.append("FAMILY_PAIR_CODE 已作废，可以从 .env 里删掉：现在每人用自己的名字和密码登录")
         return warnings
 
     @property
@@ -150,8 +172,16 @@ class Settings:
         return self.data_dir / "jizhang.db"
 
     @property
+    def ai_config_path(self) -> Path:
+        return self.data_dir / "ai.json"
+
+    @property
     def uploads_dir(self) -> Path:
         return self.data_dir / "uploads"
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.data_dir / "backups"
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

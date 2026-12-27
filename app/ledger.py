@@ -5,15 +5,19 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import unicodedata
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from difflib import SequenceMatcher
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.db import now_cst_str
+
+if TYPE_CHECKING:
+    from app.ai import ParsedBillItem
 
 # 由人主动录入的来源：手填、语音助理、一句话快记、历史导入。
 # 之后再传的账单截图若金额相同，很可能是同一笔，需要与这些来源做撞车检测。
@@ -54,14 +58,42 @@ def yuan_to_cents(val: Any) -> int:
     return cents
 
 
-def amount_from_body(body: dict[str, Any]) -> int:
+def amount_from_body(body: dict[str, Any], name: str = "amount") -> int:
     """接口里的金额统一入口：amount_cents（整数分）或 amount_yuan（元）。"""
-    if body.get("amount_cents") is not None:
-        raw = body["amount_cents"]
+    if body.get(f"{name}_cents") is not None:
+        raw = body[f"{name}_cents"]
         if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
-            raise LedgerError("amount_cents 必须是大于 0 的整数（单位：分）")
+            raise LedgerError(f"{name}_cents 必须是大于 0 的整数（单位：分）")
         return raw
-    return yuan_to_cents(body.get("amount_yuan"))
+    return yuan_to_cents(body.get(f"{name}_yuan"))
+
+
+def amounts_from_body(body: dict[str, Any], old: Any = None) -> tuple[int, int]:
+    """
+    返回 (实际计入的, 其中退掉的)。amount 是实际计入的，paid 是当初付的，refunded 是退掉的，没传的按传了的推出来。
+
+    old 是修改前的账单：只传 refunded 就是“付的没变，退了这么多”，传 0 是去掉退款。
+    """
+    def given(name: str) -> int | None:
+        value = next((body[k] for k in (f"{name}_cents", f"{name}_yuan") if body.get(k) is not None), None)
+        if value is None:
+            return None
+        return 0 if name == "refunded" and value in (0, "0", "0.00") else amount_from_body(body, name)
+
+    amount, paid, refunded = given("amount"), given("paid"), given("refunded")
+    if amount is None and paid is None:
+        if old is None:
+            raise LedgerError("缺少金额 amount_yuan")
+        paid = paid_cents(old)
+    if refunded is None:
+        refunded = old["refunded_cents"] if old and None in (amount, paid) else (paid or amount) - (amount or paid)
+    if amount is None:
+        amount = paid - refunded
+        if amount <= 0:
+            raise LedgerError("退款要小于付款金额；整笔都退了的，直接删除这笔账就行")
+    if refunded < 0 or (paid is not None and paid != amount + refunded):
+        raise LedgerError("金额对不上：付的减去退的，要等于实际计入的。只传要改的那一项就行")
+    return amount, refunded
 
 
 def normalize_occurred_at(raw: Any, fill_time: str) -> str:
@@ -82,6 +114,11 @@ def normalize_occurred_at(raw: Any, fill_time: str) -> str:
 
 def _parse_dt(text: str) -> datetime:
     return datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+
+
+def paid_cents(bill: Any) -> int:
+    """当初付了多少。找“是不是同一笔”都要比它：退过一部分款的账，截图上显示的仍是付款金额。"""
+    return bill["amount_cents"] + bill["refunded_cents"]
 
 
 # === 商户识别 ===
@@ -326,8 +363,8 @@ def find_same_day_same_amount(
     rows = conn.execute(
         EXPENSE_SELECT
         + """
-        WHERE e.user_id = ? AND e.amount_cents = ? AND substr(e.occurred_at, 1, 10) = ?
-          AND e.status IN ('active', 'pending_confirm')
+        WHERE e.user_id = ? AND ? IN (e.amount_cents, e.amount_cents + e.refunded_cents)
+          AND substr(e.occurred_at, 1, 10) = ? AND e.status IN ('active', 'pending_confirm')
         ORDER BY e.id DESC LIMIT 5
         """,
         (user_id, amount_cents, occurred_at[:10]),
@@ -342,12 +379,35 @@ def delete_expense(conn: sqlite3.Connection, expense_id: int) -> None:
     exp = get_expense(conn, expense_id)
     if exp["status"] == "deleted":
         return
-    now = now_cst_str()
     conn.execute(
         "UPDATE expenses SET status = 'deleted', status_before_delete = ?, updated_at = ? WHERE id = ?",
-        (exp["status"], now, expense_id),
+        (exp["status"], now_cst_str(), expense_id),
     )
-    # 因“疑似与本条重复”而挂起的账单失去了参照，必须放行计入，否则这笔支出会两头落空
+    if exp["review_kind"] == "refund":
+        # 因为整笔退款而移除的：疑似同一笔的那条不能跟着放行，否则退掉的钱又算回来了
+        conn.execute(
+            """
+            UPDATE expenses SET review_kind = 'refund', refund_at = ?, updated_at = ?,
+                review_reason = '疑似同一笔的那条已按全额退款移除，这条也没有计入，请确认是不是退了'
+            WHERE duplicate_of_id = ? AND status = 'pending_confirm' AND review_kind = 'duplicate'
+            """,
+            (exp["refund_at"], now_cst_str(), expense_id),
+        )
+    _release_duplicates(conn, expense_id)
+
+
+def forget_expense(conn: sqlite3.Connection, expense_id: int) -> None:
+    """撤销导入时用：整条去掉，就当没导入过，同一个文件改好了还能再导入。其他账单删除时都要留着，好参与去重。"""
+    _release_duplicates(conn, expense_id)
+    conn.execute(
+        "UPDATE inbox_rows SET outcome = 'refund_unmatched' WHERE expense_id = ? AND outcome = 'refund_matched'",
+        (expense_id,),
+    )
+    conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+
+
+def _release_duplicates(conn: sqlite3.Connection, expense_id: int) -> None:
+    """因“疑似与本条重复”而挂起的账单失去了参照，必须放行计入，否则这笔支出会两头落空。"""
     conn.execute(
         """
         UPDATE expenses
@@ -355,7 +415,7 @@ def delete_expense(conn: sqlite3.Connection, expense_id: int) -> None:
             review_reason = '原先疑似重复的那笔已删除，这笔已改为正式计入', updated_at = ?
         WHERE duplicate_of_id = ? AND status = 'pending_confirm' AND review_kind = 'duplicate'
         """,
-        (now, expense_id),
+        (now_cst_str(), expense_id),
     )
 
 
@@ -396,11 +456,14 @@ def merge_expense(conn: sqlite3.Connection, expense_id: int, target_id: int) -> 
         "raw_excerpt": target["raw_excerpt"] or exp["raw_excerpt"],
         "image_path": target["image_path"] or exp["image_path"],
     }
+    paid, refunded = paid_cents(target), max(target["refunded_cents"], exp["refunded_cents"])
     if exp["source"] == "ai_image" and target["source"] in HAND_SOURCES:
         # 金额与时间以平台账单为准（口头记“插排 89”，实付 89.3）
-        updates["amount_cents"] = exp["amount_cents"]
+        paid = paid_cents(exp)
         if _bill_key_has_clock(exp["bill_key"]):
             updates["occurred_at"] = exp["occurred_at"]
+    if refunded < paid:
+        updates.update(amount_cents=paid - refunded, refunded_cents=refunded)
     if target["needs_review"] and target["review_kind"] in ("", "category"):
         # 保留方原本就分类存疑，而被合并方带有具体商品，改用后者的分类
         if exp["note"] and not target["note"]:
@@ -425,6 +488,9 @@ def merge_expense(conn: sqlite3.Connection, expense_id: int, target_id: int) -> 
     conn.execute(
         "UPDATE expenses SET duplicate_of_id = ? WHERE duplicate_of_id = ? AND id != ?",
         (target_id, expense_id, target_id),
+    )
+    conn.execute(
+        "UPDATE inbox_rows SET expense_id = ? WHERE expense_id = ? AND outcome LIKE 'refund%'", (target_id, expense_id)
     )
 
 
@@ -471,18 +537,19 @@ def _day_window(occurred_at: str) -> tuple[str, str]:
 
 
 def hand_recorded_candidates(
-    conn: sqlite3.Connection, user_id: int, amount_cents: int, occurred_at: str, max_id: int
+    conn: sqlite3.Connection, user_id: int, item: ParsedBillItem, max_id: int
 ) -> list[tuple[float, sqlite3.Row]]:
     """
     同成员前后 1 天内同金额、且尚未被其他截图行对上号的人工记录，附带时间差（秒）。
+    退过一部分款的，手记时填的可能是付款金额，也可能是退完剩下的，两种都认。
     用户裁定“不是重复”后（duplicate_of_id 指向它的记录为 active），该人工记录重新可被匹配。
     """
-    day_min, day_max = _day_window(occurred_at)
+    day_min, day_max = _day_window(item.occurred_at)
     marks = ",".join("?" * len(HAND_SOURCES))
     rows = conn.execute(
         f"""
         SELECT e.id, e.occurred_at FROM expenses e
-        WHERE e.user_id = ? AND e.amount_cents = ? AND e.status = 'active' AND e.id <= ?
+        WHERE e.user_id = ? AND e.amount_cents + e.refunded_cents IN (?, ?) AND e.status = 'active' AND e.id <= ?
           AND e.source IN ({marks})
           AND substr(e.occurred_at, 1, 10) BETWEEN ? AND ?
           AND NOT EXISTS (
@@ -491,47 +558,40 @@ def hand_recorded_candidates(
                 AND x.status IN ('pending_confirm', 'deleted')
           )
         """,
-        (user_id, amount_cents, max_id, *HAND_SOURCES, day_min, day_max),
+        (user_id, item.amount_cents, item.net_cents, max_id, *HAND_SOURCES, day_min, day_max),
     ).fetchall()
-    now_dt = _parse_dt(occurred_at)
+    now_dt = _parse_dt(item.occurred_at)
     return [(abs((_parse_dt(r["occurred_at"]) - now_dt).total_seconds()), r) for r in rows]
 
 
 def find_cross_screenshot_duplicate(
-    conn: sqlite3.Connection,
-    user_id: int,
-    amount_cents: int,
-    occurred_at: str,
-    has_clock: bool,
-    merchant: str,
-    max_id: int,
-    claimed: set[int],
+    conn: sqlite3.Connection, user_id: int, item: ParsedBillItem, max_id: int, claimed: set[int]
 ) -> sqlite3.Row | None:
     """
     同一笔消费分别出现在“订单页”和“微信/支付宝账单列表”两种截图里：金额相同，但商户一个是店名、一个是平台名，
     或其中一张没有具体时分。两边都有时分且都是同类名称（如午晚餐同额）则视为两笔独立消费。
     """
-    day_min, day_max = _day_window(occurred_at)
+    day_min, day_max = _day_window(item.occurred_at)
     rows = conn.execute(
         """
         SELECT id, occurred_at, merchant, bill_key, status, duplicate_of_id FROM expenses
-        WHERE user_id = ? AND amount_cents = ? AND source = 'ai_image' AND id <= ?
+        WHERE user_id = ? AND amount_cents + refunded_cents = ? AND source = 'ai_image' AND id <= ?
           AND substr(occurred_at, 1, 10) BETWEEN ? AND ?
           AND (status IN ('active', 'pending_confirm') OR (status = 'deleted' AND duplicate_of_id IS NOT NULL))
         ORDER BY id DESC
         """,
-        (user_id, amount_cents, max_id, day_min, day_max),
+        (user_id, item.amount_cents, max_id, day_min, day_max),
     ).fetchall()
-    new_generic = is_generic_merchant(merchant)
+    new_generic = is_generic_merchant(item.merchant)
     for r in rows:
         if r["id"] in claimed:
             continue
         platform_vs_shop = is_generic_merchant(r["merchant"]) != new_generic
-        if has_clock and _bill_key_has_clock(r["bill_key"]):
-            gap = abs((_parse_dt(r["occurred_at"]) - _parse_dt(occurred_at)).total_seconds())
+        if item.has_clock and _bill_key_has_clock(r["bill_key"]):
+            gap = abs((_parse_dt(r["occurred_at"]) - _parse_dt(item.occurred_at)).total_seconds())
             same = platform_vs_shop and gap <= 600
         else:
-            same = platform_vs_shop or merchants_compatible(r["merchant"], merchant)
+            same = platform_vs_shop or merchants_compatible(r["merchant"], item.merchant)
         if not same:
             continue
         claimed.add(r["id"])
@@ -547,52 +607,297 @@ def find_cross_screenshot_duplicate(
     return None
 
 
-def apply_refund(
-    conn: sqlite3.Connection, user_id: int, amount_cents: int, refund_at: str, merchant: str
-) -> int | None:
-    """
-    截图里出现退款时，找到之前已计入的原消费并请人确认，否则退掉的钱会一直留在总支出里。
+# === 退款 ===
 
-    同商户同额：先移出总额等待确认；只有金额对得上（原账单没写商户等）且唯一：仍计入，仅提示核对。
-    返回被标记的账单 ID；找不到原消费（可能从未记过）返回 None。
-    """
-    minute = refund_at[:16]
-    if conn.execute(
-        "SELECT 1 FROM expenses WHERE user_id = ? AND amount_cents = ? AND refund_at = ?",
-        (user_id, amount_cents, minute),
-    ).fetchone():
-        return None  # 重叠截图里的同一条退款，已处理过
 
-    since = (_parse_dt(refund_at) - timedelta(days=REFUND_LOOKBACK_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+def money(cents: int) -> str:
+    return f"¥{cents / 100:.2f}"
+
+
+def correct_expense(conn: sqlite3.Connection, expense_id: int, item: ParsedBillItem) -> None:
+    """按重新识别出的样子改金额和日期。"""
+    bill = get_expense(conn, expense_id)
+    refunded = max(bill["refunded_cents"], item.refunded_cents)
+    if refunded >= item.amount_cents:
+        refunded = item.refunded_cents
+    occurred_at = item.occurred_at if item.has_clock else item.occurred_at[:10] + bill["occurred_at"][10:]
+    conn.execute(
+        "UPDATE expenses SET amount_cents = ?, refunded_cents = ?, occurred_at = ?, updated_at = ? WHERE id = ?",
+        (item.amount_cents - refunded, refunded, occurred_at, now_cst_str(), expense_id),
+    )
+
+
+def refund_candidates(conn: sqlite3.Connection, user_id: int, item: ParsedBillItem) -> list[sqlite3.Row]:
+    """没配上的退款可能退的是哪几笔，由人来选。最像的排前面。"""
+    since = (_parse_dt(item.occurred_at) - timedelta(days=REFUND_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
     rows = conn.execute(
+        EXPENSE_SELECT + """
+        WHERE e.status = 'active' AND substr(e.occurred_at, 1, 10) BETWEEN ? AND ?
+          AND e.amount_cents + e.refunded_cents >= ?
+        ORDER BY e.occurred_at DESC, e.id DESC
+        """,
+        (since, item.occurred_at[:10], item.amount_cents),
+    ).fetchall()
+    rows.sort(key=lambda b: (not _same_shop(b, item), b["user_id"] != user_id))
+    return rows[:30]
+
+
+def assign_refund(conn: sqlite3.Connection, expense_id: int, item: ParsedBillItem) -> None:
+    """人指明了退的是哪笔账：从里面扣掉，整笔都退了的就移除。"""
+    bill = get_expense(conn, expense_id)
+    if bill["status"] != "active":
+        raise LedgerError("这笔现在没有计入总支出，请换一笔", 409)
+    if item.amount_cents > paid_cents(bill):
+        raise LedgerError("退的钱比这笔当初付的还多，应该不是它")
+    if unexplained_refund(conn, bill) >= item.amount_cents:
+        return  # 之前已经手动填过这笔退款了
+    total = bill["refunded_cents"] + item.amount_cents
+    if total < paid_cents(bill):
+        deduct_refund(conn, bill, total, printed_cents(bill["bill_key"]))
+        return
+    conn.execute(
+        "UPDATE expenses SET review_kind = 'refund', refund_at = ? WHERE id = ?", (item.occurred_at[:16], expense_id)
+    )
+    delete_expense(conn, expense_id)
+
+
+def follow_merge(conn: sqlite3.Connection, expense_id: int) -> sqlite3.Row:
+    """这笔账要是并到别的账单上了，找到最后留下的那笔（那笔也可能后来又删了）。"""
+    seen: set[int] = set()
+    while True:
+        seen.add(expense_id)
+        bill = conn.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+        merged_into = bill["duplicate_of_id"] if bill["status"] == "deleted" else None
+        if merged_into is None or merged_into in seen:
+            return bill
+        expense_id = merged_into
+
+
+def printed_cents(bill_key: str) -> int:
+    """截图上印着的金额；不是截图来的账单返回 0。"""
+    return int(bill_key.split("|", 3)[2]) if bill_key else 0
+
+
+def deduct_refund(conn: sqlite3.Connection, bill: sqlite3.Row, total: int, printed: int, reason: str = "") -> None:
+    """把这笔账一共退了多少改成 total（小于当初付的），从计入的金额里扣掉。reason 不为空时请人确认。"""
+    amount = paid_cents(bill) - total
+    if not bill["refunded_cents"] and printed - bill["amount_cents"] == total:
+        # 旧版没有地方填退款，只能直接把金额改小：钱已经减过了，补记上退款就行
+        amount, reason = bill["amount_cents"], ""
+    updates: dict[str, Any] = {"amount_cents": amount, "refunded_cents": total, "updated_at": now_cst_str()}
+    if reason and bill["needs_review"]:  # 原来就有话要问的，两件事一起问
+        updates["review_reason"] = "；".join(filter(None, (bill["review_reason"], reason)))
+    elif reason:
+        updates.update(needs_review=1, review_kind="partial_refund", review_reason=reason)
+    columns = ", ".join(f"{c} = ?" for c in updates)
+    conn.execute(f"UPDATE expenses SET {columns} WHERE id = ?", (*updates.values(), bill["id"]))
+
+
+def apply_refund_mark(conn: sqlite3.Connection, expense_id: int, item: ParsedBillItem) -> bool:
+    """之前记过的那行消费，这次截图上标着“已退款(¥x)”：把退掉的从那笔账里扣出来。"""
+    bill = follow_merge(conn, expense_id)
+    if bill["status"] == "deleted" or not bill["refunded_cents"] < item.refunded_cents < paid_cents(bill):
+        return False
+    reason = f"账单上标着已退款 {money(item.refunded_cents)}，已从这笔 {money(paid_cents(bill))} 里扣掉，请确认"
+    deduct_refund(conn, bill, item.refunded_cents, item.amount_cents, reason)
+    return True
+
+
+def unexplained_refund(conn: sqlite3.Connection, bill: sqlite3.Row) -> int:
+    """这笔账上的退款里，有多少还没对上具体哪一行退款到账：手动填的，或者原消费行上标着的。"""
+    rows = conn.execute(
+        "SELECT bill_key FROM inbox_rows WHERE expense_id = ? AND outcome = 'refund_matched'", (bill["id"],)
+    ).fetchall()
+    return bill["refunded_cents"] - sum(printed_cents(r["bill_key"]) for r in rows)
+
+
+def settle_refund(
+    conn: sqlite3.Connection,
+    user_id: int,
+    item: ParsedBillItem,
+    max_row_id: int,
+    claimed: set[int],
+    recorded_id: int | None = None,
+) -> tuple[str, int | None]:
+    """
+    截图里出现一行退款时，落到当初那笔消费上，否则退掉的钱会一直留在总支出里。返回 (处理结果, 账单 ID)。
+
+    - 全退了：先移出总额等人确认；只有金额对得上（原账单没写商户等）且唯一的，仍计入、只提示核对；
+    - 退了一部分：同一家店、付的比退的多，而且只有一笔符合，才从那笔里扣掉，并请人确认；
+    - 都不是就不猜，留在识别记录里，由人指明是哪一笔。
+
+    recorded_id：标着“已全额退款”的原消费行，之前已经记成了哪笔账。
+    max_row_id、claimed：同一张图里两行一样的退款是退了两次，不能互相抵掉，只和之前的识别记录比。
+    """
+    past = _past_refunds(conn, user_id, item)
+    first, last = _day_window(item.occurred_at)
+    when = item.occurred_at[: 16 if item.has_clock else 10]
+    for r in past:
+        # 一张图写了几点几分、另一张只有日期的，前后差一天以内就算同一行
+        same = r["when"] == when or (len(r["when"]) != len(when) and first <= r["when"][:10] <= last)
+        if same and r["id"] <= max_row_id and r["id"] not in claimed:
+            claimed.add(r["id"])
+            return "overlap", r["expense_id"]
+    old = conn.execute(
         """
-        SELECT id, merchant FROM expenses
-        WHERE user_id = ? AND amount_cents = ? AND status = 'active' AND refund_at = ''
-          AND occurred_at >= ? AND substr(occurred_at, 1, 16) <= ?
+        SELECT id FROM expenses e
+        WHERE user_id = ? AND refund_at = ? AND ? IN (amount_cents, amount_cents + refunded_cents)
+          AND NOT EXISTS (SELECT 1 FROM inbox_rows r WHERE r.expense_id = e.id AND r.outcome = 'refund_matched')
+        """,
+        (user_id, item.occurred_at[:16], item.amount_cents),
+    ).fetchone()
+    if old:  # 旧版处理过的退款没有识别记录，只在账单上留了时间
+        return "overlap", old["id"]
+    return (_settle_voided(conn, user_id, item, past, recorded_id) if item.voided
+            else _settle_arrival(conn, user_id, item, past))
+
+
+def _past_refunds(conn: sqlite3.Connection, user_id: int, item: ParsedBillItem) -> list[dict[str, Any]]:
+    """识别记录里同一家店、同一金额的退款行，按时间先后。voided：是标着“已全额退款”的原消费行，不是退款到账的那行。"""
+    around = timedelta(days=REFUND_LOOKBACK_DAYS)
+    day = _parse_dt(item.occurred_at)
+    found = []
+    for r in conn.execute(
+        """
+        SELECT id, bill_key, item_json, outcome, expense_id FROM inbox_rows
+        WHERE outcome LIKE 'refund%' AND bill_key >= ? AND bill_key < ?
+        """,
+        (f"{user_id}|{day - around:%Y-%m-%d}", f"{user_id}|{day + around:%Y-%m-%d}~"),
+    ).fetchall():
+        _, when, cents, merchant = r["bill_key"].split("|", 3)
+        if int(cents) == item.amount_cents and merchants_compatible(merchant, item.merchant):
+            voided = json.loads(r["item_json"])["refunded_cents"] == item.amount_cents
+            found.append({**dict(r), "when": when, "voided": voided})
+    return sorted(found, key=lambda r: (r["when"], r["id"]))
+
+
+# 微信里一次全额退款会显示两行：原来那行消费标上“已全额退款”，另外还有一行退款到账。
+# 说的是同一笔退款，先处理了哪行，另一行就记成 refund_seen，不能再去找别的账单扣。
+
+
+def _settle_voided(
+    conn: sqlite3.Connection, user_id: int, item: ParsedBillItem, past: list[dict[str, Any]], recorded_id: int | None
+) -> tuple[str, int | None]:
+    """标着“已全额退款”的原消费行。时间就是付款时间，所以只看前后一天。"""
+    first, last = _day_window(item.occurred_at)
+    paired = {r["expense_id"] for r in past if r["voided"] and r["expense_id"]}
+    arrivals = [
+        r for r in past
+        if not r["voided"] and r["outcome"] != "refund_seen" and r["expense_id"] not in paired
+        and r["when"][:10] >= item.occurred_at[:10]
+    ]
+    what = f"账单上这笔 {money(item.amount_cents)} 标着已全额退款"
+
+    if recorded_id:
+        bill = follow_merge(conn, recorded_id)
+        if bill["status"] == "pending_confirm" and bill["review_kind"] == "duplicate":
+            # 这一行正挂着没算，计入总额的是它疑似重复的那笔
+            twin = follow_merge(conn, bill["duplicate_of_id"])
+            bill = bill if twin["status"] == "deleted" else twin
+        if any(r["expense_id"] == bill["id"] for r in arrivals):
+            return "refund_seen", bill["id"]
+        if bill["status"] == "deleted" or bill["refund_at"]:
+            return "refunded", bill["id"]
+        _ask_if_refunded(conn, bill, item, what, sure=True)
+        return "refund_matched", bill["id"]
+
+    for r in arrivals:
+        if r["outcome"] == "refund_unmatched":
+            conn.execute("UPDATE inbox_rows SET outcome = 'refund_seen' WHERE id = ?", (r["id"],))
+            return "refunded", None
+        bill = conn.execute("SELECT occurred_at FROM expenses WHERE id = ?", (r["expense_id"],)).fetchone()
+        if bill and first <= bill["occurred_at"][:10] <= last:
+            return "refund_seen", r["expense_id"]
+
+    def gap(bill: sqlite3.Row) -> float:
+        return abs((_parse_dt(bill["occurred_at"]) - _parse_dt(item.occurred_at)).total_seconds())
+
+    near = [
+        b for b in _bills_between(conn, user_id, first, last)
+        # 两边都有几点几分却差得远，是另一笔同样金额的消费
+        if b["status"] == "active"
+        and (gap(b) <= 600 or not (item.has_clock and _bill_key_has_clock(b["bill_key"])))
+    ]
+    bill = _refunded_in_full(conn, sorted(near, key=gap), item, what)
+    return ("refund_matched", bill["id"]) if bill else ("refunded", None)
+
+
+def _settle_arrival(
+    conn: sqlite3.Connection, user_id: int, item: ParsedBillItem, past: list[dict[str, Any]]
+) -> tuple[str, int | None]:
+    """退款到账的那一行。只知道是哪家店、退了多少，要往前找是哪笔消费。"""
+    amount, minute, day = item.amount_cents, item.occurred_at[:16], item.occurred_at[:10]
+    before = [r for r in past if r["when"][:10] <= day]
+    paired = [r["expense_id"] for r in before if not r["voided"] and r["outcome"] == "refund_seen"]
+    for r in before:
+        if r["voided"] and r["outcome"] != "refund_seen":
+            if r["expense_id"] not in paired:
+                return "refund_seen", r["expense_id"]
+            paired.remove(r["expense_id"])
+
+    since = (_parse_dt(item.occurred_at) - timedelta(days=REFUND_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    # 手记的时间不一定准，所以当天的都算；退款之前的、离得近的优先
+    bills = sorted(_bills_between(conn, user_id, since, day), key=lambda b: b["occurred_at"][:16] > minute)
+    for b in bills:
+        if b["refunded_cents"] and _same_shop(b, item) and unexplained_refund(conn, b) == amount:
+            return "refund_matched", b["id"]  # 原消费行上就标着，或者手动填过
+    bills = [b for b in bills if b["status"] == "active"]
+    if bill := _refunded_in_full(conn, bills, item, f"{minute} 有同额 {money(amount)} 退款"):
+        return "refund_matched", bill["id"]
+
+    # 综合平台上能买好几家的东西，只凭平台名看不出退的是哪一笔
+    bigger = [
+        b for b in bills
+        if b["amount_cents"] > amount and _same_shop(b, item)
+        and not is_generic_merchant(b["merchant"]) and not is_generic_merchant(item.merchant)
+    ]
+    if len(bigger) != 1:
+        return "refund_unmatched", None
+    bill = bigger[0]
+    if unexplained_refund(conn, bill) < amount:
+        reason = f"{minute} 退了 {money(amount)}，已从这笔 {money(paid_cents(bill))} 里扣掉，请确认"
+        deduct_refund(conn, bill, bill["refunded_cents"] + amount, printed_cents(bill["bill_key"]), reason)
+    return "refund_matched", bill["id"]
+
+
+def _bills_between(conn: sqlite3.Connection, user_id: int, first: str, last: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT * FROM expenses
+        WHERE user_id = ? AND status != 'deleted' AND substr(occurred_at, 1, 10) BETWEEN ? AND ?
         ORDER BY occurred_at DESC, id DESC
         """,
-        (user_id, amount_cents, since, minute),
+        (user_id, first, last),
     ).fetchall()
 
-    core = merchant_core(merchant)
-    strong = [r for r in rows if core and merchant_core(r["merchant"]) and merchants_compatible(r["merchant"], merchant)]
-    refund_generic = is_generic_merchant(merchant)
-    weak = [r for r in rows if refund_generic or is_generic_merchant(r["merchant"])]
-    amount_text = f"¥{amount_cents / 100:.2f}"
-    if strong:
-        target, status = strong[0], "pending_confirm"
-        reason = f"{minute} 有同商户 {amount_text} 退款，已暂时移出总支出，请确认是否就是这笔"
-    elif len(weak) == 1:
-        target, status = weak[0], "active"
-        reason = f"{minute} 有一笔同额 {amount_text} 退款，请确认是否就是这笔（目前仍计入）"
-    else:
+
+def _same_shop(bill: sqlite3.Row, item: ParsedBillItem) -> bool:
+    named = merchant_core(bill["merchant"]) and merchant_core(item.merchant)
+    return bool(named) and merchants_compatible(bill["merchant"], item.merchant)
+
+
+def _refunded_in_full(
+    conn: sqlite3.Connection, bills: list[sqlite3.Row], item: ParsedBillItem, what: str
+) -> sqlite3.Row | None:
+    """在这些账单里找整笔退掉的那笔，找到就请人确认。bills 里最可能的排在前面；问过一次的不再问。"""
+    equal = [b for b in bills if item.amount_cents in (b["amount_cents"], paid_cents(b)) and not b["refund_at"]]
+    if same_shop := [b for b in equal if _same_shop(b, item)]:
+        _ask_if_refunded(conn, same_shop[0], item, what, sure=True)
+        return same_shop[0]
+    unclear = [b for b in equal if is_generic_merchant(item.merchant) or is_generic_merchant(b["merchant"])]
+    if len(unclear) != 1:
         return None
+    _ask_if_refunded(conn, unclear[0], item, what, sure=False)
+    return unclear[0]
+
+
+def _ask_if_refunded(conn: sqlite3.Connection, bill: sqlite3.Row, item: ParsedBillItem, what: str, sure: bool) -> None:
+    ask = "已暂时移出总支出，请确认是不是退了" if sure else "请确认是否就是这笔（目前仍计入）"
     conn.execute(
         """
         UPDATE expenses
         SET status = ?, needs_review = 1, review_kind = 'refund', review_reason = ?, refund_at = ?, updated_at = ?
         WHERE id = ?
         """,
-        (status, reason, minute, now_cst_str(), target["id"]),
+        ("pending_confirm" if sure else "active", f"{what}，{ask}", item.occurred_at[:16], now_cst_str(), bill["id"]),
     )
-    return target["id"]

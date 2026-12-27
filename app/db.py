@@ -5,9 +5,15 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
+
+if TYPE_CHECKING:
+    from app.auth import Actor
 
 CST = timezone(timedelta(hours=8))
+
+# 改了表结构就加一：服务启动时据此判断要不要先备份、再升级
+SCHEMA_VERSION = 3
 
 
 def now_cst_str() -> str:
@@ -137,6 +143,9 @@ CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     payment_aliases TEXT NOT NULL DEFAULT '[]',
+    role TEXT NOT NULL DEFAULT 'member',
+    password_hash TEXT NOT NULL DEFAULT '',
+    disabled_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -144,8 +153,49 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
     token_hash TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     device_label TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT NOT NULL DEFAULT '',
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+
+-- 设密码链接，用过即删。user_id 为空表示邀请新成员，对方设好密码后才建成员
+CREATE TABLE IF NOT EXISTS invites (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- 给程序用的密钥。scope: assistant（记账、查账、处理识别任务）| backup（只能下载备份）
+CREATE TABLE IF NOT EXISTS access_keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT NOT NULL,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_hint TEXT NOT NULL DEFAULT '',
+    user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    origin TEXT NOT NULL DEFAULT 'app',
+    last_used_at TEXT NOT NULL DEFAULT '',
+    revoked_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+-- 操作记录。topic: expense（账单改动，由触发器写入）| ledger（分类与规则）| account（成员、设备、密钥、备份）
+-- 同一次操作的改动共用一个 batch（等于其中最小的 id）；为空表示不是经由服务改的，例如直接用工具改了库
+CREATE TABLE IF NOT EXISTS activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch INTEGER,
+    at TEXT NOT NULL,
+    actor_kind TEXT NOT NULL DEFAULT '',
+    actor_id INTEGER,
+    actor_name TEXT NOT NULL DEFAULT '',
+    topic TEXT NOT NULL,
+    expense_id INTEGER,
+    before_json TEXT NOT NULL DEFAULT '',
+    after_json TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    undone_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS categories (
@@ -188,11 +238,13 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
     updated_at TEXT NOT NULL
 );
 
+-- amount_cents 是实际计入的金额。退过一部分款的，当初付的是 amount_cents + refunded_cents
 CREATE TABLE IF NOT EXISTS expenses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     external_id TEXT UNIQUE,
     user_id INTEGER NOT NULL REFERENCES users(id),
     amount_cents INTEGER NOT NULL,
+    refunded_cents INTEGER NOT NULL DEFAULT 0,
     occurred_at TEXT NOT NULL,
     category_id INTEGER NOT NULL REFERENCES categories(id),
     merchant TEXT NOT NULL DEFAULT '',
@@ -214,10 +266,38 @@ CREATE TABLE IF NOT EXISTS expenses (
     updated_at TEXT NOT NULL
 );
 
+-- 素材里认出的每一行，以及它最后怎么处理的。跳过的也留着，才查得到“那笔为什么没记上”
+-- item_json 是识别出的原样，bill_key 与 expenses 里的同义，outcome 的取值见 pipeline.py
+CREATE TABLE IF NOT EXISTS inbox_rows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    inbox_job_id INTEGER NOT NULL REFERENCES inbox_jobs(id) ON DELETE CASCADE,
+    file_index INTEGER,
+    bill_key TEXT NOT NULL,
+    item_json TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    expense_id INTEGER REFERENCES expenses(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+
+-- 漏记提示：说过“没花钱”的日子
+CREATE TABLE IF NOT EXISTS quiet_days (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    day TEXT NOT NULL,
+    PRIMARY KEY (user_id, day)
+);
+
+-- 漏记提示：说过“这次没有”的固定账单。month 为空表示以后都不提醒
+CREATE TABLE IF NOT EXISTS skipped_bills (
+    label TEXT NOT NULL,
+    month TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (label, month)
+);
+
 CREATE INDEX IF NOT EXISTS idx_expenses_occurred_at ON expenses(occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_expenses_status_review ON expenses(status, needs_review);
-CREATE INDEX IF NOT EXISTS idx_expenses_user_amount ON expenses(user_id, amount_cents, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_inbox_rows_job ON inbox_rows(inbox_job_id);
+CREATE INDEX IF NOT EXISTS idx_inbox_rows_bill_key ON inbox_rows(bill_key);
 """
 
 # 旧库升级：缺列则补列。索引依赖新列，必须在补列之后再建。
@@ -229,16 +309,71 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("expenses", "bill_key", "TEXT NOT NULL DEFAULT ''"),
     ("expenses", "refund_at", "TEXT NOT NULL DEFAULT ''"),
     ("expenses", "status_before_delete", "TEXT NOT NULL DEFAULT ''"),
+    ("expenses", "refunded_cents", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "role", "TEXT NOT NULL DEFAULT 'member'"),
+    ("users", "password_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("users", "disabled_at", "TEXT NOT NULL DEFAULT ''"),
+    ("auth_tokens", "last_seen_at", "TEXT NOT NULL DEFAULT ''"),
 ]
 
-POST_MIGRATION_SQL = """
-CREATE INDEX IF NOT EXISTS idx_expenses_bill_key ON expenses(bill_key);
-CREATE INDEX IF NOT EXISTS idx_expenses_duplicate_of ON expenses(duplicate_of_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_request_id ON inbox_jobs(request_id) WHERE request_id IS NOT NULL;
-"""
+# 这几项变了才算“改了账单”，恢复前也用它们判断后来有没有人再改过
+EXPENSE_TRACKED = (
+    "user_id", "amount_cents", "refunded_cents", "occurred_at", "category_id", "merchant", "note", "status",
+)
+# 记录改动时连同这些一起存下来，恢复时才能还原到完全一样的状态
+EXPENSE_SNAPSHOT = (
+    *EXPENSE_TRACKED, "raw_excerpt", "image_path", "needs_review", "review_kind", "review_reason",
+    "duplicate_of_id", "reviewed", "refund_at", "status_before_delete",
+)
+
+
+def _row_json(alias: str) -> str:
+    return "json_object(" + ", ".join(f"'{c}', {alias}.{c}" for c in EXPENSE_SNAPSHOT) + ")"
+
+
+_SQL_NOW_CST = "strftime('%Y-%m-%d %H:%M:%S', 'now', '+8 hours')"
+
+# 触发器会引用表里的列，改表结构前必须先卸掉；升级时回填旧数据也不该算成“有人改了账”。
+# 每次启动都卸掉重建，保证与上面的字段清单一致。
+DROP_TRIGGERS_SQL = [
+    "DROP TRIGGER IF EXISTS trg_expense_created",
+    "DROP TRIGGER IF EXISTS trg_expense_changed",
+]
+
+LATE_INDEXES_SQL = [
+    "DROP INDEX IF EXISTS idx_expenses_user_amount",  # 旧版按计入金额建的；找同一笔账要按当初付的金额
+    "CREATE INDEX IF NOT EXISTS idx_expenses_user_paid"
+    " ON expenses(user_id, amount_cents + refunded_cents, occurred_at)",
+    "CREATE INDEX IF NOT EXISTS idx_expenses_job ON expenses(inbox_job_id)",
+    "CREATE INDEX IF NOT EXISTS idx_expenses_bill_key ON expenses(bill_key)",
+    "CREATE INDEX IF NOT EXISTS idx_expenses_duplicate_of ON expenses(duplicate_of_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_request_id ON inbox_jobs(request_id) WHERE request_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_activity_batch ON activity(batch)",
+]
+
+CREATE_TRIGGERS_SQL = [
+    f"""
+    CREATE TRIGGER trg_expense_created AFTER INSERT ON expenses
+    BEGIN
+        INSERT INTO activity (at, topic, expense_id, after_json)
+        VALUES ({_SQL_NOW_CST}, 'expense', NEW.id, {_row_json("NEW")});
+    END
+    """,
+    f"""
+    CREATE TRIGGER trg_expense_changed AFTER UPDATE ON expenses
+    WHEN {" OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in EXPENSE_TRACKED)}
+    BEGIN
+        INSERT INTO activity (at, topic, expense_id, before_json, after_json)
+        VALUES ({_SQL_NOW_CST}, 'expense', NEW.id, {_row_json("OLD")}, {_row_json("NEW")});
+    END
+    """,
+]
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
+    for statement in DROP_TRIGGERS_SQL:
+        conn.execute(statement)
+
     added: set[tuple[str, str]] = set()
     for table, column, ddl in ADDED_COLUMNS:
         existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -290,25 +425,88 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE expenses SET source = 'assistant' WHERE source = 'muse'")
         conn.execute("UPDATE inbox_jobs SET provider_used = 'assistant' WHERE provider_used = 'muse'")
 
-    conn.executescript(POST_MIGRATION_SQL)
+    if ("users", "role") in added:
+        # 旧版没有管理员，由 .env 里排第一位的成员（最早建的那个）接任
+        conn.execute("UPDATE users SET role = 'admin' WHERE id = (SELECT MIN(id) FROM users)")
+
+    if ("expenses", "refunded_cents") in added:
+        _backfill_inbox_rows(conn)
+
+    for statement in (*LATE_INDEXES_SQL, *CREATE_TRIGGERS_SQL):
+        conn.execute(statement)
+
+
+def _backfill_inbox_rows(conn: sqlite3.Connection) -> None:
+    """旧版没有逐行留底，先把记成账的那些行按账单补出来：识别记录里看得到，重新识别时也有得对照。"""
+    for e in conn.execute(
+        """
+        SELECT e.*, j.files_json, c.name AS category_name FROM expenses e
+        JOIN inbox_jobs j ON j.id = e.inbox_job_id
+        JOIN categories c ON c.id = e.category_id
+        ORDER BY e.id
+        """
+    ).fetchall():
+        # bill_key 里是截图上原来的样子，账单后来可能改过
+        key = e["bill_key"] or f"{e['user_id']}|{e['occurred_at'][:16]}|{e['amount_cents']}|{e['merchant']}"
+        _, when, cents, merchant = key.split("|", 3)
+        item = {
+            "occurred_at": when + e["occurred_at"][len(when):], "has_clock": len(when) == 16,
+            "amount_cents": int(cents), "tx_type": "expense", "merchant": merchant, "note": e["note"],
+            "raw_excerpt": e["raw_excerpt"], "category_name": e["category_name"], "confidence": "high",
+        }
+        paths = [f.get("rel_path") for f in json.loads(e["files_json"] or "[]")]
+        conn.execute(
+            """
+            INSERT INTO inbox_rows (inbox_job_id, file_index, bill_key, item_json, outcome, expense_id, created_at)
+            VALUES (?, ?, ?, ?, 'recorded', ?, ?)
+            """,
+            (
+                e["inbox_job_id"], paths.index(e["image_path"]) if e["image_path"] in paths else None,
+                key, json.dumps(item, ensure_ascii=False), e["id"], e["created_at"],
+            ),
+        )
+
+
+class Connection(sqlite3.Connection):
+    """记着这次操作从操作记录的哪一条开始，好把编号告诉网页，让人一键撤销。"""
+
+    mark = 0
+
+    def batch(self) -> int | None:
+        """这次操作的编号，要在改完之后取；什么都没改就是 None。"""
+        return self.execute("SELECT MIN(id) FROM activity WHERE id > ?", (self.mark,)).fetchone()[0]
 
 
 class Database:
     def __init__(self, db_path: Path):
         self.db_path = db_path
 
-    def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+    def connect(self) -> Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, factory=Connection)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=10000;")
         return conn
 
     @contextmanager
-    def session(self) -> Iterator[sqlite3.Connection]:
+    def session(self, actor: Actor | None = None) -> Iterator[Connection]:
+        """
+        actor：这次写入算谁的操作，期间产生的操作记录会归为一次、记在这个人名下。会改账单、分类或账号的地方都要传。
+
+        传了 actor 会立刻占住写锁，所以里面不要做耗时的事，也不要再开另一个会写库的 session。
+        """
         conn = self.connect()
         try:
+            if actor:
+                # 先占写锁再记起点，别人同时写入的记录才不会算到这个人头上
+                conn.execute("BEGIN IMMEDIATE")
+                conn.mark = conn.execute("SELECT COALESCE(MAX(id), 0) FROM activity").fetchone()[0]
             yield conn
+            if actor:
+                conn.execute(
+                    "UPDATE activity SET batch = ?, actor_kind = ?, actor_id = ?, actor_name = ? WHERE id > ?",
+                    (conn.batch(), actor.kind, actor.ref_id, actor.name, conn.mark),
+                )
             conn.commit()
         except Exception:
             conn.rollback()
@@ -316,20 +514,29 @@ class Database:
         finally:
             conn.close()
 
+    def needs_upgrade(self) -> bool:
+        """是不是旧版留下的账本。空库或还没建库不算。"""
+        if not self.db_path.exists():
+            return False
+        with self.session() as conn:
+            has_ledger = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'expenses'").fetchone()
+            return bool(has_ledger) and conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
+
     def init_and_seed(self, member_names: list[str], couple_aliases: list[str]) -> None:
+        """建表、升级、放入默认数据。外部请改用 backup.open_database()，它会在升级前先备份。"""
         now = now_cst_str()
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            # 补列和回填放在同一个事务里，中途断电不会留下只升级了一半的账本
+            conn.execute("BEGIN IMMEDIATE")
             _migrate(conn)
 
-            # Seed users
-            for name in member_names:
-                existing = conn.execute("SELECT id FROM users WHERE name = ?", (name,)).fetchone()
-                if not existing:
-                    aliases = sorted({name, *couple_aliases})
+            # .env 里的成员只在账本还没有任何成员时使用；之后加人走邀请，改 .env 不会再多出一个人
+            if not conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                for name in dict.fromkeys(member_names):
                     conn.execute(
                         "INSERT INTO users (name, payment_aliases, created_at) VALUES (?, ?, ?)",
-                        (name, json.dumps(aliases, ensure_ascii=False), now),
+                        (name, json.dumps(sorted({name, *couple_aliases}), ensure_ascii=False), now),
                     )
 
             # Seed categories if empty
@@ -376,6 +583,7 @@ class Database:
                                 now,
                             ),
                         )
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def auto_expire_stale_review_flags(self, hours: int = 72) -> int:
         """

@@ -26,6 +26,7 @@ from app.ledger import is_family_transfer, is_generic_merchant, merchant_core, m
 from app.main import create_app
 
 FAKE_MODEL = AIModel("主模型", "gemini", "fake-model", "http://model.test", "fake-key")
+PASSWORD = "correct-horse-1"
 TODAY = datetime.now(CST).replace(hour=12, minute=0, second=0, microsecond=0)
 
 
@@ -48,6 +49,29 @@ class Env:
         self.hdr: dict[str, str] = {}
         self.assistant = {"Authorization": "Bearer test_assistant_tok"}
         self._img = 0
+
+    def restart(self) -> None:
+        """改了配置后重启服务，数据保持不变。"""
+        self.drop_background_work()
+        self.app = create_app(self.cfg)
+        self.db, self.processor = self.app.state.db, self.app.state.processor
+        self.client._transport = httpx.ASGITransport(app=self.app)
+
+    def drop_background_work(self) -> None:
+        for task in self.processor._tasks:
+            task.cancel()
+
+    async def sign_in(self, path: str, expect: int = 200, **body: Any) -> dict[str, str]:
+        """登录类接口只通过 Cookie 发凭证；这里取出来放进请求头，方便同时扮演好几个人。"""
+        r = await self.client.post(f"/api/v1/auth/{path}", json=body)
+        self.client.cookies.clear()
+        assert r.status_code == expect, f"{path} -> {r.status_code}: {r.text}"
+        return {"Authorization": f"Bearer {r.cookies['jz_token']}"} if expect == 200 else {}
+
+    async def join(self, **who: Any) -> dict[str, str]:
+        """管理员发链接，对方设好密码。who: name=新成员 或 user_id=已有成员"""
+        link = await self.req("POST", "/members/invites", 201, json=who)
+        return await self.sign_in("invite/accept", token=link["token"], password="another-pass-9")
 
     async def req(self, method: str, path: str, expect: int | None = None, **kw: Any) -> Any:
         kw.setdefault("headers", self.hdr)
@@ -96,21 +120,21 @@ class Env:
 
 
 @asynccontextmanager
-async def env():
+async def env(**overrides: Any):
     with tempfile.TemporaryDirectory() as tmp:
-        cfg = Settings(
-            data_dir=Path(tmp), pair_code="246810", assistant_api_token="test_assistant_tok",
+        options: dict[str, Any] = dict(
+            data_dir=Path(tmp), setup_code="SETUP246", assistant_api_token="test_assistant_tok",
             family_members=["Alice", "小波"], couple_aliases=["老婆", "老公"],
             ai_models=[FAKE_MODEL], ai_problems=[],
         )
+        cfg = Settings(**{**options, **overrides})
         cfg.ensure_dirs()
         app = create_app(cfg)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
             e = Env(app, cfg, client)
-            tok = await e.req("POST", "/auth/pair", 200, json={"pair_code": "246810", "user_name": "Alice"})
-            e.hdr = {"Authorization": f"Bearer {tok['token']}"}
-            client.cookies.clear()
+            e.hdr = await e.sign_in("setup", code="setup246", name="Alice", password=PASSWORD)
             yield e
+            e.drop_background_work()
 
 
 # === 去重：不多算，也不少算 ===
@@ -430,19 +454,6 @@ async def test_member_attribution_and_validation():
         await e.req("POST", "/categories", 409, json={"name": "孩子"})
 
 
-async def test_pairing_is_throttled_and_public_example_token_rejected():
-    async with env() as e:
-        codes = []
-        for i in range(8):
-            r = await e.client.post("/api/v1/auth/pair", json={"pair_code": f"{i:04d}", "user_name": "Alice"})
-            codes.append(r.status_code)
-        assert codes == [403] * 5 + [429] * 3
-        e.cfg.assistant_api_token = "jz_muse_secret_change_me"
-        await e.req("GET", "/meta", 401, headers={"Authorization": "Bearer jz_muse_secret_change_me"})
-        tok = e.hdr["Authorization"].split()[1]
-        await e.req("GET", f"/export/csv?token={tok}", 401, headers={})
-
-
 def test_old_database_is_upgraded_in_place():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "old.db"
@@ -450,12 +461,13 @@ def test_old_database_is_upgraded_in_place():
         db.init_and_seed(["Alice"], [])
         now = now_cst_str()
         conn = sqlite3.connect(path)
-        for idx in ("idx_expenses_bill_key", "idx_inbox_request_id"):
-            conn.execute(f"DROP INDEX {idx}")
+        for obj in ("INDEX idx_expenses_bill_key", "INDEX idx_inbox_request_id", "INDEX idx_expenses_user_paid",
+                    "TRIGGER trg_expense_created", "TRIGGER trg_expense_changed"):
+            conn.execute(f"DROP {obj}")
         for table, col in (
             ("merchant_rules", "origin"), ("inbox_jobs", "request_id"), ("inbox_jobs", "result_json"),
             ("expenses", "review_kind"), ("expenses", "bill_key"), ("expenses", "refund_at"),
-            ("expenses", "status_before_delete"),
+            ("expenses", "status_before_delete"), ("expenses", "refunded_cents"),
         ):
             conn.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
         conn.execute("ALTER TABLE expenses RENAME COLUMN reviewed TO reviewed_by_muse")

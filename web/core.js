@@ -1,0 +1,196 @@
+// 各页面共用的基础：状态、接口请求、轻提示、弹窗。
+
+export const $ = (id) => document.getElementById(id);
+
+// 浏览器可能还缓存着上一版的网页，和新脚本对不上时自动刷新一次，免得从主屏幕打开是白屏
+if (!$("auth-screen") && !$("admin-shell") && !sessionStorage.getItem("jz_reloaded")) {
+  sessionStorage.setItem("jz_reloaded", "1");
+  location.reload();
+}
+
+export const state = {
+  actor: null, // 我是谁：{ user_id, user_name, role, has_password }
+  users: [],
+  categories: [],
+  ai: null, // 谁来识别截图和一句话：见 /meta 的 ai.recognizer
+};
+
+export function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function todayStr() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/** 是不是从主屏幕图标打开的。iPhone 上它和 Safari 各存各的登录状态。 */
+export function isStandalone() {
+  return Boolean(navigator.standalone) || matchMedia("(display-mode: standalone)").matches;
+}
+
+/** duration 不给就按字数算，长的报错多留一会儿才读得完 */
+export function showToast(msg, actionText = "", onAction = null, duration = Math.max(3200, msg.length * 110)) {
+  const box = $("toast-container");
+  const el = document.createElement("div");
+  el.className = "toast";
+  const span = document.createElement("span");
+  span.textContent = msg;
+  el.appendChild(span);
+  if (actionText && onAction) {
+    const btn = document.createElement("button");
+    btn.className = "toast-action";
+    btn.textContent = actionText;
+    btn.onclick = () => {
+      el.remove();
+      onAction();
+    };
+    el.appendChild(btn);
+  }
+  box.appendChild(el);
+  setTimeout(() => el.remove(), duration);
+}
+
+/** 给按钮事件统一兜底：任何接口失败都要让人看到原因，而不是点了没反应。 */
+export function guarded(fn) {
+  return async (...args) => {
+    try {
+      return await fn(...args);
+    } catch (err) {
+      showToast(err.message || "操作失败，请重试");
+    }
+  };
+}
+
+/* ================= 接口请求 ================= */
+
+export class AuthError extends Error {}
+
+// 旧版把登录凭证存在 localStorage 里；现在只用 Cookie，网页脚本读不到，更安全。
+// 升级后第一次打开时旧凭证先留着兜底，确认 Cookie 可用就删掉。
+const LEGACY_TOKEN_KEY = "jz_auth_token";
+let legacyToken = localStorage.getItem(LEGACY_TOKEN_KEY) || "";
+
+export function forgetLegacyToken() {
+  legacyToken = "";
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
+}
+
+export async function retireLegacyToken() {
+  if (!legacyToken) return;
+  const resp = await fetch("/api/v1/meta").catch(() => null);
+  if (resp?.ok) forgetLegacyToken();
+}
+
+async function request(path, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (legacyToken) headers["Authorization"] = `Bearer ${legacyToken}`;
+  let resp;
+  try {
+    resp = await fetch(path, { ...options, headers });
+  } catch {
+    throw new Error("网络不通，请稍后重试");
+  }
+  if (resp.status === 401) {
+    forgetLegacyToken();
+    document.dispatchEvent(new Event("signed-out")); // 记账页显示登录框，管理后台跳去登录
+    throw new AuthError("请重新登录");
+  }
+  return resp;
+}
+
+export async function api(path, { json, ...options } = {}) {
+  if (json !== undefined) {
+    options.headers = { ...(options.headers || {}), "Content-Type": "application/json" };
+    options.body = JSON.stringify(json);
+  }
+  const resp = await request(path, options);
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data.error || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+/** 下载文件。主屏幕全屏模式下直接打开文件会没有返回键，iPhone 上优先用系统分享面板存到“文件”。 */
+export async function saveFile(path, filename, type) {
+  const resp = await request(path);
+  if (!resp.ok) {
+    const data = await resp.json().catch(() => ({}));
+    throw new Error(data.error || `下载失败 (${resp.status})`);
+  }
+  const file = new File([await resp.blob()], filename, { type });
+  if (!navigator.canShare?.({ files: [file] })) {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(file);
+    link.download = file.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+    return;
+  }
+  const share = () =>
+    navigator.share({ files: [file] }).catch((err) => {
+      if (err.name === "AbortError") return;
+      if (err.name !== "NotAllowedError") throw err;
+      // 文件大、下载久了，系统会忘记这是用户点出来的，需要再点一下
+      showToast("文件准备好了", "保存", guarded(share), 60000);
+    });
+  await share();
+}
+
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // 用 IP 访问时不是 HTTPS，浏览器不给剪贴板接口，退回老办法
+    const box = document.createElement("textarea");
+    box.value = text;
+    box.className = "sr-only";
+    document.body.append(box);
+    box.select();
+    const ok = document.execCommand("copy");
+    box.remove();
+    return ok;
+  }
+}
+
+/* ================= 弹窗 ================= */
+
+/** 现在开着的是不是叫这个名字的弹窗 */
+export const isModalOpen = (name) => Boolean(name) && $("modal-sheet").dataset.name === name;
+
+/**
+ * name：给弹窗起个名字，同一个弹窗重画时还停在原来滚到的地方，如往下翻出更早的、处理完其中一行。
+ * sticky：点空白处或按 Esc 不会关，用在关掉就找不回来的内容上，如只显示一次的密钥
+ */
+export function openModal(innerHtml, { name = "", sticky = false } = {}) {
+  const sheet = $("modal-sheet");
+  const place = isModalOpen(name) ? sheet.scrollTop : 0;
+  sheet.innerHTML = innerHtml;
+  sheet.dataset.name = name;
+  sheet.scrollTop = place;
+  $("modal-backdrop").classList.remove("hidden");
+  $("modal-backdrop").classList.toggle("is-sticky", sticky);
+}
+
+export function closeModal() {
+  $("modal-backdrop").classList.add("hidden");
+  $("modal-sheet").innerHTML = "";
+  $("modal-sheet").dataset.name = "";
+}
+
+const dismiss = () => $("modal-backdrop").classList.contains("is-sticky") || closeModal();
+$("modal-backdrop").addEventListener("click", (e) => {
+  if (e.target === $("modal-backdrop")) dismiss();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") dismiss();
+});

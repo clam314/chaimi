@@ -12,13 +12,13 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/png" href="/icon-192.png" />
   <title>柴米 · 家里小账本</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=2" />
 </head>
 <body>
-  <!-- 首次配对页 -->
-  <div id="pair-screen" class="pair-screen hidden">
-    <div class="pair-card">
-      <div class="pair-brand-mark">
+  <!-- 登录 / 首次设置 / 打开设密码链接，三种情况共用，见 account.js -->
+  <div id="auth-screen" class="auth-screen hidden">
+    <form id="auth-form" class="auth-card">
+      <div class="auth-brand-mark">
         <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
           <rect width="48" height="48" rx="15" fill="#1C1917" />
           <circle cx="24" cy="19.5" r="8" fill="#E07A38" />
@@ -26,17 +26,20 @@
           <path d="M15 32.5h18M18 37h12" stroke="#F5F3EE" stroke-opacity="0.5" stroke-width="2.2" stroke-linecap="round" />
         </svg>
       </div>
-      <div class="pair-eyebrow">CHAIMI LEDGER</div>
+      <div class="auth-eyebrow">CHAIMI LEDGER</div>
       <h1>柴米 · 家里小账本</h1>
-      <p class="pair-sub">选择你的身份并输入家庭口令，本机长期免登录</p>
-      <div id="pair-members" class="pair-members"></div>
-      <div class="pair-input-wrap">
-        <input id="pair-code-input" type="password" inputmode="numeric" placeholder="输入家庭配对口令" autocomplete="off" />
+      <p id="auth-sub" class="auth-sub"></p>
+      <input id="auth-code" class="auth-input hidden" type="text" placeholder="首次设置口令" aria-label="首次设置口令" autocomplete="off" autocapitalize="characters" spellcheck="false" />
+      <input id="auth-name" class="auth-input" name="username" type="text" placeholder="名字" aria-label="名字" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="20" required />
+      <div class="password-wrap">
+        <input id="auth-password" class="auth-input" name="password" type="password" placeholder="密码" aria-label="密码" autocomplete="current-password" required />
+        <button type="button" class="reveal-btn">显示</button>
       </div>
-      <button id="pair-submit-btn" type="button" class="btn-primary full-width">进入账本</button>
-      <button id="pair-cancel-btn" type="button" class="btn-ghost full-width mt-8 hidden">返回账本</button>
-      <div id="pair-error" class="form-error"></div>
-    </div>
+      <button id="auth-submit-btn" type="submit" class="btn-primary full-width">登录</button>
+      <div id="auth-error" class="form-error" role="alert"></div>
+      <p id="auth-help" class="hint-text mt-12"></p>
+      <button id="auth-switch-btn" type="button" class="btn-ghost full-width mt-8 hidden"></button>
+    </form>
   </div>
 
   <!-- 主应用容器 -->
@@ -171,6 +174,15 @@
           <div id="review-list-container" class="review-list hidden"></div>
         </div>
 
+        <!-- 可能漏记的：断档的日子、没出现的固定账单 -->
+        <details id="hints-wrap" class="review-wrap hidden">
+          <summary class="banner-card banner-info">
+            <span id="hints-title"></span>
+            <span class="banner-chevron"></span>
+          </summary>
+          <div id="hints-list" class="review-list"></div>
+        </details>
+
         <!-- 筛选搜索舱 -->
         <div class="filter-card">
           <div class="filter-row">
@@ -187,8 +199,27 @@
           </div>
         </div>
 
+        <div class="list-tools">
+          <button type="button" id="pick-btn" class="btn-mini">多选</button>
+          <button type="button" id="records-btn" class="btn-mini hidden">识别记录</button>
+          <button type="button" id="trash-btn" class="btn-mini">回收站</button>
+        </div>
+
         <!-- 按日分组流水列表 -->
         <div id="expenses-timeline" class="timeline-list"></div>
+      </div>
+
+      <!-- 多选时的操作条 -->
+      <div id="pick-bar" class="pick-bar hidden">
+        <div class="pick-bar-row">
+          <strong id="pick-summary"></strong>
+          <button type="button" id="pick-all-btn" class="btn-mini"></button>
+        </div>
+        <div class="pick-bar-row">
+          <button type="button" id="pick-move-btn" class="btn-outline">改分类</button>
+          <button type="button" id="pick-del-btn" class="btn-outline is-alert">删除</button>
+          <button type="button" id="pick-exit-btn" class="btn-outline">退出</button>
+        </div>
       </div>
     </section>
 
@@ -233,7 +264,7 @@
         <header class="page-header">
           <div>
             <h2>偏好与管理</h2>
-            <p class="page-subtitle">身份、自动归类记忆与分类设置</p>
+            <p class="page-subtitle">账号、自动归类记忆与分类设置</p>
           </div>
         </header>
 
@@ -242,12 +273,13 @@
             <div class="identity-info">
               <div id="current-actor-avatar" class="member-avatar">A</div>
               <div>
-                <div class="identity-label">当前记账身份</div>
                 <strong id="current-actor-name" class="identity-name">-</strong>
+                <div id="current-actor-role" class="identity-label"></div>
               </div>
             </div>
-            <button type="button" id="switch-user-btn" class="btn-outline">切换成员</button>
+            <button type="button" id="sign-out-btn" class="btn-outline">退出登录</button>
           </div>
+          <div id="account-rows" class="nav-rows"></div>
         </div>
 
         <div class="section-card">
@@ -259,6 +291,17 @@
             <button type="button" id="add-rule-open-btn" class="btn-pill-action">+ 新增</button>
           </div>
           <div id="rules-list" class="rules-list"></div>
+        </div>
+
+        <!-- 有点过“不再提醒”的才显示 -->
+        <div id="muted-card" class="section-card hidden">
+          <div class="section-header">
+            <div>
+              <h3>不再提醒的固定账单</h3>
+              <p class="hint-text">这些账单没出现时，流水页不会提示漏记</p>
+            </div>
+          </div>
+          <div id="muted-list" class="rules-list"></div>
         </div>
 
         <div class="section-card">
@@ -280,11 +323,10 @@
         <div class="section-card">
           <div class="section-header">
             <div>
-              <h3>AI 识别与外部助理</h3>
-              <p class="hint-text">当前服务端模型与外部助理连通状态</p>
+              <h3>AI 识别</h3>
+              <p id="ai-status" class="hint-text"></p>
             </div>
           </div>
-          <div id="ai-status-list" class="rules-list"></div>
         </div>
 
         <div class="section-card">
@@ -355,6 +397,6 @@
   <!-- 轻提示 Toast -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=2"></script>
 </body>
 </html>

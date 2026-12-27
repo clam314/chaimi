@@ -4,24 +4,30 @@ import asyncio
 import json
 import logging
 import sqlite3
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Coroutine
 
 from app.ai import AIUnavailableError, ParsedBillItem, default_category_name, parse_with_ai
+from app.auth import Actor
 from app.config import Settings
 from app.db import CST, Database, now_cst_str
 from app.ledger import (
     LARGE_TRANSFER_CENTS,
-    apply_refund,
+    apply_refund_mark,
     find_cross_screenshot_duplicate,
     find_overlapping_rows,
+    follow_merge,
     hand_recorded_candidates,
     is_family_transfer,
     is_personal_payee,
     make_bill_key,
     match_merchant_rule,
     merchants_compatible,
+    money,
+    paid_cents,
+    settle_refund,
 )
 
 logger = logging.getLogger("jizhang.pipeline")
@@ -30,87 +36,123 @@ IMAGE_CONCURRENCY = 3
 MAX_RETRY_BACKOFF_SECONDS = 6 * 3600
 MAX_RETRIES = 30  # 退避封顶 6 小时，30 次约覆盖一周的断网/欠费
 
+MODEL_ACTOR = Actor("system", "自动识别")
+
+# 识别出的每一行最后怎么处理的（inbox_rows.outcome）。网页和助理看到的就是这里的说法
+OUTCOMES = {
+    "recorded": "记了一笔",
+    "differs": "重新识别的结果和记下的不一样",
+    "missing": "上次记的，重新识别时没再认出这一行",
+    "overlap": "之前处理过，没有重复记",
+    "income": "收入，不算支出",
+    "repayment": "还款、提现或理财，不算支出",
+    "family": "家里人之间转账，不算支出",
+    "refund_matched": "退款，已对应到当初那笔账",
+    "refund_seen": "和另一行说的是同一笔退款",
+    "refund_unmatched": "退款，没找到是哪一笔",
+    "refunded": "买了又全退了",
+}
+# 已经动过账的行，重新识别时不能推倒重来
+_SETTLED = ("recorded", "differs", "missing", "refund_matched")
+
+_COUNTED_AS = {
+    "recorded": ("inserted_count",),
+    "differs": ("inserted_count",),
+    "missing": ("inserted_count",),
+    "overlap": ("skipped_overlap",),
+    "refund_matched": ("refunds_matched",),
+    "refund_unmatched": ("refunds_unmatched", "skipped_non_expense"),
+}
+
 EMPTY_SUMMARY = {
     "inserted_count": 0,
     "skipped_non_expense": 0,
     "skipped_overlap": 0,
     "flagged_review": 0,
     "refunds_matched": 0,
+    "refunds_unmatched": 0,
 }
 
 
-def _family_aliases(conn: sqlite3.Connection, settings: Settings) -> list[str]:
-    aliases = set(settings.couple_aliases)
-    for row in conn.execute("SELECT name, payment_aliases FROM users").fetchall():
-        aliases.add(row["name"])
-        aliases.update(json.loads(row["payment_aliases"] or "[]"))
-    return [a for a in aliases if a]
+def family_aliases(conn: sqlite3.Connection, settings: Settings) -> list[str]:
+    """家里人在微信、支付宝里可能出现的所有名字，转给这些名字的钱算内部互转。停用的人也算，旧截图里还会有。"""
+    aliases = list(settings.couple_aliases)
+    for row in conn.execute("SELECT name, payment_aliases FROM users ORDER BY id").fetchall():
+        aliases += [row["name"], *json.loads(row["payment_aliases"] or "[]")]
+    return list(dict.fromkeys(a for a in aliases if a))
 
 
 def ingest_parsed_items(
     conn: sqlite3.Connection,
     settings: Settings,
-    user_id: int,
-    source: str,
+    job: sqlite3.Row,
+    file_index: int | None,
     items: list[ParsedBillItem],
-    inbox_job_id: int | None = None,
-    image_path: str = "",
-    collapse_identical: bool = False,
 ) -> dict[str, Any]:
     """
-    把“同一张截图”或“同一句话”识别出的账单按确定性规则落库，在调用方事务内执行。
+    把“同一张截图”或“同一句话”识别出的账单按确定性规则落库，在调用方事务内执行。每一行怎么处理的都记进 inbox_rows。
 
-    collapse_identical：条目来自多张截图却分不清出自哪张时设为 True，批内完全相同的行按重叠行丢弃。
+    file_index：任务里的第几张图。一句话，或者条目来自多张图却分不清出自哪张时为 None；
+    后一种情况下，批内完全相同的行按重叠行丢弃。
     """
-    now = now_cst_str()
-    from_image = source == "ai_image"
+    now, user_id = now_cst_str(), job["user_id"]
+    files = json.loads(job["files_json"] or "[]")
+    from_image = bool(files)
+    image_path = files[file_index]["rel_path"] if file_index is not None else ""
     summary: dict[str, Any] = {**EMPTY_SUMMARY, "inserted_ids": []}
 
-    cat_rows = conn.execute(
-        "SELECT id, name FROM categories ORDER BY is_active DESC, sort_order ASC, id ASC"
-    ).fetchall()
-    cat_by_name = {r["name"]: r["id"] for r in cat_rows}
-    fallback_cat_id = cat_by_name[default_category_name([r["name"] for r in cat_rows])]
-    aliases = _family_aliases(conn, settings)
+    def keep(item: ParsedBillItem, outcome: str, expense_id: int | None = None) -> None:
+        conn.execute(
+            """
+            INSERT INTO inbox_rows (inbox_job_id, file_index, bill_key, item_json, outcome, expense_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (job["id"], file_index, _key(user_id, item), _item_json(item), outcome, expense_id, now),
+        )
+        for name in _COUNTED_AS.get(outcome, ("skipped_non_expense",)):
+            summary[name] += 1
+
+    # Step 0: 重新识别的图，先和上次的结果对照，只处理剩下的行
+    items, batch_rows = _compare_with_last_time(conn, job, file_index, items)
+    claimed = {eid for eid, _ in batch_rows}
     # 只与本批之前已有的记录比对，本批内部的重复单独处理
     baseline_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM expenses").fetchone()[0]
-    claimed: set[int] = set()
+    last_row_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM inbox_rows").fetchone()[0]
+    aliases = family_aliases(conn, settings)
 
     # Step 1: 过滤非消费与家庭内部互转；退款留到最后与原消费配对
-    refunds: list[ParsedBillItem] = []
-    candidates: list[tuple[ParsedBillItem, str]] = []
+    refunds: list[tuple[ParsedBillItem, int | None]] = []
+    candidates: list[ParsedBillItem] = []
     for item in items:
-        if item.tx_type == "refund":
-            refunds.append(item)
+        if item.tx_type in ("income", "repayment"):
+            keep(item, item.tx_type)
             continue
-        if (
-            item.tx_type in ("income", "repayment")
-            or item.amount_cents <= 0
-            or (item.tx_type == "transfer" and is_family_transfer(item.merchant, aliases))
-        ):
-            summary["skipped_non_expense"] += 1
+        if item.tx_type == "transfer" and is_family_transfer(item.merchant, aliases):
+            keep(item, "family")
             continue
-
+        if item.voided and not from_image:
+            item = replace(item, refunded_cents=0)  # 一句话里没有“原消费行”，说的就是退款这件事
         # Step 2: 连续滚动截图的重叠行去重（仅限截图来源）
-        bill_key = ""
-        if from_image:
-            bill_key = make_bill_key(user_id, item.occurred_at, item.has_clock, item.amount_cents, item.merchant)
-            seen_id = find_overlapping_rows(conn, bill_key, baseline_id, claimed)
+        seen_id = None
+        if from_image and (item.tx_type != "refund" or item.voided):
+            seen_id = find_overlapping_rows(conn, _key(user_id, item), baseline_id, claimed)
             if seen_id is not None:
                 claimed.add(seen_id)
-                summary["skipped_overlap"] += 1
-                continue
-        candidates.append((item, bill_key))
+        if item.tx_type == "refund":
+            refunds.append((item, seen_id))
+        elif seen_id is not None:
+            keep(item, "overlap", seen_id)
+            apply_refund_mark(conn, seen_id, item)
+        else:
+            candidates.append(item)
 
     # Step 3: “先手记、后补截图”撞车配对。按时间差从小到大一对一分配：一笔手记只能抵一行截图
     hand_match: dict[int, sqlite3.Row] = {}
     if from_image:
         pairs = [
             (gap, idx, row)
-            for idx, (item, _) in enumerate(candidates)
-            for gap, row in hand_recorded_candidates(
-                conn, user_id, item.amount_cents, item.occurred_at, baseline_id
-            )
+            for idx, item in enumerate(candidates)
+            for gap, row in hand_recorded_candidates(conn, user_id, item, baseline_id)
         ]
         taken: set[int] = set()
         for _, idx, row in sorted(pairs, key=lambda p: (p[0], p[1])):
@@ -118,27 +160,14 @@ def ingest_parsed_items(
                 hand_match[idx] = row
                 taken.add(row["id"])
 
-    batch_rows: list[tuple[int, ParsedBillItem]] = []
-    for idx, (item, bill_key) in enumerate(candidates):
+    for idx, item in enumerate(candidates):
         # Step 4: 熟店/收款人记忆
-        category_id = cat_by_name.get(item.category_name, fallback_cat_id)
-        note, confidence, reason = item.note, item.confidence, item.low_confidence_reason
-        rule = match_merchant_rule(conn, item.merchant, item.note, item.amount_cents)
-        if rule and rule["origin"] != "user":
-            # 内置品牌规则只在“看不出买了什么”时兜底：山姆买的奶粉应归孩子，不能因为是山姆就归吃喝。
-            # 带金额区间的内置规则（小额物业=停车费）是 AI 不掌握的经验，始终生效。
-            bounded = rule["min_amount_cents"] is not None or rule["max_amount_cents"] is not None
-            if item.note and item.confidence == "high" and not bounded:
-                rule = None
-        if rule:
-            category_id = rule["category_id"]
-            note = note or rule["default_note"]
-            confidence, reason = "high", ""
-            conn.execute("UPDATE merchant_rules SET hit_count = hit_count + 1 WHERE id = ?", (rule["id"],))
+        category_id, note, rule = classify(conn, item)
+        confidence, reason = ("high", "") if rule else (item.confidence, item.low_confidence_reason)
 
         # Step 5: 分级定状态。拿不准“该不该计入” -> 挂起；只是“分类拿不准” -> 先计入再打问号
         status, kind, duplicate_of_id = "active", "", None
-        amount_text = f"¥{item.amount_cents / 100:.2f}"
+        amount_text = money(item.amount_cents)
         twin = next(
             (
                 (rid, other)
@@ -152,8 +181,8 @@ def ingest_parsed_items(
             ),
             None,
         )
-        if twin and collapse_identical:
-            summary["skipped_overlap"] += 1
+        if twin and file_index is None:
+            keep(item, "overlap", twin[0])
             continue
         large_transfer = item.amount_cents >= LARGE_TRANSFER_CENTS and (
             item.tx_type == "transfer" or is_personal_payee(item.merchant)
@@ -167,9 +196,7 @@ def ingest_parsed_items(
             status, kind, duplicate_of_id = "pending_confirm", "duplicate", twin[0]
             reason = f"同一张截图里有两行完全相同的 {amount_text}，请确认是不是真的付了两次"
         elif from_image and (
-            other := find_cross_screenshot_duplicate(
-                conn, user_id, item.amount_cents, item.occurred_at, item.has_clock, item.merchant, baseline_id, claimed
-            )
+            other := find_cross_screenshot_duplicate(conn, user_id, item, baseline_id, claimed)
         ):
             status, kind, duplicate_of_id = "pending_confirm", "duplicate", other["id"]
             reason = f"疑似与另一张截图里 {other['occurred_at'][:16]} 的 {amount_text} 是同一笔，暂未重复计入"
@@ -186,35 +213,85 @@ def ingest_parsed_items(
         else:
             reason = ""
 
-        cur = conn.execute(
-            """
-            INSERT INTO expenses (
-                user_id, amount_cents, occurred_at, category_id,
-                merchant, note, raw_excerpt, source, inbox_job_id, image_path,
-                status, needs_review, review_kind, review_reason, duplicate_of_id,
-                bill_key, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                user_id, item.amount_cents, item.occurred_at, category_id,
-                item.merchant, note, item.raw_excerpt, source, inbox_job_id, image_path,
-                status, 1 if kind else 0, kind, reason, duplicate_of_id,
-                bill_key, now, now,
-            ),
+        expense_id = insert_expense(
+            conn, job, image_path, item, category_id, note,
+            status=status, needs_review=1 if kind else 0, review_kind=kind, review_reason=reason,
+            duplicate_of_id=duplicate_of_id,
         )
-        batch_rows.append((cur.lastrowid, item))
-        summary["inserted_ids"].append(cur.lastrowid)
-        summary["inserted_count"] += 1
+        keep(item, "recorded", expense_id)
+        batch_rows.append((expense_id, item))
+        summary["inserted_ids"].append(expense_id)
         summary["flagged_review"] += 1 if kind else 0
 
-    # Step 6: 退款不单独记账，但要把之前已计入的原消费找出来请人确认
-    for item in refunds:
-        if apply_refund(conn, user_id, item.amount_cents, item.occurred_at, item.merchant):
-            summary["refunds_matched"] += 1
-        else:
-            summary["skipped_non_expense"] += 1
+    # Step 6: 退款不单独记账，但要落到当初那笔消费上。先看原消费行，再看退款到账的那行，都按时间先后
+    seen_refunds: set[int] = set()
+    for item, recorded_id in sorted(refunds, key=lambda r: (not r[0].voided, r[0].occurred_at)):
+        outcome, expense_id = settle_refund(conn, user_id, item, last_row_id, seen_refunds, recorded_id)
+        keep(item, outcome, expense_id)
 
     return summary
+
+
+def _key(user_id: int, item: ParsedBillItem) -> str:
+    return make_bill_key(user_id, item.occurred_at, item.has_clock, item.amount_cents, item.merchant)
+
+
+def _item_json(item: ParsedBillItem) -> str:
+    return json.dumps(asdict(item), ensure_ascii=False)
+
+
+def row_item(row: sqlite3.Row) -> ParsedBillItem:
+    return ParsedBillItem(**json.loads(row["item_json"]))
+
+
+def classify(conn: sqlite3.Connection, item: ParsedBillItem) -> tuple[int, str, dict[str, Any] | None]:
+    """这一行该归到哪个分类，返回 (分类 ID, 备注, 用上的商户规则)。"""
+    names = conn.execute("SELECT id, name FROM categories ORDER BY is_active DESC, sort_order ASC, id ASC").fetchall()
+    by_name = {r["name"]: r["id"] for r in names}
+    category_id = by_name.get(item.category_name) or by_name[default_category_name(list(by_name))]
+    rule = match_merchant_rule(conn, item.merchant, item.note, item.amount_cents)
+    if rule and rule["origin"] != "user":
+        # 内置品牌规则只在“看不出买了什么”时兜底：山姆买的奶粉应归孩子，不能因为是山姆就归吃喝。
+        # 带金额区间的内置规则（小额物业=停车费）是 AI 不掌握的经验，始终生效。
+        bounded = rule["min_amount_cents"] is not None or rule["max_amount_cents"] is not None
+        if item.note and item.confidence == "high" and not bounded:
+            rule = None
+    if not rule:
+        return category_id, item.note, None
+    conn.execute("UPDATE merchant_rules SET hit_count = hit_count + 1 WHERE id = ?", (rule["id"],))
+    return rule["category_id"], item.note or rule["default_note"], rule
+
+
+def insert_expense(
+    conn: sqlite3.Connection,
+    job: sqlite3.Row,
+    image_path: str,
+    item: ParsedBillItem,
+    category_id: int,
+    note: str,
+    **review: Any,
+) -> int:
+    """把识别出的一行记成账单。review 是状态和要问人的事，不传就是直接计入。"""
+    now, from_image = now_cst_str(), job["input_type"] == "images"
+    values = {
+        "user_id": job["user_id"],
+        "amount_cents": item.net_cents,
+        "refunded_cents": item.refunded_cents,
+        "occurred_at": item.occurred_at,
+        "category_id": category_id,
+        "merchant": item.merchant,
+        "note": note,
+        "raw_excerpt": item.raw_excerpt,
+        "source": "ai_image" if from_image else "ai_text",
+        "inbox_job_id": job["id"],
+        "image_path": image_path,
+        "bill_key": _key(job["user_id"], item) if from_image else "",
+        **review,
+        "created_at": now,
+        "updated_at": now,
+    }
+    sql = f"INSERT INTO expenses ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})"
+    return conn.execute(sql, tuple(values.values())).lastrowid
 
 
 def _same_day_same_category(
@@ -223,16 +300,143 @@ def _same_day_same_category(
     return conn.execute(
         """
         SELECT id, occurred_at FROM expenses
-        WHERE user_id = ? AND amount_cents = ? AND category_id = ? AND status = 'active'
-          AND substr(occurred_at, 1, 10) = ? AND id <= ?
+        WHERE user_id = ? AND ? IN (amount_cents, amount_cents + refunded_cents) AND category_id = ?
+          AND status = 'active' AND substr(occurred_at, 1, 10) = ? AND id <= ?
         ORDER BY id DESC LIMIT 1
         """,
         (user_id, item.amount_cents, category_id, item.occurred_at[:10], max_id),
     ).fetchone()
 
 
+# === 重新识别 ===
+
+
+def _compare_with_last_time(
+    conn: sqlite3.Connection, job: sqlite3.Row, file_index: int | None, items: list[ParsedBillItem]
+) -> tuple[list[ParsedBillItem], list[tuple[int, ParsedBillItem]]]:
+    """
+    同一张图再识别一遍时，和上次的结果逐行对照。返回 (还要接着处理的行, 已经对上的 (账单 ID, 行))。
+
+    上次就记对了的不动，漏掉的会接着往下处理、补记进来；金额或日期和上次不一样的不直接改，记成 differs 由人决定。
+    上次记了、这次没认出来的记成 missing，也不删。上次没记成账的行则重新判断一遍。
+    """
+    if not items:
+        return [], []  # 什么都没认出来，多半是这次没看清，上次的结果都留着
+    marks = ", ".join("?" * len(_SETTLED))
+    conn.execute(
+        f"DELETE FROM inbox_rows WHERE inbox_job_id = ? AND file_index IS ? AND outcome NOT IN ({marks})",
+        (job["id"], file_index, *_SETTLED),
+    )
+    # 没标出自哪张图的旧行也拿来对照，对上了就归到这张图
+    last = {
+        r["id"]: r
+        for r in conn.execute(
+            f"""
+            SELECT * FROM inbox_rows
+            WHERE inbox_job_id = ? AND (file_index IS ? OR file_index IS NULL) AND outcome IN ({marks})
+            """,
+            (job["id"], file_index, *_SETTLED),
+        )
+    }
+    if not last:
+        return items, []
+
+    before = {rid: row_item(r) for rid, r in last.items()}
+    likeness = sorted(
+        ((_likeness(item, old), -i, -rid) for i, item in enumerate(items) for rid, old in before.items()), reverse=True
+    )
+    found: dict[int, int] = {}
+    for score, i, rid in likeness:
+        if score and -i not in found and -rid not in found.values():
+            found[-i] = -rid
+
+    todo: list[ParsedBillItem] = []
+    same: list[tuple[int, ParsedBillItem]] = []
+    for i, item in enumerate(items):
+        if i not in found:
+            todo.append(item)
+            continue
+        row, old = last.pop(found[i]), before[found[i]]
+        if old.tx_type == "refund":  # 已经从账单里扣过，也请人确认过了
+            conn.execute("UPDATE inbox_rows SET file_index = ? WHERE id = ?", (file_index, row["id"]))
+            continue
+        bill = follow_merge(conn, row["expense_id"])
+        outcome = "recorded" if row["outcome"] == "missing" else row["outcome"]
+        changed = (item.amount_cents, item.occurred_at[:10]) != (old.amount_cents, old.occurred_at[:10])
+        if item.voided or (changed and bill["status"] == "deleted"):
+            # 这次才看出是全退了的；或者上次认错、已经被人删掉的：当成新的一行重新处理
+            conn.execute("DELETE FROM inbox_rows WHERE id = ?", (row["id"],))
+            todo.append(item)
+            continue
+        if changed:
+            fixed_by_hand = (item.amount_cents, item.occurred_at[:10]) == (paid_cents(bill), bill["occurred_at"][:10])
+            outcome = "recorded" if fixed_by_hand else "differs"
+        conn.execute(
+            "UPDATE inbox_rows SET file_index = ?, bill_key = ?, item_json = ?, outcome = ? WHERE id = ?",
+            (file_index, _key(job["user_id"], item), _item_json(item), outcome, row["id"]),
+        )
+        apply_refund_mark(conn, bill["id"], item)
+        same.append((row["expense_id"], item))
+
+    for rid, row in last.items():
+        if row["file_index"] != file_index or row["outcome"] == "refund_matched":
+            continue
+        if follow_merge(conn, row["expense_id"])["status"] == "deleted":
+            conn.execute("DELETE FROM inbox_rows WHERE id = ?", (rid,))
+        else:
+            conn.execute("UPDATE inbox_rows SET outcome = 'missing' WHERE id = ?", (rid,))
+    return todo, same
+
+
+def _likeness(a: ParsedBillItem, b: ParsedBillItem) -> int:
+    """两次识别里的两行有多像是同一行，0 是不像。"""
+
+    def kind(item: ParsedBillItem) -> str:
+        return "expense" if item.voided or item.tx_type == "transfer" else item.tx_type
+
+    same_time = a.occurred_at[:16] == b.occurred_at[:16]
+    same_day = a.occurred_at[:10] == b.occurred_at[:10]
+    same_shop = merchants_compatible(a.merchant, b.merchant)
+    if kind(a) != kind(b) or not (same_day or same_shop):
+        return 0
+    if a.amount_cents == b.amount_cents:
+        return 16 + 8 * same_time + 4 * same_day + 2 * same_shop + (a.note == b.note)
+    # 金额不同的，要时间和店名都对得上，才算是同一行看错了金额
+    return int(same_time and same_shop and a.has_clock and b.has_clock and a.merchant != "" and b.merchant != "")
+
+
+def tally(conn: sqlite3.Connection, job_id: int) -> dict[str, int]:
+    """一个任务到现在为止，一共记了几笔、跳过几行。"""
+    total = dict(EMPTY_SUMMARY)
+    for r in conn.execute(
+        "SELECT outcome, COUNT(*) AS n FROM inbox_rows WHERE inbox_job_id = ? GROUP BY outcome", (job_id,)
+    ):
+        for name in _COUNTED_AS.get(r["outcome"], ("skipped_non_expense",)):
+            total[name] += r["n"]
+    total["flagged_review"] = conn.execute(
+        "SELECT COUNT(*) FROM expenses WHERE inbox_job_id = ? AND needs_review = 1", (job_id,)
+    ).fetchone()[0]
+    return total
+
+
 def add_summary(total: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
     return {k: int(total.get(k, 0)) + int(part.get(k, 0)) for k in EMPTY_SUMMARY}
+
+
+def save_tally(conn: sqlite3.Connection, job_id: int) -> None:
+    total = tally(conn, job_id)
+    conn.execute(
+        "UPDATE inbox_jobs SET parsed_count = ?, result_json = ? WHERE id = ?",
+        (total["inserted_count"], json.dumps(total), job_id),
+    )
+
+
+def save_progress(conn: sqlite3.Connection, job_id: int, files: list[dict[str, Any]], provider: str) -> None:
+    conn.execute(
+        "UPDATE inbox_jobs SET files_json = ?, provider_used = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(files, ensure_ascii=False), provider, now_cst_str(), job_id),
+    )
+    save_tally(conn, job_id)
 
 
 class InboxProcessor:
@@ -242,14 +446,21 @@ class InboxProcessor:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._bg_task: asyncio.Task[None] | None = None
 
-    def trigger_job(self, job_id: int) -> None:
+    def _run_in_background(self, work: Coroutine[Any, Any, Any]) -> None:
         # 必须持有引用，否则事件循环可能在执行途中回收该任务
-        task = asyncio.create_task(self.process_job(job_id))
+        task = asyncio.create_task(work)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    def trigger_job(self, job_id: int) -> None:
+        self._run_in_background(self.process_job(job_id))
+
+    def retry_waiting_now(self) -> None:
+        """刚换好模型或刚恢复了账本：排着队的素材马上识别，不等下一轮。"""
+        self._run_in_background(self.retry_pending_jobs_once(ignore_backoff=True))
+
     async def process_job(self, job_id: int) -> dict[str, Any]:
-        if self.settings.recognizer != "model":
+        if not self.settings.ai_models:
             # 没配模型：任务原样留在队列里等外部助理来取，不计失败次数；以后配上模型也会自动接着识别
             with self.db.session() as conn:
                 job = conn.execute("SELECT status FROM inbox_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -271,6 +482,7 @@ class InboxProcessor:
                     "SELECT id, name, ai_hint FROM categories WHERE is_active = 1 ORDER BY sort_order ASC"
                 ).fetchall()
             ]
+            aliases = family_aliases(conn, self.settings)
 
         files: list[dict[str, Any]] = json.loads(job["files_json"] or "[]")
         # 一句话 = 1 个处理单元；多张截图 = 每张一个单元，独立识别、独立落库，失败时只重试没成功的那几张
@@ -289,6 +501,7 @@ class InboxProcessor:
                     settings=self.settings,
                     reference_time=job["created_at"],
                     categories=categories,
+                    family_aliases=aliases,
                     image_file=image,
                     raw_text=job["raw_text_input"] or "",
                 )
@@ -315,21 +528,12 @@ class InboxProcessor:
 
             items, provider = result
             # 入库与“该图已完成”的标记在同一事务内提交，进程中途退出也不会重复入账
-            with self.db.session() as conn:
-                part = ingest_parsed_items(
-                    conn,
-                    self.settings,
-                    user_id=job["user_id"],
-                    source="ai_image" if unit is not None else "ai_text",
-                    items=items,
-                    inbox_job_id=job_id,
-                    image_path=files[unit]["rel_path"] if unit is not None else "",
-                )
-                run_summary = add_summary(run_summary, part)
+            with self.db.session(MODEL_ACTOR) as conn:
+                run_summary = add_summary(run_summary, ingest_parsed_items(conn, self.settings, job, unit, items))
                 if unit is not None:
-                    files[unit]["done"] = True
-                    files[unit]["item_count"] = len(items)
-                self._save_progress(conn, job, files, provider, run_summary)
+                    files[unit].update(done=True, item_count=len(items))
+                    files[unit].pop("again", None)
+                save_progress(conn, job_id, files, provider)
 
         finished = all(f.get("done") for f in files) if files else not errors
         if finished:
@@ -340,7 +544,7 @@ class InboxProcessor:
             status = "waiting_retry"
         error_msg = "；".join(dict.fromkeys(errors))[:300]
         with self.db.session() as conn:
-            self._save_progress(conn, job, files, provider, run_summary)
+            save_progress(conn, job_id, files, provider)
             conn.execute(
                 """
                 UPDATE inbox_jobs
@@ -353,27 +557,6 @@ class InboxProcessor:
         if error_msg:
             out["error"] = error_msg
         return out
-
-    @staticmethod
-    def _save_progress(
-        conn: sqlite3.Connection, job: sqlite3.Row, files: list[dict[str, Any]], provider: str, run: dict[str, Any]
-    ) -> None:
-        total = add_summary(json.loads(job["result_json"] or "{}"), run)
-        conn.execute(
-            """
-            UPDATE inbox_jobs
-            SET files_json = ?, provider_used = ?, parsed_count = ?, result_json = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                json.dumps(files, ensure_ascii=False),
-                provider,
-                total["inserted_count"],
-                json.dumps(total),
-                now_cst_str(),
-                job["id"],
-            ),
-        )
 
     def recover_interrupted_jobs(self) -> int:
         """服务重启时，把上次中断在“识别中”的任务放回队列，否则它们会永远卡住。"""
@@ -395,7 +578,7 @@ class InboxProcessor:
 
     async def retry_pending_jobs_once(self, ignore_backoff: bool = False) -> int:
         self.db.auto_expire_stale_review_flags(hours=72)
-        if self.settings.recognizer != "model":
+        if not self.settings.ai_models:
             return 0
         with self.db.session() as conn:
             rows = conn.execute(
