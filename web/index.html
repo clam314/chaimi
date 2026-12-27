@@ -12,7 +12,7 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/png" href="/icon-192.png" />
   <title>柴米 · 家里小账本</title>
-  <link rel="stylesheet" href="/styles.css?v=6" />
+  <link rel="stylesheet" href="/styles.css?v=7" />
 </head>
 <body>
   <!-- 登录 / 首次设置 / 打开设密码链接，三种情况共用，见 account.js -->
@@ -345,8 +345,9 @@
           <div id="settings-cat-list" class="settings-cat-list"></div>
           <div id="reclassify-wrap" class="mt-14 hidden">
             <button type="button" id="reclassify-btn" class="btn-soft-accent full-width">
-              让 AI 按最新分类复查历史账单（先预览后修改）
+              让 AI 复查历史账单的分类
             </button>
+            <p class="hint-text mt-8">会先列出建议，勾选了才改，改完还能撤销</p>
           </div>
         </div>
 
@@ -427,6 +428,6 @@
   <!-- 轻提示 Toast -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/app.js?v=6"></script>
+  <script type="module" src="/app.js?v=7"></script>
 </body>
 </html>

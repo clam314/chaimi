@@ -128,9 +128,10 @@ const isRefundArrival = (row) => row.tx_type === "refund" && row.refunded_yuan <
 
 function actionLabel(row) {
   if (row.action !== "correct") return { record: "还是记上", refund: "指明是哪笔", restore: "恢复这笔" }[row.action];
-  const day = row.occurred_at.slice(5, 10);
+  const day = row.occurred_at.slice(0, 10);
+  const was = row.expense.occurred_at.slice(0, 10);
   const parts = [
-    row.expense.occurred_at.slice(5, 10) !== day && day,
+    was !== day && (was.slice(0, 4) === day.slice(0, 4) ? day.slice(5) : day), // 差在年份上的，要把年份写出来
     row.expense.paid_yuan !== row.amount_yuan && yuan(row.amount_yuan),
   ];
   return `改成 ${parts.filter(Boolean).join(" ")}`;

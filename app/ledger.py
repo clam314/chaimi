@@ -29,6 +29,11 @@ LARGE_TRANSFER_CENTS = 20000
 
 REFUND_LOOKBACK_DAYS = 90
 
+# 单笔最多记多少。家里的一笔开销到不了这个数，超过的多半是多按了几个 0，或者把订单号、手机号认成了金额
+MAX_BILL_CENTS = 10_000_000_00
+
+EARLIEST_YEAR = 2000
+
 EXPENSE_SELECT = """
     SELECT e.*, u.name AS user_name, c.name AS category_name, c.icon AS category_icon
     FROM expenses e
@@ -48,6 +53,12 @@ class LedgerError(Exception):
 # === 金额与时间 ===
 
 
+def _within_limit(cents: int) -> int:
+    if cents > MAX_BILL_CENTS:
+        raise LedgerError(f"单笔最多记 {MAX_BILL_CENTS // 1_000_000} 万元，看看金额是不是多了几位")
+    return cents
+
+
 def yuan_to_cents(val: Any) -> int:
     try:
         cents = int((Decimal(str(val).strip()) * 100).quantize(Decimal(1), ROUND_HALF_UP))
@@ -55,7 +66,7 @@ def yuan_to_cents(val: Any) -> int:
         raise LedgerError(f"无效金额: {val}")
     if cents <= 0:
         raise LedgerError("金额必须大于 0")
-    return cents
+    return _within_limit(cents)
 
 
 def amount_from_body(body: dict[str, Any], name: str = "amount") -> int:
@@ -64,7 +75,7 @@ def amount_from_body(body: dict[str, Any], name: str = "amount") -> int:
         raw = body[f"{name}_cents"]
         if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
             raise LedgerError(f"{name}_cents 必须是大于 0 的整数（单位：分）")
-        return raw
+        return _within_limit(raw)
     return yuan_to_cents(body.get(f"{name}_yuan"))
 
 
@@ -99,7 +110,7 @@ def amounts_from_body(body: dict[str, Any], old: Any = None) -> tuple[int, int]:
 def normalize_occurred_at(raw: Any, fill_time: str) -> str:
     """
     规范为 YYYY-MM-DD HH:MM:SS；只有日期时补 fill_time（HH:MM:SS）。非法时间抛 LedgerError，
-    避免脏时间落库后从所有月份统计里“消失”。
+    避免脏时间落库后从所有月份统计里“消失”。电脑上的日期框里年份只敲 26，传来的就是公元 26 年。
     """
     text = str(raw or "").strip().replace("T", " ")
     if len(text) == 10:
@@ -107,9 +118,12 @@ def normalize_occurred_at(raw: Any, fill_time: str) -> str:
     elif len(text) == 16:
         text = f"{text}:00"
     try:
-        return datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+        when = _parse_dt(text[:19])
     except ValueError:
         raise LedgerError(f"无效的消费时间: {raw}（格式应为 YYYY-MM-DD HH:MM:SS）")
+    if not EARLIEST_YEAR <= when.year <= int(now_cst_str()[:4]) + 1:
+        raise LedgerError(f"消费时间是 {when.year} 年，看看年份是不是填错了")
+    return when.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _parse_dt(text: str) -> datetime:
@@ -611,7 +625,7 @@ def find_cross_screenshot_duplicate(
 
 
 def money(cents: int) -> str:
-    return f"¥{cents / 100:.2f}"
+    return f"¥{cents / 100:,.2f}"
 
 
 def correct_expense(conn: sqlite3.Connection, expense_id: int, item: ParsedBillItem) -> None:

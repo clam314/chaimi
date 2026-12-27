@@ -30,7 +30,7 @@ Object.assign(state, {
   reviewOpen: false,
   rulesExpanded: false,
   statsMode: "month", // "month" | "year"
-  statsPeriod: "",
+  statsPeriod: "", // 自己挑的月份或年份。没挑过是空的，每次都按今天算，跨了月不会还停在上个月
   filterDay: "", // 从统计趋势图点某一天跳到流水页时精确筛当天
   availableMonths: [],
   pollTimer: null,
@@ -119,10 +119,11 @@ async function bootApp() {
   renderRecordCategories();
   populateFilterSelects();
   showStartupTips();
-  // 管理后台里点“去核对”过来的，直接打开流水
-  if (new URLSearchParams(location.search).get("tab") === "list") {
+  // 管理后台里点“去核对”“去看统计”过来的，直接打开那一页
+  const tab = new URLSearchParams(location.search).get("tab");
+  if (["list", "stats", "settings"].includes(tab)) {
     history.replaceState(null, "", "/");
-    await switchTab("tab-list");
+    await guarded(() => switchTab(`tab-${tab}`))();
   }
 }
 
@@ -335,9 +336,14 @@ $("amount-clear-btn")?.addEventListener("click", () => {
   updateCalcDisplay();
 });
 
-$("quick-text-input")?.addEventListener("input", () => {
-  $("quick-text-form")?.classList.toggle("has-text", Boolean($("quick-text-input").value.trim()));
-});
+/** 一句话那一栏有字才露出“发送” */
+const showSend = () => $("quick-text-form").classList.toggle("has-text", Boolean($("quick-text-input").value.trim()));
+$("quick-text-input").addEventListener("input", showSend);
+
+function setQuickText(text) {
+  $("quick-text-input").value = text;
+  showSend();
+}
 
 async function handleKeypadKey(key) {
   if (key === "CLEAR") {
@@ -402,8 +408,10 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.target.matches("input, textarea, select")) return;
+  if (e.key === "Enter" && e.target.closest("button")) return; // 用键盘选到了某个分类或按钮，回车是按它，不是入账
   if (/^[0-9.+-]$/.test(e.key)) {
     e.preventDefault();
+    document.activeElement?.blur(); // 开始敲金额了，之后的回车就是入账
     handleKeypadKey(e.key);
   } else if (e.key === "Backspace") {
     e.preventDefault();
@@ -415,6 +423,16 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     handleKeypadKey("SUBMIT");
   }
+});
+
+// 鼠标点完按钮不留焦点，接着按回车就是入账。detail 为 0 是用键盘按的，焦点要留着
+$("tab-record").addEventListener("click", (e) => e.detail && e.target.closest("button")?.blur());
+
+// 流水、排行、分类这些整行都能点的，用键盘选到时按回车或空格也算点
+document.addEventListener("keydown", (e) => {
+  if (!["Enter", " "].includes(e.key) || e.target.getAttribute?.("role") !== "button") return;
+  e.preventDefault();
+  e.target.click();
 });
 
 let submittingManual = false;
@@ -460,7 +478,7 @@ async function submitManualExpense() {
       ledgerChanged();
     });
     const dayHint = dateVal === todayStr() ? "" : `（${dateVal.slice(5)}）`;
-    const saved = `已记${dayHint} · ${cat.name} ¥${res.expense.amount_yuan.toFixed(2)}`;
+    const saved = `已记${dayHint} · ${cat.name} ${yuan(res.expense.amount_yuan)}`;
     const dup = res.expense.possible_duplicates?.[0];
     if (dup) {
       const what = dup.note || dup.merchant || dup.category_name;
@@ -493,7 +511,7 @@ $("inbox-file-input").addEventListener("change", async (e) => {
     const extraNote = $("quick-text-input").value.trim();
     if (extraNote) fd.append("text", extraNote);
     const res = await api("/api/v1/inbox", { method: "POST", body: fd });
-    if (extraNote) $("quick-text-input").value = "";
+    if (extraNote) setQuickText("");
     const skipped = res.job_id && res.skipped_files?.length ? `（跳过 ${res.skipped_files.length} 张传过的）` : "";
     showToast((res.message || "已放入收件箱，后台识别中") + skipped);
     watchInboxJob(res.job_id);
@@ -508,8 +526,7 @@ $("quick-text-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const txt = $("quick-text-input").value.trim();
   if (!txt) return;
-  $("quick-text-input").value = "";
-  $("quick-text-form")?.classList.remove("has-text");
+  setQuickText("");
   const requestId = lastFailedText?.text === txt ? lastFailedText.requestId : newRequestId("txt");
   try {
     const res = await api("/api/v1/inbox", { method: "POST", json: { text: txt, request_id: requestId } });
@@ -518,7 +535,7 @@ $("quick-text-form").addEventListener("submit", async (e) => {
     watchInboxJob(res.job_id);
   } catch (err) {
     lastFailedText = { text: txt, requestId };
-    $("quick-text-input").value = txt;
+    setQuickText(txt);
     showToast(err.message);
   }
 });
@@ -717,9 +734,12 @@ async function loadInboxStatus() {
     });
   $("discard-inbox-btn").onclick = guarded(async () => {
     if (!window.confirm(`放弃这 ${stuck.length} 条还没识别的素材？已经入账的部分不受影响。`)) return;
-    for (const j of stuck) await api(`/api/v1/inbox/${j.id}/discard`, { method: "POST" });
-    await refreshMeta();
-    await refreshListTab();
+    try {
+      for (const j of stuck) await api(`/api/v1/inbox/${j.id}/discard`, { method: "POST" });
+    } finally {
+      await refreshMeta(); // 中间有一条没放弃成，前面几条也已经放弃了
+      await refreshListTab();
+    }
   });
 }
 
@@ -840,11 +860,12 @@ const SOURCE_LABELS = { ai_image: "识图", ai_text: "快记", assistant: "助�
 
 const LIST_PAGE_SIZE = 200;
 let listedExpenses = [];
+let listTurn = 0; // 筛选改得快时，先问的可能后到，只认最后一次问的
 
 /** append：接着往下翻；keep：只是刷新，已经翻出来的还照样列着，不用重新往下翻 */
 async function loadExpensesList({ append = false, keep = false } = {}) {
   syncFilterUi();
-  const limit = keep ? Math.min(500, Math.max(LIST_PAGE_SIZE, listedExpenses.length)) : LIST_PAGE_SIZE;
+  const limit = keep ? Math.max(LIST_PAGE_SIZE, listedExpenses.length) : LIST_PAGE_SIZE;
   const params = new URLSearchParams({ limit, offset: append ? listedExpenses.length : 0 });
   if (state.filterDay) {
     params.set("from", state.filterDay);
@@ -856,7 +877,9 @@ async function loadExpensesList({ append = false, keep = false } = {}) {
   if ($("filter-category").value) params.set("category_id", $("filter-category").value);
   if ($("filter-keyword").value.trim()) params.set("keyword", $("filter-keyword").value.trim());
 
+  const turn = ++listTurn;
   const data = await api(`/api/v1/expenses?${params.toString()}`);
+  if (turn !== listTurn) return;
   $("filter-summary-pill").textContent = `${data.total_count} 笔 · ¥${data.active_sum_yuan.toLocaleString("zh-CN", { maximumFractionDigits: 0 })}`;
 
   listedExpenses = append ? listedExpenses.concat(data.expenses) : data.expenses;
@@ -884,6 +907,7 @@ async function loadExpensesList({ append = false, keep = false } = {}) {
     groups.get(day).push(e);
   }
 
+  const lastDay = [...groups.keys()].at(-1);
   let html = "";
   for (const [day, items] of groups.entries()) {
     const dt = new Date(day + "T00:00:00");
@@ -893,7 +917,7 @@ async function loadExpensesList({ append = false, keep = false } = {}) {
       <div class="day-group">
         <div class="day-header">
           <span>${formatDayLabel(day)} · ${wk}</span>
-          <span>¥${daySum.toFixed(2)}</span>
+          <span>${hasMore && day === lastDay ? "" : yuan(daySum)}</span>
         </div>
         <div class="day-card">
           ${items
@@ -912,7 +936,7 @@ async function loadExpensesList({ append = false, keep = false } = {}) {
                 ? `<span class="mini-tag tag-warn">待核对</span>`
                 : "";
               return `
-                <div class="exp-row" data-exp-id="${it.id}">
+                <div class="exp-row" data-exp-id="${it.id}" role="button" tabindex="0">
                   <span class="exp-check"></span>
                   <div class="exp-badge" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
                   <div class="exp-main">
@@ -979,28 +1003,23 @@ $("stats-period-select").onchange = () => {
   guarded(loadStatsPage)();
 };
 
+let statsTurn = 0; // 连着切换月份时，先问的可能后到，只认最后一次问的
+
 async function loadStatsPage() {
-  const probe = await api("/api/v1/stats/monthly");
-  const months = probe.available_months || [];
-  const curYm = todayStr().slice(0, 7);
-  const years = Array.from(new Set(months.map((m) => m.slice(0, 4))));
-  if (!years.includes(curYm.slice(0, 4))) years.unshift(curYm.slice(0, 4));
+  const turn = ++statsTurn;
+  const size = state.statsMode === "month" ? 7 : 4; // 2026-12 或 2026
+  const now = todayStr().slice(0, size);
+  const statsOf = (period) => api(`/api/v1/stats/monthly?month=${encodeURIComponent(period)}`);
+  let data = await statsOf(state.statsPeriod || now);
+  // 这个月还没记过账，就先看最近有账的那个月，免得一片空白
+  const latest = data.available_months[0]?.slice(0, size);
+  if (!state.statsPeriod && !data.total_count && latest) data = await statsOf(latest);
+  if (turn !== statsTurn) return;
 
+  const periods = [...new Set([now, data.period, ...data.available_months.map((m) => m.slice(0, size))])].sort().reverse();
   const sel = $("stats-period-select");
-  if (state.statsMode === "month") {
-    const opts = months.includes(curYm) ? months : [curYm, ...months];
-    if (!state.statsPeriod) {
-      // 默认优先展示最新有数据的月份，避免当月0数据时一片空白
-      state.statsPeriod = months[0] || curYm;
-    }
-    sel.innerHTML = opts.map((m) => `<option value="${m}">${m}</option>`).join("");
-  } else {
-    if (!state.statsPeriod) state.statsPeriod = years[0];
-    sel.innerHTML = years.map((y) => `<option value="${y}">${y} 全年</option>`).join("");
-  }
-  sel.value = state.statsPeriod;
-
-  const data = await api(`/api/v1/stats/monthly?month=${encodeURIComponent(state.statsPeriod)}`);
+  sel.innerHTML = periods.map((p) => `<option value="${p}">${p}${size === 4 ? " 全年" : ""}</option>`).join("");
+  sel.value = data.period;
 
   const prevLabel = data.is_partial ? `${data.prev_period} 同期` : data.prev_period;
   let diffText = `${prevLabel} 无记录`;
@@ -1026,31 +1045,24 @@ async function loadStatsPage() {
        </div>`
     : "";
 
-  const st = data.structure || {
-    daily_avg_yuan: 0,
-    everyday_yuan: 0,
-    everyday_pct: 0,
-    major_yuan: 0,
-    major_pct: 0,
-    major_threshold_yuan: 300,
-  };
+  const st = data.structure;
   const fmtRound = (n) => `¥${Math.round(n || 0).toLocaleString("zh-CN")}`;
   const metricsHtml = data.total_count
     ? `<div class="hero-metrics-strip">
          <div class="hero-metric-box">
            <span class="hero-metric-label">日均支出</span>
            <strong class="hero-metric-val">${fmtRound(st.daily_avg_yuan)}</strong>
-           <span class="hero-metric-sub">按已过天数计</span>
+           <span class="hero-metric-sub">${st.days} 天平均</span>
          </div>
          <div class="hero-metric-box">
            <span class="hero-metric-label">日常开销 (&lt;¥${st.major_threshold_yuan})</span>
            <strong class="hero-metric-val">${st.everyday_pct}%</strong>
-           <span class="hero-metric-sub">${fmtRound(st.everyday_yuan)} · ${st.everyday_count || 0}笔</span>
+           <span class="hero-metric-sub">${fmtRound(st.everyday_yuan)}<span> · ${st.everyday_count} 笔</span></span>
          </div>
          <div class="hero-metric-box">
-           <span class="hero-metric-label">大额与固定账单</span>
+           <span class="hero-metric-label">${st.fixed_category ? `大额与${escapeHtml(st.fixed_category)}` : `大额 (≥¥${st.major_threshold_yuan})`}</span>
            <strong class="hero-metric-val">${st.major_pct}%</strong>
-           <span class="hero-metric-sub">${fmtRound(st.major_yuan)} · ${st.major_count || 0}笔</span>
+           <span class="hero-metric-sub">${fmtRound(st.major_yuan)}<span> · ${st.major_count} 笔</span></span>
          </div>
        </div>`
     : "";
@@ -1067,7 +1079,7 @@ async function loadStatsPage() {
     ${
       data.pending_count
         ? `<button type="button" id="hero-pending-btn" class="hero-pending">
-             <span>另有 ${data.pending_count} 笔（¥${data.pending_yuan.toFixed(2)}）待确认未计入</span>
+             <span>另有 ${data.pending_count} 笔（${yuan(data.pending_yuan)}）待确认未计入</span>
              <span>去处理 →</span>
            </button>`
         : ""
@@ -1109,7 +1121,7 @@ async function loadStatsPage() {
             <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
             <div style="flex:1;min-width:0;">
               <div class="exp-title">${escapeHtml(e.note || e.merchant || e.category_name)}</div>
-              <div class="hint-text">${e.occurred_at.slice(0, 10)} · ${escapeHtml(e.user_name)} · ${escapeHtml(e.category_name)}</div>
+              <div class="hint-text">${e.occurred_at.slice(5, 10)} · ${escapeHtml(e.user_name)} · ${escapeHtml(e.category_name)}</div>
             </div>
             <strong style="font-size:15px;">${formatAmountHtml(e.amount_yuan)}</strong>
           </div>`;
@@ -1121,12 +1133,24 @@ async function loadStatsPage() {
   });
 }
 
+/**
+ * 柱子最高画到多少钱。有一两天特别大（交房租、买家电）时，按它来定高度，其余的都会被压成一条线，
+ * 所以最高只画到剩下那些的上面一点，那一两天的柱子断开一截。
+ */
+function trendCeiling(amounts) {
+  const sorted = amounts.filter((n) => n > 0).sort((a, b) => b - a);
+  for (let big = Math.min(3, sorted.length - 4); big > 0; big--) {
+    if (sorted[big - 1] > sorted[big] * 2.5) return sorted[big] * 1.25;
+  }
+  return sorted[0] || 0;
+}
+
 function renderTrendCard(data) {
   const box = $("stats-trend-card");
   const series = data.series || [];
   const isYear = state.statsMode === "year";
-  const avg = data.structure?.bucket_avg_yuan || 0;
-  const maxVal = Math.max(avg * 1.15, ...series.map((s) => s.amount_yuan), 1);
+  const avg = data.structure.bucket_avg_yuan;
+  const maxVal = Math.max(avg * 1.15, trendCeiling(series.map((s) => s.amount_yuan)), 1);
 
   let peakIdx = -1;
   let peakAmt = 0;
@@ -1157,8 +1181,9 @@ function renderTrendCard(data) {
       const slotX = left + i * slotW;
       const x = slotX + (slotW - barW) / 2;
       const hasVal = s.amount_yuan > 0;
-      const h = hasVal ? Math.max(4, Math.round((s.amount_yuan / maxVal) * plotH)) : 2;
+      const h = hasVal ? Math.max(4, Math.round(Math.min(1, s.amount_yuan / maxVal) * plotH)) : 2;
       const y = baseY - h;
+      const cut = s.amount_yuan > maxVal; // 画不下，断开一截
       const cls = [
         "trend-bar-hit",
         i === selectedIdx ? "is-selected" : "",
@@ -1171,9 +1196,11 @@ function renderTrendCard(data) {
         <g class="${cls}" data-bidx="${i}">
           <rect x="${slotX.toFixed(1)}" y="4" width="${slotW.toFixed(1)}" height="114" fill="transparent" />
           <rect class="${rectCls}" x="${x.toFixed(1)}" y="${y}" width="${barW.toFixed(1)}" height="${h}" rx="${hasVal ? barRx : 1}" />
+          ${cut ? `<path class="trend-cut" d="M${(x - 1).toFixed(1)} ${y + 15}l${(barW + 2).toFixed(1)} -4" />` : ""}
         </g>`;
     })
     .join("");
+  const isCut = peakAmt > maxVal;
 
   const labelsSvg = tickIndices
     .map((i) => {
@@ -1193,7 +1220,7 @@ function renderTrendCard(data) {
       <div>
         <h3 style="margin:0;font-size:16px;font-weight:700;">${isYear ? "月度支出趋势" : "每日支出趋势"}</h3>
         <p class="hint-text">${
-          avg > 0 ? `虚线为${avgLabel} ¥${Math.round(avg).toLocaleString("zh-CN")} · 橙色为峰值` : "轻点柱子查看明细"
+          avg > 0 ? `虚线为${avgLabel} ¥${Math.round(avg).toLocaleString("zh-CN")} · 橙色为峰值${isCut ? "，断开的没按比例画" : ""}` : "轻点柱子查看明细"
         }</p>
       </div>
     </div>
@@ -1230,7 +1257,7 @@ function renderTrendCard(data) {
       : `${b.title}：${b.is_future ? "尚未到来" : "无支出记录"}`;
     const jumpBtn = $("trend-jump-btn");
     jumpBtn.classList.toggle("hidden", !b.count);
-    jumpBtn.textContent = isYear ? "看该月 →" : "看当日流水 →";
+    jumpBtn.textContent = isYear ? "看该月 →" : "看流水 →";
   };
 
   box.querySelectorAll(".trend-bar-hit").forEach((g) => {
@@ -1340,7 +1367,7 @@ function renderCategoryBreakdown(data) {
         const vis = getCategoryVisual(c.category_name, c.icon);
         return `
         <div class="stat-cat-item" id="stat-item-${c.category_id}">
-          <div class="stat-cat-head" data-cid="${c.category_id}">
+          <div class="stat-cat-head" data-cid="${c.category_id}" role="button" tabindex="0" aria-expanded="false">
             <div class="stat-cat-left">
               <div class="stat-cat-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</div>
               <div>
@@ -1362,7 +1389,7 @@ function renderCategoryBreakdown(data) {
                 (t) => `
                 <div class="sub-item-row">
                   <span><span class="sub-item-name">${escapeHtml(t.label)}</span><span class="sub-item-cnt">${t.count}笔</span></span>
-                  <span class="sub-item-amt">¥${t.amount_yuan.toFixed(2)}</span>
+                  <span class="sub-item-amt">${yuan(t.amount_yuan)}</span>
                 </div>`
               )
               .join("")}
@@ -1389,8 +1416,12 @@ function renderCategoryBreakdown(data) {
       const det = $(`cat-detail-${cid}`);
       const wrapItem = $(`stat-item-${cid}`);
       det.classList.toggle("hidden");
-      wrapItem?.classList.toggle("expanded", !det.classList.contains("hidden"));
+      showOpen(wrapItem, !det.classList.contains("hidden"));
     }
+  };
+  const showOpen = (item, open) => {
+    item.classList.toggle("expanded", open);
+    item.querySelector(".stat-cat-head").setAttribute("aria-expanded", open);
   };
 
   catList.querySelectorAll("[data-donut-cid]").forEach((el) => {
@@ -1401,7 +1432,7 @@ function renderCategoryBreakdown(data) {
       const wrapItem = $(`stat-item-${cid}`);
       if (det?.classList.contains("hidden")) {
         det.classList.remove("hidden");
-        wrapItem?.classList.add("expanded");
+        showOpen(wrapItem, true);
       }
       wrapItem?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     };
@@ -1415,7 +1446,7 @@ function renderCategoryBreakdown(data) {
     btn.onclick = guarded(async () => {
       await loadMonthFilterOptions();
       state.filterDay = "";
-      $("filter-month").value = state.statsPeriod;
+      $("filter-month").value = data.period;
       $("filter-category").value = btn.dataset.jumpCat;
       $("filter-user").value = "";
       $("filter-keyword").value = "";
@@ -1461,10 +1492,10 @@ async function loadSettingsPage() {
 
   const toggleRulesBtn = $("toggle-rules-more-btn");
   if (toggleRulesBtn) {
-    toggleRulesBtn.onclick = () => {
+    toggleRulesBtn.onclick = guarded(() => {
       state.rulesExpanded = !state.rulesExpanded;
-      loadSettingsPage();
-    };
+      return loadSettingsPage();
+    });
   }
 
   $("rules-list").querySelectorAll("[data-del-rule]").forEach((btn) => {
@@ -1636,7 +1667,7 @@ function openReclassifyModal(res) {
           <label class="reclass-row">
             <input type="checkbox" data-change="${i}" checked />
             <span class="reclass-main">
-              <span>${escapeHtml(c.label)} · ¥${c.amount_yuan.toFixed(2)}</span>
+              <span>${escapeHtml(c.label)} · ${yuan(c.amount_yuan)}</span>
               <span class="hint-text">${c.occurred_at.slice(0, 10)} · ${escapeHtml(c.from_category_name)} → <strong>${escapeHtml(c.to_category_name)}</strong></span>
             </span>
           </label>`

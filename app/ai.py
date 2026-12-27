@@ -15,6 +15,7 @@ import httpx
 
 from app.config import AIModel, Settings
 from app.db import now_cst_str
+from app.ledger import EARLIEST_YEAR, MAX_BILL_CENTS
 
 logger = logging.getLogger("jizhang.ai")
 
@@ -59,8 +60,8 @@ def describe_ai_error(exc: Exception) -> str:
         hint = {400: "请求被拒绝（检查模型名、密钥，以及模型能不能看图）", 401: "密钥无效或没填", 403: "密钥无权限或地区受限", 404: "模型不存在或已下线", 429: "额度用尽或请求过快"}
         return f"HTTP {code} {hint.get(code, '服务异常' if code >= 500 else '')}".strip()
     if isinstance(exc, httpx.HTTPError):
-        return f"网络连接失败 ({type(exc).__name__})"
-    return f"返回内容无法解析 ({type(exc).__name__})"
+        return "网络连接失败"
+    return "返回的内容看不懂"
 
 
 def _parse_json_reply(raw: str | None) -> Any:
@@ -199,26 +200,36 @@ def _normalize_occurred_at(raw: Any, reference_time: str) -> tuple[str, bool]:
             dt = datetime.strptime(text, fmt)
         except ValueError:
             continue
+        if dt.year < EARLIEST_YEAR:
+            break
         if not has_clock:
             dt = datetime.combine(dt.date(), ref.time())
         if dt > ref + timedelta(days=1):
             # 账单不会发生在未来：多半是 1 月上传的 12 月账单被补成了今年
             try:
                 dt = dt.replace(year=ref.year - 1 if dt.year == ref.year else ref.year)
-            except ValueError:
-                return reference_time, False
-            if dt > ref + timedelta(days=1):
-                dt = dt.replace(year=dt.year - 1)
+                if dt > ref + timedelta(days=1):
+                    dt = dt.replace(year=dt.year - 1)
+            except ValueError:  # 2 月 29 日，换个年份就没有这一天了
+                break
         return dt.strftime("%Y-%m-%d %H:%M:%S"), has_clock
     return reference_time, False
 
 
 def _cents(yuan: Any) -> int:
-    """看不懂的当作 0。"""
+    """有的模型会把金额写成“¥1,234.50”这样的文字。看不懂的、大得离谱的（多半是把订单号认成了金额）当作 0。"""
+    if isinstance(yuan, str):
+        yuan = re.sub(r"[¥￥,，元\s]", "", yuan)
     try:
-        return round(abs(float(yuan)) * 100)
+        cents = round(abs(float(yuan)) * 100)
     except (TypeError, ValueError, OverflowError):
         return 0
+    return cents if cents <= MAX_BILL_CENTS else 0
+
+
+def _text(value: Any, limit: int) -> str:
+    """模型偶尔会把一个 emoji 切成半个，那样的字存不进数据库，去掉。"""
+    return str(value or "").encode("utf-8", "ignore").decode("utf-8").strip()[:limit]
 
 
 def normalize_parsed_items(
@@ -246,7 +257,7 @@ def normalize_parsed_items(
         conf = str(it.get("confidence") or "high").strip().lower()
         if conf not in {"high", "low"}:
             conf = "low"
-        reason = str(it.get("low_confidence_reason") or "").strip()[:150]
+        reason = _text(it.get("low_confidence_reason"), 150)
 
         cat_name = str(it.get("category_name") or "").strip()
         if cat_name not in valid_categories:
@@ -258,9 +269,9 @@ def normalize_parsed_items(
                 occurred_at=occ,
                 amount_cents=amt_cents,
                 tx_type=tx_type,
-                merchant=str(it.get("merchant") or "").strip()[:100],
-                note=str(it.get("note") or "").strip()[:150],
-                raw_excerpt=str(it.get("raw_excerpt") or "").strip()[:240],
+                merchant=_text(it.get("merchant"), 100),
+                note=_text(it.get("note"), 150),
+                raw_excerpt=_text(it.get("raw_excerpt"), 240),
                 category_name=cat_name,
                 confidence=conf,
                 low_confidence_reason=reason,
@@ -277,14 +288,11 @@ def default_category_name(names: list[str]) -> str:
 
 def _use_env_proxy(host: str) -> bool:
     """本机或局域网模型（如 NAS/宿主机上的 Ollama）直连，不走为公网模型配置的 HTTP_PROXY。"""
-    h = (host or "").strip().lower()
-    if not h or h == "localhost" or h.endswith((".local", ".internal", ".lan")):
-        return False
     try:
-        ip = ipaddress.ip_address(h)
+        ip = ipaddress.ip_address(host)
         return not (ip.is_loopback or ip.is_private or ip.is_link_local)
-    except ValueError:
-        return True
+    except ValueError:  # 没有点的是本机，或者同一个 compose 里的服务名
+        return "." in host and not host.endswith((".local", ".internal", ".lan"))
 
 
 async def _call_gemini(
@@ -422,8 +430,8 @@ async def _ask_models(
             return _rows(reply, key), model.model
         except Exception as exc:
             reason = describe_ai_error(exc)
-            logger.warning("%s (%s) call failed: %s", model.role, model.model, reason)
-            errors.append(f"{model.role}失败: {reason}")
+            logger.warning("%s (%s) call failed: %s (%s)", model.role, model.model, reason, type(exc).__name__)
+            errors.append(f"{model.role}：{reason}")
     raise AIUnavailableError("；".join(errors))
 
 

@@ -227,7 +227,7 @@ PUBLIC = {
     "POST /auth/invite", "POST /auth/invite/accept",
 }
 ADMIN_ONLY = {
-    "GET /flow",
+    "GET /flow", "GET /flow/news",
     "GET /members", "POST /members/invites", "DELETE /members/invites/1", "PATCH /members/1",
     "GET /keys", "POST /keys", "PATCH /keys/1", "DELETE /keys/1",
     "GET /ai", "DELETE /ai", "PUT /ai/1", "DELETE /ai/1", "POST /ai/1/test",
@@ -579,7 +579,7 @@ async def test_phones_always_check_for_a_new_version_of_the_page():
             assert again.status_code == 304 or path == "/admin", "没变就不重复下载"
 
 
-IMPORT = re.compile(r'import \{([^}]+)\} from "\./([\w.]+)"')
+IMPORT = re.compile(r'import \{([^}]+)\} from "\./([\w.-]+)"')
 
 
 def page_sources(page: str) -> dict[str, str]:
@@ -590,8 +590,20 @@ def page_sources(page: str) -> dict[str, str]:
         if name in sources:
             continue
         text = sources[name] = (WEB / name).read_text(encoding="utf-8")
-        todo += re.findall(r'<script type="module" src="/([\w.]+)', text) + [m for _, m in IMPORT.findall(text)]
+        todo += re.findall(r'<script type="module" src="/([\w.-]+)', text) + [m for _, m in IMPORT.findall(text)]
     return sources
+
+
+async def test_pages_only_run_our_own_scripts():
+    """漏了转义，混进来的脚本也不能执行。代价是自己也不能把脚本写在标签上，写了不会跑。"""
+    async with env() as e:
+        for path in ("/", "/admin", "/app.js", "/api/v1/health", "/api/v1/expenses", "/没有这一页"):
+            headers = (await e.client.get(path)).headers
+            assert "default-src 'self'" in headers["content-security-policy"], path
+            assert "script-src" not in headers["content-security-policy"] and headers["x-content-type-options"] == "nosniff"
+    for name, text in {**page_sources("index.html"), **page_sources("admin.html")}.items():
+        inline = re.findall(r"""<[a-z][^<>]*\son[a-z]+=["'][^<>]*|<script(?![^>]*\ssrc=)[^>]*>|javascript:""", text)
+        assert not inline, f"{name}：{inline}"
 
 
 def test_scripts_only_use_elements_and_imports_that_exist():

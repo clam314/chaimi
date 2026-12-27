@@ -31,7 +31,7 @@ export const deviceSeen = (d) => (d.last_seen_at ? lastUsed(d.last_seen_at) : `$
 
 /* ================= 账单和按钮 ================= */
 
-export const yuan = (n) => `¥${Number(n).toFixed(2)}`;
+export const yuan = (n) => `¥${Number(n).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 /** 一笔账叫什么：备注最具体，其次是商户 */
 export const billName = (e) => e.note || e.merchant || e.category_name;

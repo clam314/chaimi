@@ -174,6 +174,7 @@ export const isModalOpen = (name) => Boolean(name) && $("modal-sheet").dataset.n
 export function openModal(innerHtml, { name = "", sticky = false } = {}) {
   const sheet = $("modal-sheet");
   const place = isModalOpen(name) ? sheet.scrollTop : 0;
+  sheet.style.cssText = "";
   sheet.innerHTML = innerHtml;
   sheet.dataset.name = name;
   sheet.scrollTop = place;
@@ -194,3 +195,42 @@ $("modal-backdrop").addEventListener("click", (e) => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") dismiss();
 });
+
+/* 手机上弹窗从底下升起来，在最上面按住往下拉就跟着手指收回去 */
+{
+  const sheet = $("modal-sheet");
+  const ENOUGH = 90; // 拉过这么多像素松手就关，不到就弹回去
+  let from = null; // 手指从哪里开始拉的，null 是没在拉
+  let pulled = 0;
+
+  sheet.addEventListener("touchstart", (e) => {
+    let inside = e.target.closest("input, textarea, select"); // 在输入框里拖是选字
+    for (let el = e.target; el && !inside; el = el === sheet ? null : el.parentElement) inside = el.scrollTop > 0; // 还没翻到顶
+    from = inside || e.touches.length > 1 ? null : e.touches[0].clientY;
+    pulled = 0;
+  }, { passive: true });
+
+  sheet.addEventListener("touchmove", (e) => {
+    if (from === null) return;
+    pulled = e.touches[0].clientY - from;
+    if (pulled <= 0 && !sheet.style.transform) return void (from = null); // 往上推是翻内容
+    e.preventDefault();
+    sheet.style.transition = "none";
+    sheet.style.transform = `translateY(${Math.max(0, pulled)}px)`;
+  }, { passive: false });
+
+  const release = () => {
+    if (from === null || !sheet.style.transform) return;
+    from = null;
+    sheet.style.transition = "transform 0.18s ease-out";
+    if (pulled > ENOUGH && !$("modal-backdrop").classList.contains("is-sticky")) {
+      sheet.style.transform = "translateY(100%)";
+      setTimeout(dismiss, 160);
+    } else {
+      sheet.style.transform = "translateY(0)";
+      setTimeout(() => (sheet.style.cssText = ""), 200);
+    }
+  };
+  sheet.addEventListener("touchend", release);
+  sheet.addEventListener("touchcancel", release);
+}

@@ -236,7 +236,7 @@ export async function renderAccountCards() {
     const [problem] = adminProblems(backup, state.ai);
     rows.push({
       title: "管理后台",
-      hint: problem?.text || "成员、AI 与助理、备份与恢复，电脑或手机都能管",
+      hint: problem?.text || "成员、AI 与助理、备份与恢复，用电脑打开更方便",
       icon: UI_ICONS.adminPortal,
       alert: Boolean(problem),
       open: () => location.assign(`/admin#${problem?.section || "overview"}`),

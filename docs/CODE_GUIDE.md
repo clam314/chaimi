@@ -28,11 +28,12 @@ jizhang/
 │   ├── hints.py                # 漏记提示：断档的日子、没出现的固定账单。只读账本，不靠 AI
 │   ├── importer.py             # 导入别的软件导出的 CSV：认表头、预览、写入
 │   ├── activity.py             # 操作记录：查看谁改了什么、把一次操作恢复回去
+│   ├── flow.py                 # 运转全景的数据：每笔账从哪进来、拦下了什么、归到哪，最近几次记账各走了哪条路。只读账本
 │   ├── backup.py               # 每日自动备份、升级前和恢复前备份、打包下载
 │   ├── restore.py              # 从备份恢复：比较差异、整体换回、检查上传的备份
 │   ├── api_common.py           # 接口层共用：读请求体、按身份放行 (require_actor / require_admin)、账单怎么返回
 │   ├── api_accounts.py         # 账号接口：首次设置、登录、密码、设备、成员、访问密钥
-│   ├── api_admin.py            # 管理后台接口：AI 模型、备份与恢复、导入账单
+│   ├── api_admin.py            # 管理后台接口：运转全景、AI 模型、备份与恢复、导入账单
 │   ├── api_inbox.py            # 收件箱与识别记录接口：提交、重试、助理代识别、逐行处理、重新识别
 │   ├── api_tidy.py             # 整理账单的接口：漏记提示、批量改分类和删除、合并分类
 │   ├── manage.py               # 服务器命令行：重设密码
@@ -51,7 +52,10 @@ jizhang/
 │   ├── tidy.js                 # 流水页的多选整理、回收站、合并分类
 │   ├── hints.js                # 流水页的漏记提示，设置页里不再提醒的固定账单
 │   ├── admin.html / admin.css  # 管理后台的骨架和版式，颜色与控件沿用 styles.css
-│   ├── admin.js                # 管理后台：概览、成员与设备、AI 与助理、备份与恢复、导入账单、操作记录
+│   ├── admin.js                # 管理后台：概览、运转全景、成员与设备、AI 与助理、备份与恢复、导入账单、操作记录
+│   ├── flow.js / flow.css      # 运转全景：什么时候流什么、每一站正在做什么、上面的文字和小票
+│   ├── flow-map.js             # 运转全景的地图：站点摆在哪、线怎么走、每笔账落在账本的什么位置。只算位置
+│   ├── flow-stage.js           # 运转全景的画布：用 WebGL 2 画线、光点和账本；画不了的画一张不动的图
 │   └── manifest.json           # PWA / 主屏幕独立全屏窗口配置（图标由 scripts/generate_icons.py 生成）
 ├── scripts/
 │   ├── generate_icons.py       # 纯标准库 (zlib/struct) 生成 iOS apple-touch-icon.png 与 PWA 图标，无需 Pillow
@@ -63,7 +67,8 @@ jizhang/
     ├── test_accounts.py        # 账号、权限、操作记录、备份与升级测试；其中一条会遍历全部接口核对谁能调用
     ├── test_admin.py           # 管理后台测试：改名与停用、换模型、恢复备份、上传备份、操作记录筛选
     ├── test_tidy.py            # 账单整理测试：部分退款、识别记录与重新识别、漏记提示、批量整理、合并分类
-    └── test_import.py          # 导入 CSV 测试：各家格式、预览、疑似重复、整批撤销
+    ├── test_import.py          # 导入 CSV 测试：各家格式、预览、疑似重复、整批撤销
+    └── test_flow.py            # 运转全景测试：数字和账本对得上，每一行去了哪，新动静只报一次
 ```
 
 ---
@@ -229,6 +234,7 @@ jizhang/
 - **入口函数**：`parse_with_ai(settings, reference_time, categories, image_file, raw_text)`，**一次只识别一张截图或一句话**；多图由 `InboxProcessor` 逐张调用（并发 3）。
 - **调用链**：`_ask_models` 按顺序逐个尝试 → `_call_model` 按协议分发，瞬时故障重试 1 次，4xx 直接换下一个 → `_call_gemini`（`generateContent` + `responseSchema`）或 `_call_openai_compatible`（`chat/completions` + Base64 Data URI）。
 - **兼容差异的处理**：各家对 OpenAI 格式的支持程度不同，因此不发送 `temperature`；`response_format` 被 400/422 拒绝时去掉重发并记住；`_parse_json_reply` 容忍代码围栏、`<think>` 与客套话；结构不对（缺 `items`）算该模型失败，不能当成“没有账单”。
+- **模型给的值一个都不能信**：`normalize_parsed_items()` 逐行收拾。金额带着 `¥`、逗号、“元”也认，超过 `ledger.MAX_BILL_CENTS` 的当成没读到金额，跳过那一行；日期不存在或年份离谱的，按提交那天算；切成半个的 emoji 去掉，它存不进数据库。一行坏了不能连累同一张图里的其他行。
 - **全部失败 (`AIUnavailableError`)**：由 `InboxProcessor.process_job` 捕获并将任务置为 `waiting_retry`。对外错误信息一律经 `describe_ai_error()` 脱敏，不要直接输出 `str(exc)`；密钥只放请求头。
 
 ### 4.2 确定性入库与去重流水线 (`app/pipeline.py` + `app/ledger.py`)
@@ -240,6 +246,7 @@ jizhang/
   4. **Step 4**：`match_merchant_rule()` 匹配熟店字典，用户规则始终覆盖，内置规则仅在缺少具体商品时兜底（带金额区间的除外）；
   5. **Step 5**：按顺序判定：手记撞车 → 同图两行相同 → 与另一种截图撞车 → `≥ 200 元` 个人转账（以上均挂起）→ 低置信度（计入并打问号）→ 正常入账；
   6. **Step 6**：`settle_refund()` 为每条退款找回当初的消费，见 4.3。
+- **一张图出错不连累别的**：`InboxProcessor._recognize()` 里每张图各用一个事务，识别或入库出了任何意外都只让这一张留着重试，任务记成 `waiting_retry`。`recover_interrupted_jobs()` 每轮轮询开头都把写着 `processing`、却不在 `_running` 里的任务放回队列，所以不重启也不会一直停在“识别中”。
 - 删除、恢复、合并必须走 `ledger.delete_expense / restore_expense / merge_expense`，不要直接 `UPDATE status`，它们负责维护重复项的挂起与放行。
 
 ### 4.3 退款 (`app/ledger.py`)
@@ -283,11 +290,21 @@ jizhang/
 ### 4.9 前端约定 (`web/`)
 - 拼进 HTML 的名字、备注等一律经过 `escapeHtml()`。
 - **管理后台**：每一栏是一个返回 HTML 的函数，只读 `state`；按钮和下拉框用 `data-do` / `data-change` 写明动作名，在 `ACTIONS` 里找到对应的处理函数。新增按钮要同时加动作，`test_accounts.py` 会核对两边是否一致。改动之后一律 `refresh()`，重新取数据、重画当前栏目，不在页面上局部修补。
+- **后台各栏共用一个外框**：宽度只在 `admin.css` 的 `--frame` 里定，顶栏也用它；标题一律用 `pageHead()`，并排的卡片用 `sideBySide()`，滚动条一直占着位置。不要给某一栏单独设宽度、边距或另一种标题，否则点左栏时整页会左右跳。后台按电脑屏幕设计，窄屏只求能用，不专门调。
 - **记账页各模块互不引用 `app.js`**：它是入口，带着版本号加载，再被 `import` 一次就会执行两遍。别的模块改了账单，用 `parts.js` 的 `ledgerChanged()` 发一个 `ledger-changed` 事件，`app.js` 和正开着的弹窗各自刷新。
 - **弹窗**用 `openModal(html, { name })`。会原地重画的弹窗（往下翻、处理完一行）要起名字，同名的重画时停在原来滚到的位置。
 - **改完能撤销的操作**用 `offerUndo(说明, batch)`，屏幕上方会出现带“撤销”的提示。
+- **只能跑自家的脚本文件**：`main.py` 的 `SafetyHeaders` 给每个响应加了内容安全策略，混进页面的脚本执行不了。代价是自己也不能写内联 `<script>`、`onclick=` 和 `javascript:`，写了没有任何反应，只在控制台里报一行；事件用 `addEventListener` 或 `data-do`。
+- **金额**用 `parts.js` 的 `yuan()` 显示，带千分位和两位小数。
 
-### 4.10 HTTP API 路由速查表
+### 4.10 运转全景 (`app/flow.py` + `web/flow*.js`)
+- **每个光点是一笔真实的账**，不做装饰用的假数据。打开时从第一笔账开始重演一遍入库，之后轮流重演最近几次记账；开着的时候每 4 秒问一次 `/flow/news`，有新账就让它流进来。页面切到后台就停下，不再问。
+- **按“什么时候记进来的”统计**，不是消费日期，所以和统计页的月份对不上是正常的。总数只算 `active`，和总额口径一致。
+- **一次记账是一个 story**：谁、从哪个入口，以及每一行最后去了哪（`to`：分类 ID、`held` 等人点头，或没另记一笔的原因）。新增一种“识别出来但不记”的结果时，要在 `flow.SKIPPED` 里归进五类原因之一，否则那一行不会出现在画面上。
+- **分工**：`flow-map.js` 只算位置，`flow-stage.js` 只管画，`flow.js` 决定什么时候流什么。每条线事先算成 128 个点存进一张贴图，光点的位置在显卡里按时间查表，几百个同时飞也不占脚本时间；账单超过 900 笔时一个光点代表好几笔（`per_dot`）。
+- **画不了的时候**：不支持 WebGL 2 就画一张静态图；系统开了“减弱动态效果”的，不飞、不重演，数字照常更新。
+
+### 4.11 HTTP API 路由速查表
 
 所有接口前缀为 `/api/v1`。“谁能用”一栏：公开 = 不用登录；成员 = 任何登录的人；助理 = 成员，以及助理密钥；管理员 = 只有管理员。
 
@@ -317,14 +334,14 @@ jizhang/
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | 公开 | 健康检查及当前由谁识别 (`recognizer`) |
 | `GET` | `/meta` | 助理 | 获取当前登录者信息、成员表、分类表、待核对数量、收件箱排队数量与 AI 接入情况 (`ai`) |
-| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`），返回列表及匹配的 `active_sum_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前 |
+| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`；`limit` 默认 100、最多 5000；`keyword` 按原样找，`%` 和 `_` 不是通配符），返回列表及匹配的 `active_sum_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前 |
 | `POST` | `/expenses` | 助理 | 直接新增单笔或批量 (`{"items": [...]}`) 正式支出；支持中文 `category_name`、`user_name`（不存在的成员返回 400）与幂等 `request_id`；返回 `possible_duplicates` 提示当天同额记录 |
-| `PATCH` | `/expenses/{id}` | 助理 | 修改单笔支出字段；退了一部分的只传 `{"refunded_yuan": 30}`，付款金额不变、计入的自动减少；支持 `save_merchant_rule: true` 同步写入记忆字典 |
+| `PATCH` | `/expenses/{id}` | 助理 | 修改单笔支出字段；退了一部分的只传 `{"refunded_yuan": 30}`，付款金额不变、计入的自动减少；支持 `save_merchant_rule: true` 同步写入记忆字典。不传 `status` 就不改变是否计入：挂起的仍旧挂起，已删除的返回 409；`{"status": "active"}` 才是同意计入或恢复 |
 | `DELETE` | `/expenses/{id}` | 助理 | 软删除账单 (`status='deleted'`) |
 | `POST` | `/expenses/{id}/restore` | 助理 | 撤销软删除，恢复到删除前的状态 |
 | `GET` | `/review-queue` | 助理 | 获取所有待核对记录（含撞车对照的原账单 `duplicate_target`）；传 `?recent_days=2` 附带近期发生或近期录入的全部已入账流水供外部助理全局复核 |
 | `POST` | `/expenses/{id}/resolve` | 助理 | 裁决存疑账单：`action` 支持 `confirm` / `update`（可改全部字段）/ `merge_into_existing` / `discard`，可选 `save_merchant_rule`；已被处理过的返回 409 |
-| `GET` | `/stats/monthly` | 助理 | 统计看板接口：`?month=YYYY-MM` 按月统计或 `?month=YYYY` 按年统计，含环比（本期未结束时只比同期）、每日/月度时间序列 `series`、日均与日常/大额拆分 `structure`、待确认未计入金额、各分类占比与同期增减 `diff_yuan` 及类内按备注聚合的 `top_items`、成员分布、Top 10 大额单笔 |
+| `GET` | `/stats/monthly` | 助理 | 统计看板接口：`?month=YYYY-MM` 按月统计或 `?month=YYYY` 按年统计，含环比（本期未结束时只比同期）、每日/月度时间序列 `series`、`structure`（日均和月均，从第一笔账那天算起；日常与大额拆分，单笔满 `major_threshold_yuan` 或属于 `fixed_category` 的算大额）、待确认未计入金额、各分类占比与同期增减 `diff_yuan` 及类内按备注聚合的 `top_items`、成员分布、Top 10 大额单笔 |
 | `POST` | `/categories` | 成员 | 新增一级分类 |
 | `PATCH` | `/categories/{id}` | 成员 | 编辑分类图标、名称、快捷词、`ai_hint` 或启停状态 |
 | `POST` | `/categories/reclassify` | 成员 | 两步：空对象返回 AI 建议 `changes`（不落库）；`{"apply": [...]}` 应用所选建议，对调 from/to 再提交即撤销 |
@@ -358,7 +375,7 @@ jizhang/
 | `GET` | `/hints` | 助理 | 漏记提示：`gaps` 断档的日子、`bills` 没出现的固定账单、`muted` 不再提醒的。成员只看到自己的断档，助理能看到每个人的 |
 | `POST` | `/hints/days` | 助理 | `{"from", "to"}` 这几天没花钱；`"quiet": false` 收回。助理代答时加 `user_name` |
 | `POST` | `/hints/bills` | 助理 | `{"label", "month"}` 这一期没有这笔固定账单，不写 `month` 就是不再提醒；`"skip": false` 收回 |
-| `POST` | `/expenses/batch` | 成员 | 一次最多 500 笔：`{"ids": [...], "category_id": 5}` 改分类，或 `{"ids": [...], "action": "delete"}` 删除。返回 `{changed, batch}` |
+| `POST` | `/expenses/batch` | 成员 | 一次最多 5000 笔：`{"ids": [...], "category_id": 5}` 改分类，或 `{"ids": [...], "action": "delete"}` 删除。返回 `{changed, batch}` |
 | `POST` | `/categories/{id}/merge` | 成员 | `{"into_category_id": 5}` 把账单和商户记忆都搬过去，原分类停用。返回 `{changed, batch}` |
 
 返回里带 `batch` 的，都可以用 `POST /activity/{batch}/undo` 整批撤销。
@@ -367,7 +384,8 @@ jizhang/
 
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/flow` | 管理员 | 「运转全景」各节点实时计数：各入口来源笔数、收件箱批次与过滤漏斗行数、待核对分级笔数、熟店记忆命中次数 |
+| `GET` | `/flow` | 管理员 | 「运转全景」整张图的数据，`?days=7`、`30` 或 `0`（全部），按记进来的时间算：总数 `total`、各入口 `sources`、各分类 `categories`、每一笔 `bills`、认出却没另记的 `skipped`、收件箱现状、等人确认的 `held`、最近几次记账 `stories`，以及接着问新动静用的 `cursor` |
+| `GET` | `/flow/news` | 管理员 | `?after=<上一次的 cursor>`：之后刚交上来的素材 `arrived`、记完的 `stories`、收件箱现状，和新的 `cursor`。`cursor` 不对返回 400 |
 | `GET` | `/ai` | 管理员 | 主模型和备用模型的配置（密钥只给末 4 位）、配置问题、是否以后台保存的为准 |
 | `PUT` / `DELETE` | `/ai/{slot}` | 管理员 | `slot` 为 `main` 或 `fallback`。`PUT` 保存 `{protocol, base_url, model, api_key}`，立即生效；`DELETE` 不再使用这一个 |
 | `POST` | `/ai/{slot}/test` | 管理员 | 用假账单截图试一遍，返回 `{ok, message, seconds}`，不保存 |
@@ -386,17 +404,17 @@ jizhang/
 
 当其他大模型受命修改或扩展本仓库时，**必须遵守以下约束**：
 
-1. **金额精度守则**：数据库读写与后端内部计算一律使用整数分 `amount_cents` (`int(round(float(yuan) * 100))`)，严禁在 SQLite 中将金额改成 `REAL/FLOAT`。
+1. **金额精度守则**：数据库读写与后端内部计算一律使用整数分 `amount_cents` (`int(round(float(yuan) * 100))`)，严禁在 SQLite 中将金额改成 `REAL/FLOAT`。外面传来的金额一律经过 `ledger.yuan_to_cents()` 或 `amounts_from_body()`，时间一律经过 `normalize_occurred_at()`，由它们拦下超过上限的金额和离谱的年份。
 2. **总额口径守则**：任何统计报表、分类求和、月度汇总 SQL **必须限定 `WHERE status = 'active'`**，求和只用 `amount_cents`（已经是扣掉退款的净额）。`pending_confirm`（挂起待确认）与 `deleted`（软删除）绝对不能混入支出总额。反过来，判断“是不是同一笔”要比 `paid_cents()`。
 3. **通用平台防污染守则**：所有写入规则的入口必须经过 `ledger.check_rule_pattern()`，保留对 `拼多多 / 淘宝 / 京东 / 美团 / 抖音` 等综合平台及其变体的拦截，禁止将整个综合电商平台绑定死到某一个分类。
-4. **前端无构建与国内网络守则**：修改 `web/` 时保持原生 ES Module 结构，不要往页面里引入 `unpkg` / `jsdelivr` / `googleapis` 等外部公共 CDN 链接，确保离线/国内移动网络下秒开。同时保持按钮与键盘的 `touch-action: manipulation`，防止 iOS Safari 快速连按数字时触发双击放大。
+4. **前端无构建与国内网络守则**：修改 `web/` 时保持原生 ES Module 结构，不要往页面里引入 `unpkg` / `jsdelivr` / `googleapis` 等外部公共 CDN 链接，确保离线/国内移动网络下秒开。同时保持按钮与键盘的 `touch-action: manipulation`，防止 iOS Safari 快速连按数字时触发双击放大。不写内联脚本和 `onclick=`，会被内容安全策略拦下（见 4.9）。
 5. **隐私与脱敏守则**：严禁在代码默认值、测试用例、文档或提交记录中硬编码任何真实用户的个人姓名、昵称、真实账单流水、密钥或服务器 IP；所有本地 `.csv` / `.xlsx` 账单与个人截图必须保持被 `.gitignore` 忽略。
 6. **不绑定厂商守则**：模型与外部助理都是可选、可替换的。代码、数据库、页面里不要出现某家模型或某个助理的专属判断；新增接口差异优先用“被拒绝就降级重试”处理，确需新协议时在 `_call_model` 增加一种 `protocol`。任何依赖 AI 的功能都要先看 `api_common.recognizer()`，在 `none` 时收起入口。
 7. **权限守则**：新接口必须先调用 `require_actor` 或 `require_admin`，对助理开放要写明理由；`test_accounts.py` 会遍历全部接口核对，新增接口时一并更新那里的名单。凭证、密码、密钥不写日志，不放进网址。
 8. **留痕守则**：写库一律用 `db.session(actor)`，不能省掉 `actor`，否则操作记录里只会显示“直接改库”。会话里不做耗时的事。一次改动很多笔的接口要能整批撤销：返回 `conn.batch()`，账单以外的改动写进 `log(…, also=[…])`。
 9. **改表结构守则**：改了 `db.py` 里的表，要把 `SCHEMA_VERSION` 加一、在 `ADDED_COLUMNS` 或 `_migrate()` 里写好旧库怎么升，这样升级前才会自动备份。给 `expenses` 加了影响总额或归属的字段，要同时加进 `EXPENSE_TRACKED` 或 `EXPENSE_SNAPSHOT`，否则恢复时会漏掉它。
 10. **不打扰守则**：漏记提示、待核对都只在人打开网页或问起时出现，不推送。漏记提示宁可少提，加新的提示之前先想清楚会不会误报。
-11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
+11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`，改动运转全景时补充 `test_flow.py`。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
    ```bash
    for f in web/*.js; do node --input-type=module --check < "$f" || echo "$f 有语法错误"; done
    .venv/bin/python tests/test_e2e.py
@@ -406,4 +424,5 @@ jizhang/
    .venv/bin/python tests/test_admin.py
    .venv/bin/python tests/test_tidy.py
    .venv/bin/python tests/test_import.py
+   .venv/bin/python tests/test_flow.py
    ```

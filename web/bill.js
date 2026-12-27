@@ -34,6 +34,7 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
 
   openModal(`
     <h3>${isResolving ? "核对并入账" : "账单详情"}</h3>
+    ${exp.status === "pending_confirm" && !isResolving ? `<p class="sheet-text">这笔还没计入总额，等你在「待核对」里确认。</p>` : ""}
     ${
       exp.image_url
         ? `<div class="receipt-preview-box">
@@ -134,8 +135,7 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
       // 控件只精确到分钟，没改动时保留原来的秒
       occurred_at: dateInput === exp.occurred_at.slice(0, 16).replace(" ", "T") ? exp.occurred_at : dateInput,
       user_id: Number($("edit-user").value),
-      needs_review: false,
-      status: "active",
+      needs_review: false, // 看过、改过了，问号就不用再留着。还没计入的不归这里管，仍旧等着核对
       save_merchant_rule: wantRule,
     };
     const res = isResolving

@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -112,9 +113,12 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
             with db.session() as conn:
                 target_user_id = resolve_user_id(conn, actor.user_id, user_name=user_name)
 
-        upload_items = form.getlist("files")
+        upload_items = [up for up in form.getlist("files") if isinstance(up, UploadFile)]
         if len(upload_items) > MAX_UPLOAD_FILES:
             raise HTTPException(status_code=400, detail=f"一次最多上传 {MAX_UPLOAD_FILES} 张，请分批上传")
+        # 存第一张之前就全部看一遍，不然前面几张存进了磁盘，却没有哪条记录认得它们
+        if any((up.size or 0) > MAX_UPLOAD_BYTES for up in upload_items):
+            raise HTTPException(status_code=413, detail="单张图片不能超过 15MB")
         month_folder = datetime.now(CST).strftime("%Y-%m")
         target_dir = settings.uploads_dir / month_folder
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -122,21 +126,17 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
         existing_hashes = _processed_image_hashes(db, target_user_id)
 
         for up in upload_items:
-            if not hasattr(up, "read"):
-                continue
             data = await up.read()
             if not data:
                 continue
-            if len(data) > MAX_UPLOAD_BYTES:
-                raise HTTPException(status_code=413, detail="单张图片不能超过 15MB")
             sha = hashlib.sha256(data).hexdigest()
-            orig_name = getattr(up, "filename", "image.jpg") or "image.jpg"
+            orig_name = up.filename or "image.jpg"
             if sha in existing_hashes:
                 skipped_dup_files.append(orig_name)
                 continue
             existing_hashes.add(sha)
 
-            mime = getattr(up, "content_type", "") or mimetypes.guess_type(orig_name)[0] or "image/jpeg"
+            mime = up.content_type or mimetypes.guess_type(orig_name)[0] or "image/jpeg"
             ext = Path(orig_name).suffix.lower() or ".jpg"
             if ext not in {".jpg", ".jpeg", ".png", ".webp", ".heic"}:
                 ext = ".jpg"
@@ -216,7 +216,7 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
             "saved_files_count": len(saved_files),
             "skipped_files": skipped_dup_files,
             "message": (
-                "已收进收件箱，后台自动识别中" if by_model else f"已收进收件箱，等{assistants[0]}识别后入账"
+                "已收进收件箱，后台自动识别中" if by_model else f"已收进收件箱，等「{assistants[0]}」识别后入账"
             ),
         },
         status_code=202,
@@ -476,9 +476,8 @@ async def api_inbox_complete(request: Request) -> JSONResponse:
         for i, raw in enumerate(raw_items):
             if not isinstance(raw, dict):
                 raise HTTPException(status_code=400, detail=f"items[{i}] 必须是对象")
-            amount_from_body(raw)  # 外部助理提交的金额不合法要明确报错，而不是悄悄丢掉
-            if "amount_yuan" not in raw:
-                raw = {**raw, "amount_yuan": raw["amount_cents"] / 100}
+            # 外部助理提交的金额不合法要明确报错，而不是悄悄丢掉
+            raw = {**raw, "amount_yuan": amount_from_body(raw) / 100}
             idx = raw.get("file_index")
             if idx is None:
                 idx = waiting[0] if len(waiting) == 1 else None

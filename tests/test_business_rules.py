@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import tempfile
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -19,10 +19,11 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app import ai
+from app import ai, pipeline
+from app.api_inbox import MAX_UPLOAD_BYTES
 from app.config import AIModel, Settings
 from app.db import CST, Database, now_cst_str
-from app.ledger import is_family_transfer, is_generic_merchant, merchant_core, merchants_compatible
+from app.ledger import is_family_transfer, is_generic_merchant, merchant_core, merchants_compatible, money
 from app.main import create_app
 
 FAKE_MODEL = AIModel("主模型", "gemini", "fake-model", "http://model.test", "fake-key")
@@ -242,6 +243,46 @@ async def test_restore_returns_to_previous_state_and_deleted_cannot_be_confirmed
         assert r["expense"]["occurred_at"] == at(9, "10:00") and r["expense"]["user_name"] == "小波"
 
 
+async def test_editing_never_sneaks_a_bill_into_the_total():
+    async with env() as e:
+        mine = await e.manual(50, at(1, "12:00"), note="午饭")
+        await e.images([bill(at(1, "12:05"), 50, "面馆")])
+        [held] = await e.queue()
+        r = await e.req("PATCH", f"/expenses/{held['id']}", 200, json={"note": "牛肉面", "needs_review": False})
+        assert r["expense"]["status"] == "pending_confirm" and await e.total() == 50, "改个备注不等于同意计入"
+
+        # 一个人删掉之后，另一个人在没刷新的页面上改了它
+        await e.req("DELETE", f"/expenses/{mine['id']}", 200)
+        await e.req("PATCH", f"/expenses/{mine['id']}", 409, json={"note": "午饭和水果"})
+        assert await e.total() == 50 and (await e.queue())[0]["review_kind"] == "released", "删掉的没有悄悄回来"
+        await e.req("PATCH", f"/expenses/{mine['id']}", 200, json={"status": "active"})
+        assert await e.total() == 50, "明说要恢复时，因它放行的那笔重新挂起"
+
+        r = await e.req("PATCH", f"/expenses/{held['id']}", 200, json={"status": "active"})
+        assert await e.total() == 100 and not r["expense"]["needs_review"], "明说了计入，就不再问"
+        assert r["expense"]["review_reason"] == "", "也不能还写着暂未计入"
+
+
+async def test_nonsense_is_refused_with_a_reason():
+    async with env() as e:
+        for wrong in (
+            {"amount_yuan": 10_000_001}, {"amount_cents": 10**12}, {"amount_yuan": "1" * 30},
+            {"paid_yuan": 13800138000, "refunded_yuan": 1},
+        ):
+            await e.req("POST", "/expenses", 400, json={"category_name": "日常吃喝", **wrong})
+        most = await e.manual(9_999_999.99, at(0, "10:00"))
+        path = f"/expenses/{most['id']}"
+        assert "1000 万" in (await e.req("PATCH", path, 400, json={"amount_yuan": 13800138000}))["error"]
+        for when in ("0026-12-25 10:00", "2062-12-25"):  # 年份只敲了 26；26 敲成了 62
+            assert "年份" in (await e.req("PATCH", path, 400, json={"occurred_at": when}))["error"]
+        await e.req("PATCH", path, 400, json={"status": ["active"]})
+        assert await e.total() == 9_999_999.99
+        await e.req("DELETE", f"/expenses/{10**20}", 400)
+        r = await e.req("PATCH", path, 400, content=r'{"note": "早餐\ud83c"}')
+        assert "坏掉的字符" in r["error"], "半个 emoji 存不进数据库"
+        await e.req("GET", "/stats/monthly?month=0000-01", 400)
+
+
 # === 退款 ===
 
 
@@ -345,6 +386,64 @@ async def test_interrupted_job_recovers_on_restart_and_backoff_never_strands():
         assert await e.total() == 10
 
 
+async def test_one_image_that_cannot_be_saved_does_not_hold_up_the_rest():
+    async with env() as e:
+        first, second = [bill(at(1, "10:00"), 10, "甲店")], [bill(at(1, "11:00"), 20, "乙店")]
+        real = pipeline.ingest_parsed_items
+
+        def full_disk(conn: Any, cfg: Any, job: Any, index: Any, items: Any) -> Any:
+            done = real(conn, cfg, job, index, items)
+            if index == 0:
+                raise sqlite3.OperationalError("database or disk is full")
+            return done
+
+        with patch("app.pipeline.ingest_parsed_items", side_effect=full_disk):
+            r = await e.images(first, second)
+        assert r["status"] == "waiting_retry" and r["inserted_count"] == 1 and await e.total() == 20
+        with patch("app.ai._call_gemini", return_value={"items": first}) as asked:
+            r = await e.req("POST", f"/inbox/{r['job_id']}/retry", 200)
+        assert r["status"] == "done" and asked.call_count == 1 and await e.total() == 30, "只补没存成的那张"
+
+
+async def test_job_nobody_is_working_on_goes_back_to_the_queue():
+    async with env() as e:
+        with patch("app.ai._call_gemini", side_effect=RuntimeError("down")):
+            for n in (1, 2):
+                await e.req("POST", "/inbox", 200, json={"text": f"停车 {n}", "sync": True})
+        real, tried = e.processor._recognize, []
+
+        async def fails_once(job: Any, *rest: Any) -> Any:
+            tried.append(job["id"])
+            if len(tried) == 1:
+                raise sqlite3.OperationalError("database or disk is full")
+            assert e.processor.recover_interrupted_jobs() == 1, "只放回没人管的那份，正在识别的不动"
+            return await real(job, *rest)
+
+        with patch("app.ai._call_gemini", return_value={"items": [bill(at(0, "10:00"), 10, note="停车")]}):
+            with patch.object(e.processor, "_recognize", fails_once):
+                assert await e.processor.retry_pending_jobs_once(ignore_backoff=True) == 1, "前一份出错，后面的照常"
+            with e.db.session() as conn:
+                conn.execute("UPDATE inbox_jobs SET status = 'processing' WHERE id = ?", (tried[0],))
+            assert await e.processor.retry_pending_jobs_once() == 1, "没重启服务也不会一直写着识别中"
+        assert await e.total() == 20 and (await e.req("GET", "/meta"))["counts"]["waiting_inbox_count"] == 0
+
+
+async def test_order_number_read_as_an_amount_only_skips_that_row():
+    async with env() as e:
+        r = await e.images([
+            bill(at(0, "10:00"), 2.0e19, "某某超市"), bill(at(0, "11:00"), 12, "面馆"),
+            bill(at(0, "12:00"), "¥1,234.50", "家电城"),
+        ])
+        assert r["status"] == "done" and r["inserted_count"] == 2 and await e.total() == 1246.5
+
+
+async def test_oversized_image_is_refused_before_anything_is_stored():
+    async with env() as e:
+        shots = [b"fine", b"x" * (MAX_UPLOAD_BYTES + 1)]
+        await e.req("POST", "/inbox", 413, files=[("files", (f"{i}.jpg", s, "image/jpeg")) for i, s in enumerate(shots)])
+        assert not [p for p in e.cfg.uploads_dir.rglob("*") if p.is_file()], "不能留下没有哪条记录认得的图"
+
+
 async def test_network_retry_makes_one_job_and_jobs_can_be_discarded():
     async with env() as e:
         with patch("app.ai._call_gemini", side_effect=RuntimeError("down")):
@@ -379,9 +478,17 @@ def test_ai_output_normalization_and_error_text():
     ]
     assert [i.has_clock for i in items] == [True, False, False, True]
     assert items[3].confidence == "low", "分类不存在时要留问号"
+    odd = [bill("2032-02-29 10:00:00", "38.5元"), bill("0026-02-09 10:00:00", "￥1,234"), bill("2028-02-09", 5, note="早餐\ud83c")]
+    items = ai.normalize_parsed_items(odd, "2028-02-10 09:00:00", cats, "日常吃喝")
+    assert [i.amount_cents for i in items] == [3850, 123400, 500]
+    assert [i.occurred_at[:10] for i in items] == ["2028-02-10", "2028-02-10", "2028-02-09"], "说不准的日子按提交那天"
+    assert items[2].note == "早餐", "半个 emoji 存不进数据库"
     req = httpx.Request("POST", "https://example.invalid/v1?key=SECRET")
     err = httpx.HTTPStatusError("SECRET in url", request=req, response=httpx.Response(400, request=req))
     assert "SECRET" not in ai.describe_ai_error(err)
+    for broken in (httpx.ConnectError("no route"), KeyError("choices")):
+        assert type(broken).__name__ not in ai.describe_ai_error(broken), "家里人看不懂程序里的名字"
+    assert money(123456) == "¥1,234.56"
 
 
 # === 核对队列与统计口径 ===
@@ -408,18 +515,69 @@ async def test_nightly_review_sees_backfilled_old_bills():
         assert [x["merchant"] for x in r["recent_active_expenses"]] == ["上周的店"]
 
 
+async def test_keyword_is_taken_literally():
+    async with env() as e:
+        await e.manual(10, at(0, "09:00"), note="会员 50% 折扣")
+        await e.manual(20, at(0, "09:00"), note="USB 线", merchant="数码_小店")
+        for word, found in (("%", [10]), ("_", [20]), ("usb", [20]), ("日常", [20, 10]), ("折扣日常", [])):
+            r = await e.req("GET", "/expenses", 200, params={"keyword": word})
+            assert [x["amount_yuan"] for x in r["expenses"]] == found, word
+
+
 async def test_stats_compare_same_span_and_show_pending():
     from app.main import _same_span_end
 
     now = datetime(2026, 3, 31, 9, 0, tzinfo=CST)
-    assert _same_span_end("2026-03", "2026-02", now) == "2026-02-31"
+    assert _same_span_end("2026-03", "2026-02", now) == "2026-02-28"
     assert _same_span_end("2026-02", "2026-01", now) is None
     assert _same_span_end("2026", "2025", now) == "2025-03-31"
+    assert _same_span_end("2028", "2027", datetime(2028, 2, 29, tzinfo=CST)) == "2027-02-28"
+    assert _same_span_end("2027-01", "2026-12", datetime(2027, 1, 1, tzinfo=CST)) == "2026-12-01"
     async with env() as e:
         await e.images([bill(at(0, "08:00"), 800, "转账给某人", tx_type="transfer")])
         s = await e.req("GET", "/stats/monthly", 200)
         assert s["is_partial"] and s["pending_count"] == 1 and s["pending_yuan"] == 800 and s["total_yuan"] == 0
         await e.req("GET", "/stats/monthly?month=2026-13", 400)
+
+
+async def test_stats_trend_and_averages_start_from_the_first_bill():
+    from app.main import _trend
+
+    async with env() as e:
+        await e.manual(100, "2025-04-10 12:00:00")
+        await e.manual(40, "2025-05-10 12:00:00", note="午饭")
+        await e.manual(460, "2025-05-20 18:00:00", note="电费")
+        may = await e.req("GET", "/stats/monthly?month=2025-05", 200)
+        assert len(may["series"]) == 31 and [d["key"] for d in may["series"] if d["count"]] == ["2025-05-10", "2025-05-20"]
+        assert (may["structure"]["days"], may["structure"]["daily_avg_yuan"]) == (31, round(500 / 31, 2))
+        assert may["by_category"][0]["diff_yuan"] == 400
+        year = await e.req("GET", "/stats/monthly?month=2025", 200)
+        assert [m["amount_yuan"] for m in year["series"][2:6]] == [0, 100, 500, 0] and len(year["series"]) == 12
+        assert (year["structure"]["days"], year["structure"]["bucket_avg_yuan"]) == (266, round(600 / 9, 2)), "4 月 10 日才开始记账"
+
+        with e.db.session() as conn:
+            today = date(2025, 7, 3)
+            series, days, months = _trend(conn, "2025", today)
+            assert (days, months) == (85, 4) and [m["is_future"] for m in series[5:9]] == [False, False, True, True]
+            assert _trend(conn, "2025-04", today)[1:] == (21, 21) and _trend(conn, "2025-07", today)[1:] == (3, 3)
+
+
+async def test_stats_big_spending_follows_the_category():
+    async with env() as e:
+        await e.manual(40, "2025-05-10 12:00:00")
+        await e.manual(300, "2025-05-11 12:00:00")
+        await e.manual(59, "2025-05-12 12:00:00", note="话费", category_name="固定账单")
+
+        async def structure() -> dict[str, Any]:
+            return (await e.req("GET", "/stats/monthly?month=2025-05", 200))["structure"]
+
+        s = await structure()
+        assert (s["everyday_yuan"], s["major_yuan"], s["major_count"]) == (40, 359, 2), "满 300 的和固定账单都不算日常"
+        assert (s["fixed_category"], s["major_threshold_yuan"]) == ("固定账单", 300)
+        fixed = next(c["id"] for c in (await e.req("GET", "/meta"))["categories"] if c["name"] == "固定账单")
+        await e.req("PATCH", f"/categories/{fixed}", 200, json={"name": "房子"})
+        s = await structure()
+        assert (s["fixed_category"], s["major_yuan"]) == ("", 300), "改名以后不知道它还是不是固定账单，只看金额"
 
 
 async def test_reclassify_previews_then_applies_and_can_be_undone():
@@ -452,6 +610,12 @@ async def test_member_attribution_and_validation():
         for bad in ({"amount_cents": -5}, {"amount_yuan": "inf"}, {"occurred_at": "abc"}, {"category_id": "x"}):
             await e.req("POST", "/expenses", 400, json={**ok, **bad})
         await e.req("POST", "/categories", 409, json={"name": "孩子"})
+        # 图标和名称会显示给全家看，不能塞进一大段东西
+        for bad in ({"name": ""}, {"name": "长" * 21}, {"name": "宠物", "icon": "<img src=x onerror=alert(1)>"}):
+            await e.req("POST", "/categories", 400, json=bad)
+        cat = (await e.req("POST", "/categories", 201, json={"name": "宠物", "icon": "👨‍👩‍👧‍👦"}))["id"]
+        await e.req("PATCH", f"/categories/{cat}", 400, json={"icon": "<img src=x onerror=alert(1)>"})
+        await e.req("PATCH", f"/categories/{cat}", 200, json={"icon": "🐱"})
 
 
 def test_old_database_is_upgraded_in_place():

@@ -23,6 +23,7 @@ from app.auth import clean_member_name, create_member, find_member
 from app.config import Settings
 from app.db import now_cst_str
 from app.ledger import (
+    MAX_BILL_CENTS,
     LedgerError,
     is_family_transfer,
     match_merchant_rule,
@@ -145,7 +146,7 @@ def _when(text: str) -> tuple[str, bool] | None:
 def _cents(text: str) -> int | None:
     """“¥1,234.50” -> 123450，“-12元” -> -1200。不是数字的返回 None。"""
     number = re.sub(r"[¥,元\s]", "", unicodedata.normalize("NFKC", text))
-    if not re.fullmatch(r"[-+]?\d+(\.\d+)?", number):
+    if not re.fullmatch(r"[-+]?\d{1,15}(\.\d+)?", number):
         return None
     return int((Decimal(number) * 100).quantize(Decimal(1), ROUND_HALF_UP))
 
@@ -194,6 +195,8 @@ def _read_row(row: dict[str, str], typed: bool, sign: int) -> Entry | str | None
         return "看不懂时间"
     if cents is None:
         return "看不懂金额"
+    if abs(cents) > MAX_BILL_CENTS:
+        return "金额大得离谱，看看是不是填错了列"
     if not cents or (cents * sign < 0 and not typed):
         return None
     if cents * sign < 0:

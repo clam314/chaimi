@@ -444,6 +444,7 @@ class InboxProcessor:
         self.db = db
         self.settings = settings
         self._tasks: set[asyncio.Task[Any]] = set()
+        self._running: set[int] = set()  # 这会儿真的在识别的任务
         self._bg_task: asyncio.Task[None] | None = None
 
     def _run_in_background(self, work: Coroutine[Any, Any, Any]) -> None:
@@ -483,7 +484,16 @@ class InboxProcessor:
                 ).fetchall()
             ]
             aliases = family_aliases(conn, self.settings)
+        self._running.add(job_id)
+        try:
+            return await self._recognize(job, categories, aliases)
+        finally:
+            self._running.discard(job_id)
 
+    async def _recognize(
+        self, job: sqlite3.Row, categories: list[dict[str, Any]], aliases: list[str]
+    ) -> dict[str, Any]:
+        job_id = job["id"]
         files: list[dict[str, Any]] = json.loads(job["files_json"] or "[]")
         # 一句话 = 1 个处理单元；多张截图 = 每张一个单元，独立识别、独立落库，失败时只重试没成功的那几张
         units: list[int | None] = [i for i, f in enumerate(files) if not f.get("done")] if files else [None]
@@ -513,27 +523,29 @@ class InboxProcessor:
         provider = job["provider_used"]
         failed = False
         for unit, result in zip(units, results):
-            if isinstance(result, FileNotFoundError):
-                files[unit]["done"] = True  # 原图已不在磁盘上，重试也没有意义
-                errors.append(f"原图已丢失：{result}")
-                continue
-            if isinstance(result, BaseException):
-                failed = True
-                if isinstance(result, AIUnavailableError):
-                    errors.append(str(result))
-                else:
-                    logger.error("Inbox job %s unit %s failed", job_id, unit, exc_info=result)
-                    errors.append(f"解析异常 ({type(result).__name__})")
-                continue
-
-            items, provider = result
-            # 入库与“该图已完成”的标记在同一事务内提交，进程中途退出也不会重复入账
-            with self.db.session(MODEL_ACTOR) as conn:
-                run_summary = add_summary(run_summary, ingest_parsed_items(conn, self.settings, job, unit, items))
+            try:
+                if isinstance(result, BaseException):
+                    raise result
+                items, used = result
+                after = [dict(f) for f in files]
                 if unit is not None:
-                    files[unit].update(done=True, item_count=len(items))
-                    files[unit].pop("again", None)
-                save_progress(conn, job_id, files, provider)
+                    after[unit].update(done=True, item_count=len(items))
+                    after[unit].pop("again", None)
+                # 入库与“该图已完成”的标记在同一事务内提交，进程中途退出也不会重复入账
+                with self.db.session(MODEL_ACTOR) as conn:
+                    part = ingest_parsed_items(conn, self.settings, job, unit, items)
+                    save_progress(conn, job_id, after, used)
+                files, provider, run_summary = after, used, add_summary(run_summary, part)
+            except FileNotFoundError as exc:
+                files[unit]["done"] = True  # 原图已不在磁盘上，重试也没有意义
+                errors.append(f"原图已丢失：{exc}")
+            except AIUnavailableError as exc:
+                failed = True
+                errors.append(str(exc))
+            except Exception:  # 一张图出了意外，别的图照记，这张过会儿再试
+                failed = True
+                logger.exception("Inbox job %s unit %s failed", job_id, unit)
+                errors.append("处理时出了错，详情在服务器日志里")
 
         finished = all(f.get("done") for f in files) if files else not errors
         if finished:
@@ -559,12 +571,21 @@ class InboxProcessor:
         return out
 
     def recover_interrupted_jobs(self) -> int:
-        """服务重启时，把上次中断在“识别中”的任务放回队列，否则它们会永远卡住。"""
+        """
+        写着“识别中”其实没人在识别的任务放回队列：服务中途重启过，或者磁盘满了没能记下结果。
+        不管它们的话会永远卡住，不能重试也不能放弃，连恢复备份都会被挡着。
+        """
         with self.db.session() as conn:
-            return conn.execute(
-                "UPDATE inbox_jobs SET status = 'pending', updated_at = ? WHERE status = 'processing'",
-                (now_cst_str(),),
-            ).rowcount
+            stuck = [
+                r["id"]
+                for r in conn.execute("SELECT id FROM inbox_jobs WHERE status = 'processing'")
+                if r["id"] not in self._running
+            ]
+            conn.executemany(
+                "UPDATE inbox_jobs SET status = 'pending', updated_at = ? WHERE id = ?",
+                [(now_cst_str(), job_id) for job_id in stuck],
+            )
+        return len(stuck)
 
     def _is_due(self, row: sqlite3.Row) -> bool:
         if row["status"] == "pending" or row["retry_count"] == 0:
@@ -578,6 +599,7 @@ class InboxProcessor:
 
     async def retry_pending_jobs_once(self, ignore_backoff: bool = False) -> int:
         self.db.auto_expire_stale_review_flags(hours=72)
+        self.recover_interrupted_jobs()
         if not self.settings.ai_models:
             return 0
         with self.db.session() as conn:
@@ -590,8 +612,10 @@ class InboxProcessor:
             ).fetchall()
         done = 0
         for row in [r for r in rows if ignore_backoff or self._is_due(r)][:10]:
-            res = await self.process_job(row["id"])
-            done += res.get("status") == "done"
+            try:
+                done += (await self.process_job(row["id"]))["status"] == "done"
+            except Exception:  # 这一份出了意外，后面排着的照常处理
+                logger.exception("Inbox job %s failed", row["id"])
         return done
 
     async def _periodic_loop(self) -> None:
@@ -606,7 +630,6 @@ class InboxProcessor:
 
     def start_background_loop(self) -> None:
         if self._bg_task is None:
-            self.recover_interrupted_jobs()
             self._bg_task = asyncio.create_task(self._periodic_loop())
 
     def stop_background_loop(self) -> None:

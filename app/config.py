@@ -125,9 +125,9 @@ def load_ai_models() -> tuple[list[AIModel], list[str]]:
 
 @dataclass
 class Settings:
-    host: str = field(default_factory=lambda: os.getenv("HOST", "0.0.0.0"))
-    port: int = field(default_factory=lambda: int(os.getenv("PORT", "8000")))
-    data_dir: Path = field(default_factory=lambda: Path(os.getenv("DATA_DIR", "./data")).resolve())
+    host: str = field(default_factory=lambda: _env("HOST", "0.0.0.0"))
+    port: int = field(default_factory=lambda: int(_env("PORT", "8000")))
+    data_dir: Path = field(default_factory=lambda: Path(_env("DATA_DIR", "./data")).resolve())
 
     # 首次设置口令，每次启动随机生成并打印在日志里，用来证明“我能管这台服务器”。有了能登录的管理员后就不再有任何作用
     setup_code: str = field(default_factory=_new_setup_code)

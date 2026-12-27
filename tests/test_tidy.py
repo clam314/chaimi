@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from test_accounts import names
 from test_business_rules import Env, at, bill, env, run_tests
 
+from app.api_tidy import MAX_BATCH
 from app.db import Connection, Database
 from app.hints import find_gaps, missing_bills
 
@@ -561,8 +562,14 @@ async def test_many_bills_at_once():
         assert titles[0] == "删除了 4 笔，共 ¥46.00"
         await e.req("POST", f"/activity/{r['batch']}/undo", 200)
         assert await e.total() == 53
-        for wrong in ({}, {"ids": []}, {"ids": list(range(501))}, {"ids": ids}, {"ids": ["x"], "action": "delete"}):
+        for wrong in ({}, {"ids": []}, {"ids": ids}, {"ids": ["x"], "action": "delete"}):
             await e.req("POST", "/expenses/batch", 400, json=wrong)
+
+        # 几百笔的账本，流水一直往下翻，再点「全选」
+        everything = {"ids": [*ids, *range(10_000, 11_000)], "category_id": cats["孩子"]}
+        assert (await e.req("POST", "/expenses/batch", 200, json=everything))["changed"] == 4
+        r = await e.req("POST", "/expenses/batch", 400, json={"ids": list(range(MAX_BATCH + 1)), "action": "delete"})
+        assert "分几次" in r["error"] and await e.total() == 53
 
 
 async def test_recycle_bin_lists_the_latest_first():

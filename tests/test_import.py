@@ -186,13 +186,15 @@ async def test_unclear_rows_are_listed_not_guessed():
             qianji(6, "2025-03-01 12:10:00", "三餐", 12, 类型="退款"),
             qianji(7, "2025-02-30 12:10:00", "三餐", 12),
             qianji(8, "2025-03-01 12:10:00", "三餐", 0),
+            qianji(9, "2025-03-01 12:10:00", "三餐", "1" * 30),
+            qianji(10, "2025-03-01 12:10:00", "三餐", 13800138000),
             "", "合计,,,,,99",
         ))
         assert (p["count"], p["total_yuan"], p["skipped"]) == (1, 25, 2)
         lines = p["problems"]["lines"]
-        assert [l.split(" ")[1] for l in lines] == ["3", "4", "5", "6", "7", "8"], "行号和表格软件里看到的一样"
+        assert [l.split(" ")[1] for l in lines] == ["3", "4", "5", "6", "7", "8", "10", "11"], "行号和表格软件里看到的一样"
         assert lines[2] == "第 5 行 2025-03-01 12:10 纪念品 30：币种是 USD，请换算成人民币后手动补记"
-        for part, line in zip(("时间", "金额", "币种", "正负", "退款", "时间"), lines):
+        for part, line in zip(("时间", "金额", "币种", "正负", "退款", "时间", "看不懂金额", "大得离谱"), lines, strict=True):
             assert part in line
 
         for wrong, why in (

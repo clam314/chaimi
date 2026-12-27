@@ -9,6 +9,7 @@ import json
 import os
 import socket
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -46,6 +47,13 @@ def test_models_are_optional_and_order_is_kept():
     assert "k1" not in repr(models[0]), "密钥不能随日志打印出来"
     only_backup, _ = load(AI_FALLBACK_BASE_URL="http://nas.local:11434/v1", AI_FALLBACK_MODEL="m")
     assert len(only_backup) == 1 and only_backup[0].api_key == "", "可以只配一个；本机模型不需要密钥"
+
+
+def test_blank_lines_in_env_mean_the_defaults():
+    with patch.dict(os.environ, {"HOST": "", "PORT": "", "DATA_DIR": " "}, clear=True):
+        s = Settings()
+    assert (s.host, s.port) == ("0.0.0.0", 8000)
+    assert s.data_dir == Path("data").resolve(), "账本不能跑到 data 外面去，重建容器就没了"
 
 
 def test_old_env_names_still_work():
@@ -175,6 +183,11 @@ async def test_without_model_assistant_recognizes_everything():
         )
         assert done["inserted_count"] == 1 and await e.total() == 15
 
+        r = await e.req("POST", "/inbox", 202, json={"text": "停车 12.5"})
+        in_cents = {**bill(at(0, "09:00"), 0, note="停车"), "amount_yuan": None, "amount_cents": 1250}
+        await e.req("POST", f"/inbox/{r['job_id']}/complete", 200, headers=e.assistant, json={"items": [in_cents]})
+        assert await e.total() == 27.5, "金额用分写的也要记上"
+
 
 async def test_adding_a_model_later_picks_up_waiting_jobs():
     async with env() as e:
@@ -220,7 +233,7 @@ async def test_replacing_the_assistant_keeps_history_and_revokes_old_token():
 def test_local_and_lan_models_bypass_env_proxy():
     from app.ai import _use_env_proxy
 
-    for local in ("localhost", "127.0.0.1", "::1", "192.168.1.50", "10.0.0.8", "172.18.0.1", "host.docker.internal", "nas.local"):
+    for local in ("localhost", "127.0.0.1", "::1", "192.168.1.50", "10.0.0.8", "172.18.0.1", "host.docker.internal", "nas.local", "ollama"):
         assert not _use_env_proxy(local), local
     for public in ("generativelanguage.googleapis.com", "api.openai.com", "dashscope.aliyuncs.com"):
         assert _use_env_proxy(public), public

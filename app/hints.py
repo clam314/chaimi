@@ -231,7 +231,7 @@ def _day_range(first: date, last: date) -> str:
 
 def _money_range(cents: list[int]) -> str:
     low, high = round(min(cents) / 100), round(max(cents) / 100)
-    return f"¥{low}" if low == high else f"¥{low}–{high}"
+    return f"¥{low:,}" if low == high else f"¥{low:,}–{high:,}"
 
 
 # === 给网页和助理看的 ===

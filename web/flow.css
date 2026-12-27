@@ -1,0 +1,519 @@
+/* 运转全景：一块深色的舞台。线和光点画在画布上，文字和按钮都是网页元素，叠在上面 */
+
+.flow {
+  --night: #0C0A09;
+  --cream: #F8F1E7;
+  --cream-2: rgba(248, 241, 231, 0.66);
+  --cream-3: rgba(248, 241, 231, 0.44);
+  --edge: rgba(248, 241, 231, 0.12);
+  --glass: rgba(248, 241, 231, 0.07);
+  --ember: #FF9A52;
+  --k: 1; /* 画面放大几倍，见 flow-map.js */
+  --bar: 1; /* 全屏时上下两条放大几倍 */
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: clamp(600px, calc(100dvh - 162px), 940px); /* 162 是上面的顶栏、标题，加上底下留的一点空 */
+  margin-bottom: 16px;
+  border-radius: 24px;
+  overflow: hidden;
+  background: var(--night);
+  color: var(--cream);
+  isolation: isolate;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.flow button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.admin-page .flow :is(button, a):focus-visible { outline: 2px solid var(--ember); outline-offset: 3px; }
+.flow svg { width: 1.45em; height: 1.45em; display: block; }
+
+/* ================= 上面一条：时间和开关 ================= */
+.flow :is(.flow-bar, .flow-foot) { zoom: var(--bar); }
+.flow-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 14px 4px 20px;
+}
+.flow-name { display: none; font-size: 20px; font-weight: 720; letter-spacing: -0.02em; } /* 平时标题在外面，铺满屏幕时外面的看不见了才用它 */
+.flow.is-full .flow-name { display: block; }
+.flow-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--cream-2);
+}
+.flow-live::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34D399;
+  box-shadow: 0 0 10px #34D399;
+  animation: flowBreath 2.4s ease-in-out infinite;
+}
+.flow-live.is-off::before { background: #FAB219; box-shadow: none; animation: none; }
+@keyframes flowBreath { 50% { opacity: 0.35; } }
+.flow-range {
+  display: flex;
+  padding: 3px;
+  border-radius: 12px;
+  background: var(--glass);
+}
+.flow-range button {
+  padding: 5.5px 12px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--cream-2);
+  white-space: nowrap;
+}
+.flow-range button:hover { color: var(--cream); }
+.flow-range button[aria-pressed="true"] { background: rgba(248, 241, 231, 0.16); color: var(--cream); }
+.flow-tools { display: flex; gap: 4px; }
+.flow-tool {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 11px;
+  font-size: 12.5px !important;
+  color: var(--cream-2) !important;
+}
+.flow-tool:hover { background: var(--glass); color: var(--cream) !important; }
+
+/* ================= 舞台 ================= */
+.flow-scene { position: relative; flex: 1; min-height: 0; }
+.flow-scene canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* 数据还没回来时，每一站都还没有位置：先藏着，盖一块黑的，摆好了再揭开 */
+.flow:not(.is-ready) .flow-scene > :not(.flow-cover) { visibility: hidden; }
+.flow-cover {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  background: var(--night);
+  color: var(--cream-3);
+  font-size: 13.5px;
+  transition: opacity 0.35s, visibility 0.35s;
+}
+.flow-cover p { animation: flowWord 0.3s 0.4s both; }
+.flow.is-ready .flow-cover { opacity: 0; visibility: hidden; }
+
+/* 每一站：按钮本身没有大小，只是个定位点；图标落在光圈中间，文字在旁边 */
+.flow-spot { position: absolute; width: 0; height: 0; }
+.flow-icon {
+  position: absolute;
+  left: calc(var(--r) * -1);
+  top: calc(var(--r) * -1);
+  width: calc(var(--r) * 2);
+  height: calc(var(--r) * 2);
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  font-size: calc(var(--r) * 0.62);
+  color: rgba(255, 238, 217, 0.88);
+  transition: color 0.3s, transform 0.3s;
+}
+.flow-spot:hover .flow-icon { color: #FFFFFF; transform: scale(1.12); }
+.is-still .flow-icon { background: #15110E; box-shadow: 0 0 0 1.5px rgba(255, 238, 217, 0.4); }
+.admin-page .flow .flow-spot:focus-visible { outline: none; }
+.flow-spot:focus-visible .flow-icon { outline: 2px solid var(--ember); outline-offset: 5px; }
+.flow-text {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  gap: calc(2px * var(--k));
+  font-size: calc(12px * var(--k));
+  line-height: 1.35;
+  text-shadow: 0 0 6px var(--night), 0 0 12px var(--night), 0 0 2px var(--night);
+}
+.flow-text strong { font-size: calc(13.5px * var(--k)); font-weight: 680; letter-spacing: 0.01em; white-space: nowrap; }
+.flow-say { color: var(--cream-2); transition: color 0.25s; }
+.flow-spot.is-on .flow-say { color: #FFC896; }
+.flow-spot.is-closed { opacity: 0.5; }
+.is-source .flow-text { right: calc(var(--r) + 12px); top: 0; transform: translateY(-50%); text-align: right; width: calc(104px * var(--k)); }
+.is-step .flow-text, .is-side .flow-text {
+  top: calc(var(--r) + 13px);
+  left: 0;
+  width: var(--room);
+  transform: translateX(-50%);
+  text-align: center;
+  text-wrap: balance;
+  word-break: keep-all; /* 只在箭头和标点那里换行，店名不拆开；实在放不下才拆 */
+  overflow-wrap: anywhere;
+}
+.is-side .flow-text { width: calc(116px * var(--k)); }
+.flow-spot[data-spot="held"] .flow-icon { color: #FAB219; }
+.flow-spot[data-spot="held"].has-some .flow-icon svg { display: none; }
+.flow-spot:is([data-spot="backup"], [data-spot="hints"]) .flow-text {
+  top: 0;
+  left: calc(var(--r) + 10px);
+  width: max-content;
+  max-width: calc(150px * var(--k));
+  transform: translateY(-50%);
+  text-align: left;
+  gap: 0;
+}
+.flow-spot:is([data-spot="backup"], [data-spot="hints"]) strong { font-size: calc(12.5px * var(--k)); }
+.flow-spot.is-alert .flow-say { color: #FF9B8F; }
+.flow-cup .flow-text { top: 9px; left: 0; transform: translateX(-50%); align-items: center; gap: 0; font-size: calc(11px * var(--k)); color: var(--cream-3); white-space: nowrap; }
+.flow-cup b { font-size: calc(12.5px * var(--k)); font-weight: 650; }
+.flow-cup .flow-text::before { content: ""; width: 26px; height: 1px; margin-bottom: 5px; background: var(--edge); }
+.flow-cup.is-empty { opacity: 0.45; }
+.flow-stopped { display: none; }
+
+/* 账本中间的总数 */
+.flow-core {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  width: calc(var(--r) * 2);
+  height: calc(var(--r) * 2);
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  font-size: calc(12px * var(--k)) !important;
+  color: var(--cream-2) !important;
+  white-space: nowrap;
+}
+.flow-core strong {
+  font-size: calc(var(--r) * 0.345);
+  font-weight: 740;
+  letter-spacing: -0.035em;
+  line-height: 1.15;
+  color: var(--cream);
+  font-variant-numeric: normal;
+  text-shadow: 0 0 24px rgba(255, 138, 60, 0.55);
+}
+.flow-latest { min-height: 17px; font-weight: 650; color: #FFC08A; }
+.flow-latest.is-new { animation: flowLatest 1.8s ease-out both; }
+@keyframes flowLatest {
+  0% { opacity: 0; transform: translateY(9px); }
+  14% { opacity: 1; transform: none; }
+  70% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+/* 分类清单：宽屏贴在账本右边，每行接着一股线 */
+.flow-shelf {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  transform: translateY(-50%);
+  text-align: left;
+  font-size: calc(12px * var(--k)) !important;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.flow-shelf::before {
+  content: "";
+  position: absolute;
+  left: -13px;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  margin-top: -3.5px;
+  border-radius: 50%;
+  background: var(--glow);
+  box-shadow: 0 0 12px 1px var(--glow);
+}
+.flow-shelf strong { font-size: calc(13px * var(--k)); font-weight: 640; }
+.flow-shelf-num { color: var(--cream-2); }
+.flow-shelf:hover strong { color: #FFFFFF; }
+
+/* 正在识别的那张图：光扫过去，一行行认出来，再一行行撕下来 */
+.flow-slip { position: absolute; width: 0; height: 0; pointer-events: none; }
+.flow-stack {
+  position: absolute;
+  left: 0;
+  bottom: calc(14px * var(--k));
+  width: calc(150px * var(--k));
+  transform: translateX(-50%);
+  transform-origin: 50% 100%;
+  animation: flowSlip 0.5s cubic-bezier(0.22, 1.2, 0.36, 1) both;
+}
+/* 一次交了好几张：后面叠着的 */
+.flow-under {
+  position: absolute;
+  inset: 0 0 calc(8px * var(--k));
+  border-radius: calc(7px * var(--k));
+  background: #D3BDA2;
+  transform: rotate(4.5deg);
+  transform-origin: 50% 100%;
+}
+.flow-under + .flow-under { background: #C2A98B; transform: rotate(-5deg); }
+.flow-paper {
+  position: relative;
+  padding: calc(8px * var(--k)) calc(11px * var(--k)) calc(11px * var(--k));
+  overflow: hidden;
+  border-radius: calc(7px * var(--k)) calc(7px * var(--k)) 0 0;
+  background: linear-gradient(180deg, #FFF6EA, #EFDFCB);
+  color: #3B2A1C;
+  font-size: calc(11px * var(--k));
+  line-height: calc(17px * var(--k));
+  /* 下沿像撕下来的小票 */
+  --tooth: calc(6px * var(--k));
+  -webkit-mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% / var(--tooth) 100%;
+  mask: conic-gradient(from -45deg at bottom, #0000, #000 1deg 89deg, #0000 90deg) 50% / var(--tooth) 100%;
+}
+.flow-slip { filter: drop-shadow(0 0 22px rgba(255, 168, 96, 0.5)); transition: opacity 0.4s; }
+.flow-slip.is-leaving { opacity: 0; }
+.flow-paper p { margin: 0 0 3px; font-weight: 620; }
+.flow-lines { max-height: calc(85px * var(--k)); overflow: hidden; }
+.flow-paper ol { margin: 0; padding: 0; list-style: none; transition: transform 0.3s ease-out; }
+.flow-paper li { display: flex; gap: 8px; height: calc(17px * var(--k)); transition: opacity 0.3s; }
+.flow-paper li:empty::before { content: ""; width: 86%; margin: auto 0; height: 42%; border-radius: 3px; background: rgba(92, 62, 34, 0.2); }
+.flow-paper li:nth-child(even):empty::before { width: 64%; }
+.flow-paper li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-paper li b { font-weight: 650; }
+.flow-paper li :is(span, b) { transition: color 0.4s; }
+.flow-slip:not(.is-done) li:not(.is-read) :is(span, b) {
+  margin: auto 0;
+  line-height: calc(8px * var(--k));
+  color: transparent;
+  border-radius: 3px;
+  background: rgba(92, 62, 34, 0.2);
+}
+.flow-paper li.is-gone { opacity: 0.22; }
+.flow-beam {
+  position: absolute;
+  inset: 0 0 auto;
+  height: calc(26px * var(--k));
+  border-bottom: 1.5px solid #FF7A29;
+  background: linear-gradient(to bottom, rgba(255, 138, 60, 0), rgba(255, 138, 60, 0.42));
+  animation: flowBeam 1.9s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+.flow-slip.is-done .flow-beam { display: none; }
+@keyframes flowSlip { from { opacity: 0; transform: translate(-50%, 30px) scale(0.2); } }
+@keyframes flowBeam { from { transform: translateY(-100%); } to { transform: translateY(calc(112px * var(--k))); } }
+
+/* 跟着光点走的：写着是哪笔账的小旗子，和飞进收件箱的截图 */
+#flow-riders { position: absolute; inset: 0; pointer-events: none; }
+#flow-riders > * { position: absolute; left: 0; top: 0; will-change: transform; }
+.flow-sheet::before {
+  content: "";
+  position: absolute;
+  left: calc(-7px * var(--k));
+  top: calc(-10px * var(--k));
+  width: calc(14px * var(--k));
+  height: calc(20px * var(--k));
+  border-radius: calc(3px * var(--k));
+  background:
+    linear-gradient(#C9A988 0 0) 50% 22% / 62% 9% no-repeat,
+    linear-gradient(#C9A988 0 0) 50% 46% / 62% 9% no-repeat,
+    linear-gradient(#C9A988 0 0) 50% 70% / 62% 9% no-repeat,
+    #FFF4E6;
+  box-shadow: 0 0 16px rgba(255, 190, 128, 0.75);
+}
+.flow-sheet.is-words::before {
+  left: calc(-11px * var(--k));
+  top: calc(-7px * var(--k));
+  width: calc(22px * var(--k));
+  height: calc(14px * var(--k));
+  border-radius: calc(7px * var(--k)) calc(7px * var(--k)) calc(7px * var(--k)) 1px;
+}
+.flow-sheet.is-leaving { opacity: 0; transition: opacity 0.18s; }
+.flow-flag > span {
+  position: absolute;
+  bottom: var(--up);
+  left: 0;
+  transform: translateX(-50%);
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: rgba(38, 31, 26, 0.9);
+  box-shadow: 0 0 0 1px var(--tint, var(--edge));
+  font-size: calc(12px * var(--k));
+  white-space: nowrap;
+  transition: box-shadow 0.4s, color 0.3s;
+  animation: flowFlag 0.6s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.flow-flag b { font-weight: 650; color: #FFC896; }
+.flow-flag.is-sorted > span { box-shadow: 0 0 0 1px var(--tint), 0 0 16px -3px var(--tint); }
+.flow-flag::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 5px;
+  width: 1px;
+  height: calc(var(--up) - 5px);
+  background: linear-gradient(to top, rgba(255, 230, 200, 0), rgba(255, 230, 200, 0.5));
+}
+.flow-flag.is-leaving { opacity: 0; transition: opacity 0.28s; }
+.flow-flag.is-leaving:is(.is-dropped, .is-held) { transition: opacity 0.35s 0.5s; }
+.flow-flag.is-dropped > span, .flow-flag.is-dropped b { color: var(--cream-3); text-decoration: line-through; }
+.flow-flag.is-held > span { box-shadow: 0 0 0 1px #FAB219; }
+@keyframes flowFlag { from { opacity: 0.2; transform: translate(-50%, var(--rise)); } }
+
+.flow-tip {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transform: translate(-50%, calc(-100% - 12px));
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(38, 31, 26, 0.95);
+  box-shadow: 0 0 0 1px var(--edge), 0 12px 30px rgba(0, 0, 0, 0.45);
+  font-size: calc(12px * var(--k));
+  color: var(--cream-2);
+  white-space: nowrap;
+  pointer-events: none;
+}
+.flow-tip strong { font-size: calc(13.5px * var(--k)); color: var(--cream); }
+.flow-tip i { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; }
+
+/* ================= 下面一条：这会儿在发生什么，和最近几次记账 ================= */
+.flow-foot {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 10px 18px 16px 22px;
+}
+.flow-caption {
+  flex: 1 1 0;
+  min-width: 0;
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--cream-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.flow-caption span:last-child { color: var(--cream); animation: flowWord 0.4s ease-out; }
+.flow.is-now .flow-caption::before {
+  content: "刚刚";
+  margin-right: 9px;
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: var(--ember);
+  color: #2A1206;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.flow-caption span + span::before { content: "→"; margin: 0 9px; color: var(--cream-3); }
+@keyframes flowWord { from { opacity: 0; } }
+.flow-reel {
+  display: flex;
+  gap: 6px;
+  flex: 0 1 auto;
+  max-width: 44%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 26px), transparent);
+  mask-image: linear-gradient(to right, transparent, #000 14px, #000 calc(100% - 26px), transparent);
+  padding: 0 14px;
+}
+.flow-reel::-webkit-scrollbar { display: none; }
+.flow-chip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 210px;
+  padding: 7px 11px !important;
+  border-radius: 11px;
+  background: var(--glass) !important;
+  font-size: 12px !important;
+  color: var(--cream-2) !important;
+}
+.flow-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-chip time { flex-shrink: 0; font-size: 11px; color: var(--cream-3); }
+.flow-chip:hover { color: var(--cream) !important; }
+.flow-chip.is-on { background: rgba(255, 138, 60, 0.2) !important; color: #FFE1C7 !important; }
+.flow-chip.is-on time { color: rgba(255, 225, 199, 0.66); }
+
+/* ================= 铺满屏幕 ================= */
+.flow.is-full { position: fixed; inset: 0; z-index: 90; height: 100dvh; margin: 0; border-radius: 0; }
+html:has(.flow.is-full) { overflow: hidden; }
+.flow.is-full .flow-bar { padding: max(20px, env(safe-area-inset-top)) 28px 6px; }
+.flow.is-full .flow-foot { padding: 10px 28px max(22px, env(safe-area-inset-bottom)); }
+
+/* ================= 窄屏：从上往下流，分类清单排在账本下面 ================= */
+.flow.is-tall { height: auto; border-radius: 22px; }
+.is-tall .flow-scene { flex: none; height: clamp(590px, calc(100dvh - 196px), 760px); }
+.is-tall .flow-bar { flex-wrap: wrap; padding: 13px 14px 6px 18px; gap: 9px 10px; }
+.is-tall .flow-range { order: 3; flex: 1 0 100%; }
+.is-tall .flow-range button { flex: 1; }
+/* 不宽也不窄（电脑上的半屏窗口、平板横过来）：时间和开关排在一行 */
+.is-roomy .flow-bar { flex-wrap: nowrap; }
+.is-roomy .flow-range { order: 0; flex: none; }
+@media (max-width: 899px) { .flow-tool[data-do="flow-full"] { display: none; } } /* 铺满了也还是窄屏，没有意义 */
+.is-tall .is-source .flow-text {
+  top: calc(var(--r) + 6px);
+  right: auto;
+  left: 0;
+  width: 70px;
+  transform: translateX(-50%);
+  text-align: center;
+  gap: 0;
+  font-size: 11px;
+}
+.is-tall .flow-text strong { font-size: 12.5px; }
+.is-tall .is-source .flow-text strong { font-size: 11.5px; }
+.is-tall .is-step .flow-text {
+  top: 0;
+  left: auto;
+  right: calc(var(--r) + 12px);
+  transform: translateY(-50%);
+  text-align: right;
+  gap: 1px;
+}
+.is-tall .is-step .flow-say { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 折成两行会压到上下站 */
+.is-roomy .is-step .flow-text { flex-direction: row-reverse; align-items: baseline; gap: 10px; }
+.is-tall .flow-cup { display: none; }
+.is-tall .flow-stopped {
+  display: block;
+  position: absolute;
+  transform: translateX(-50%);
+  font-size: 11px !important;
+  color: var(--cream-3) !important;
+  white-space: nowrap;
+}
+.is-tall .flow-spot[data-spot="held"] .flow-text { top: calc(var(--r) + 5px); width: 60px; font-size: 11px; }
+.is-tall .flow-spot[data-spot="held"] strong { display: none; }
+.is-tall .flow-shelves {
+  order: 3;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 4px 12px;
+  padding: 6px 18px 4px 30px;
+}
+.is-tall .flow-shelf { position: relative; transform: none; padding: 6px 0 !important; }
+.is-tall .flow-foot { display: contents; }
+.is-tall .flow-caption { order: 2; flex: none; padding: 12px 18px 6px; white-space: normal; min-height: 4.2em; line-height: 1.45; }
+.is-tall .flow-reel { order: 4; max-width: none; padding: 10px 18px 16px; }
+
+/* ================= 数字明细 ================= */
+.flow-figures summary { display: flex; justify-content: space-between; font-size: 14px; font-weight: 650; }
+.flow-figures summary .banner-chevron { font-size: 12.5px; font-weight: 500; color: var(--ink-3); }
+.flow-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 36px; padding-top: 12px; }
+.flow-tables table { width: 100%; border-collapse: collapse; align-self: start; font-size: 13px; }
+.flow-tables caption { padding: 6px 0; text-align: left; font-size: 12.5px; font-weight: 650; color: var(--ink-2); }
+.flow-tables :is(th, td) { padding: 6px 0; border-top: 1px solid var(--line); text-align: right; font-weight: 400; }
+.flow-tables th { text-align: left; }
+
+/* 弹窗里“现在怎么样” */
+.flow-facts { margin: 0 0 14px; }
+.flow-facts > div { display: flex; justify-content: space-between; gap: 16px; padding: 7px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; }
+.flow-facts dt { color: var(--ink-2); }
+.flow-facts dd { margin: 0; font-weight: 620; text-align: right; overflow-wrap: anywhere; }
+
+@media (prefers-reduced-motion: reduce) {
+  .flow *, .flow *::before { animation: none !important; transition: none !important; }
+}

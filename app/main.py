@@ -7,11 +7,12 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -68,7 +69,7 @@ def _source_text(val: Any) -> str:
 def _period_param(raw: str, default: str = "") -> str:
     """校验 YYYY 或 YYYY-MM。"""
     period = raw.strip() or default
-    if period and not re.fullmatch(r"\d{4}(-(0[1-9]|1[0-2]))?", period):
+    if period and not re.fullmatch(r"[12]\d{3}(-(0[1-9]|1[0-2]))?", period):
         raise HTTPException(status_code=400, detail="月份格式应为 YYYY-MM 或 YYYY")
     return period
 
@@ -309,13 +310,14 @@ async def api_expenses_list(request: Request) -> JSONResponse:
 
     kw = qp.get("keyword", "").strip()
     if kw:
-        where.append("(e.merchant LIKE ? OR e.note LIKE ? OR e.raw_excerpt LIKE ? OR c.name LIKE ?)")
-        like_kw = f"%{kw}%"
-        params.extend([like_kw, like_kw, like_kw, like_kw])
+        # 不用 LIKE：搜“50%”时，百分号会被当成“随便什么都行”。各栏之间隔一个换行，免得两栏拼起来碰巧对上
+        columns = " || char(10) || ".join(["e.merchant", "e.note", "e.raw_excerpt", "c.name"])
+        where.append(f"instr(lower({columns}), lower(?)) > 0")
+        params.append(kw)
 
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
     order = "e.updated_at DESC, e.id DESC" if qp.get("sort") == "updated" else "e.occurred_at DESC, e.id DESC"
-    limit = min(500, max(1, as_int(qp.get("limit", "100"), "limit")))
+    limit = min(5000, max(1, as_int(qp.get("limit", "100"), "limit")))
     offset = max(0, as_int(qp.get("offset", "0"), "offset"))
 
     with db.session() as conn:
@@ -353,19 +355,24 @@ async def api_expense_update(request: Request) -> JSONResponse:
     eid = int(request.path_params["expense_id"])
     body = await json_body(request)
     new_status = body.get("status")
-    if new_status is not None and new_status not in {"active", "pending_confirm", "deleted"}:
+    if new_status is not None and new_status not in ("active", "pending_confirm", "deleted"):
         raise HTTPException(status_code=400, detail=f"不支持的 status: {new_status}")
 
     with db.session(actor) as conn:
         existing = get_expense(conn, eid)
+        if existing["status"] == "deleted" and new_status != "deleted":
+            if new_status is None:  # 一个人刚删掉，另一个人在没刷新的页面上改了它：不能悄悄又算回来
+                raise HTTPException(status_code=409, detail="这笔已经删掉了，要改的话先从回收站里恢复")
+            restore_expense(conn, eid)  # 因它删除才放行的那笔要重新挂起，只改 status 会两笔都算
+            existing = get_expense(conn, eid)
         updates = _collect_field_updates(conn, existing, body)
         if new_status in {"active", "pending_confirm"}:
             updates["status"] = new_status
-        final_status = updates.get("status", existing["status"])
-        if final_status == "pending_confirm" and existing["status"] != "pending_confirm":
+        was_held, final_status = existing["status"] == "pending_confirm", updates.get("status", existing["status"])
+        if final_status == "pending_confirm" and not was_held:
             updates.update(needs_review=1, review_kind=existing["review_kind"] or "transfer")
-        elif "needs_review" in body and final_status != "pending_confirm":
-            if body["needs_review"]:
+        elif final_status != "pending_confirm" and (was_held or "needs_review" in body):
+            if body.get("needs_review"):
                 updates.update(
                     needs_review=1,
                     review_kind=existing["review_kind"] or "category",
@@ -505,6 +512,10 @@ async def api_expense_resolve(request: Request) -> JSONResponse:
     )
 
 
+MAJOR_CENTS = 30000  # 统计页里单笔到了 300 元算大额
+FIXED_CATEGORY = "固定账单"
+
+
 def _prev_period(period: str) -> str:
     if len(period) == 4:
         return f"{int(period) - 1:04d}"
@@ -519,8 +530,56 @@ def _same_span_end(period: str, prev_period: str, now: datetime) -> str | None:
     """
     if not now.strftime("%Y-%m-%d").startswith(period):
         return None
-    # 31 日对应到上月可能不存在（如 2 月），按字符串比较即自然截止到月末
-    return prev_period + now.strftime("-%m-%d" if len(period) == 4 else "-%d")
+    year = int(prev_period[:4])
+    month = int(prev_period[5:] or now.month)
+    day = min(now.day, calendar.monthrange(year, month)[1])  # 上个月不一定有 31 日
+    return f"{year}-{month:02d}-{day:02d}"
+
+
+def _trend(conn: Any, period: str, today: date) -> tuple[list[dict[str, Any]], int, int]:
+    """
+    按月看是每天花了多少，按年看是每月。另外返回算平均要用的天数和格数：从这一期开头到今天（或期末）；
+    账本是半路才开始记的，从第一笔账那天算起，不让没记账的日子把平均摊薄。
+    """
+    by_day = len(period) == 7
+    year, month = int(period[:4]), int(period[5:] or 1)
+    size = calendar.monthrange(year, month)[1] if by_day else 12
+    start = date(year, month, 1)
+    end = date(year, month, size) if by_day else date(year, 12, 31)
+
+    first = conn.execute("SELECT MIN(occurred_at) FROM expenses WHERE status = 'active'").fetchone()[0]
+    since = max(start, date.fromisoformat(first[:10])) if first else start
+    until = min(end, today)
+    days = max(1, (until - since).days + 1)
+    buckets = days if by_day else max(1, until.month - since.month + 1)
+
+    width = 10 if by_day else 7
+    spent = {
+        r["bucket"]: r
+        for r in conn.execute(
+            """
+            SELECT substr(occurred_at, 1, ?) AS bucket, COUNT(*) AS cnt, SUM(amount_cents) AS cents
+            FROM expenses WHERE status = 'active' AND occurred_at LIKE ?
+            GROUP BY bucket
+            """,
+            (width, f"{period}%"),
+        )
+    }
+    series = []
+    for i in range(1, size + 1):
+        key = f"{period}-{i:02d}"
+        got = spent.get(key)
+        series.append(
+            {
+                "key": key,
+                "label": str(i) if by_day else f"{i}月",
+                "title": f"{month}月{i}日" if by_day else f"{i}月",
+                "count": got["cnt"] if got else 0,
+                "amount_yuan": yuan(got["cents"] if got else 0),
+                "is_future": key > today.isoformat()[:width],
+            }
+        )
+    return series, days, buckets
 
 
 async def api_stats_monthly(request: Request) -> JSONResponse:
@@ -656,93 +715,23 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
                 }
             )
 
-        major_threshold_cents = 30000
-        struct_row = conn.execute(
-            """
-            SELECT
-                COALESCE(SUM(CASE WHEN c.name = '固定账单' OR e.amount_cents >= ? THEN e.amount_cents ELSE 0 END), 0) AS major_cents,
-                COALESCE(SUM(CASE WHEN c.name = '固定账单' OR e.amount_cents >= ? THEN 1 ELSE 0 END), 0) AS major_cnt
-            FROM expenses e
-            JOIN categories c ON c.id = e.category_id
-            WHERE e.status = 'active' AND e.occurred_at LIKE ?
-            """,
-            (major_threshold_cents, major_threshold_cents, f"{period}%"),
+        # 大额：单笔到了这个数的，再加上固定账单（话费几十块也不算日常花销）。这个分类改过名、停用了就只看金额
+        fixed = conn.execute(
+            "SELECT id, name FROM categories WHERE name = ? AND is_active = 1", (FIXED_CATEGORY,)
         ).fetchone()
-        major_cents = struct_row["major_cents"]
-        major_cnt = struct_row["major_cnt"]
+        major_cents, major_cnt = conn.execute(
+            """
+            SELECT COALESCE(SUM(amount_cents), 0), COUNT(*) FROM expenses
+            WHERE status = 'active' AND occurred_at LIKE ? AND (amount_cents >= ? OR category_id = ?)
+            """,
+            (f"{period}%", MAJOR_CENTS, fixed["id"] if fixed else None),
+        ).fetchone()
         everyday_cents = total_cents - major_cents
         everyday_cnt = total_count - major_cnt
         everyday_pct = round(everyday_cents / total_cents * 100, 1) if total_cents else 0.0
         major_pct = round(100.0 - everyday_pct, 1) if total_cents else 0.0
 
-        series: list[dict[str, Any]] = []
-        if len(period) == 7:
-            yr, mo = int(period[:4]), int(period[5:7])
-            days_in_month = calendar.monthrange(yr, mo)[1]
-            cur_ym = now_dt.strftime("%Y-%m")
-            elapsed_days = now_dt.day if period == cur_ym else (days_in_month if period < cur_ym else 1)
-            day_map = {
-                int(r["b"]): (r["cnt"], r["cents"])
-                for r in conn.execute(
-                    """
-                    SELECT substr(occurred_at, 9, 2) AS b, COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS cents
-                    FROM expenses WHERE status = 'active' AND occurred_at LIKE ?
-                    GROUP BY b
-                    """,
-                    (f"{period}%",),
-                ).fetchall()
-                if r["b"] and r["b"].isdigit()
-            }
-            for d in range(1, days_in_month + 1):
-                cnt, cents = day_map.get(d, (0, 0))
-                series.append(
-                    {
-                        "key": f"{period}-{d:02d}",
-                        "label": str(d),
-                        "title": f"{mo}月{d}日",
-                        "count": cnt,
-                        "amount_yuan": yuan(cents),
-                        "is_future": (period == cur_ym and d > now_dt.day) or period > cur_ym,
-                    }
-                )
-            daily_avg_yuan = round(yuan(total_cents) / max(1, elapsed_days), 2)
-            bucket_avg_yuan = daily_avg_yuan
-        else:
-            yr = int(period)
-            cur_y = now_dt.strftime("%Y")
-            days_in_year = 366 if calendar.isleap(yr) else 365
-            elapsed_days = (
-                (now_dt.date() - datetime(yr, 1, 1).date()).days + 1
-                if period == cur_y
-                else (days_in_year if period < cur_y else 1)
-            )
-            elapsed_months = now_dt.month if period == cur_y else (12 if period < cur_y else 1)
-            mon_map = {
-                int(r["b"]): (r["cnt"], r["cents"])
-                for r in conn.execute(
-                    """
-                    SELECT substr(occurred_at, 6, 2) AS b, COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS cents
-                    FROM expenses WHERE status = 'active' AND occurred_at LIKE ?
-                    GROUP BY b
-                    """,
-                    (f"{period}%",),
-                ).fetchall()
-                if r["b"] and r["b"].isdigit()
-            }
-            for m in range(1, 13):
-                cnt, cents = mon_map.get(m, (0, 0))
-                series.append(
-                    {
-                        "key": f"{period}-{m:02d}",
-                        "label": f"{m}月",
-                        "title": f"{period}年{m}月",
-                        "count": cnt,
-                        "amount_yuan": yuan(cents),
-                        "is_future": (period == cur_y and m > now_dt.month) or period > cur_y,
-                    }
-                )
-            daily_avg_yuan = round(yuan(total_cents) / max(1, elapsed_days), 2)
-            bucket_avg_yuan = round(yuan(total_cents) / max(1, elapsed_months), 2)
+        series, days, buckets = _trend(conn, period, now_dt.date())
 
         user_rows = conn.execute(
             """
@@ -792,15 +781,17 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
             "review_queue_count": review_cnt,
             "series": series,
             "structure": {
-                "daily_avg_yuan": daily_avg_yuan,
-                "bucket_avg_yuan": bucket_avg_yuan,
+                "days": days,
+                "daily_avg_yuan": yuan(round(total_cents / days)),
+                "bucket_avg_yuan": yuan(round(total_cents / buckets)),
                 "everyday_yuan": yuan(everyday_cents),
                 "everyday_count": everyday_cnt,
                 "everyday_pct": everyday_pct,
                 "major_yuan": yuan(major_cents),
                 "major_count": major_cnt,
                 "major_pct": major_pct,
-                "major_threshold_yuan": 300,
+                "major_threshold_yuan": yuan(MAJOR_CENTS),
+                "fixed_category": fixed["name"] if fixed else "",
             },
             "by_category": by_category,
             "by_user": [
@@ -818,6 +809,16 @@ async def api_stats_monthly(request: Request) -> JSONResponse:
     )
 
 
+def _category_texts(body: dict[str, Any]) -> dict[str, str]:
+    """请求里的分类名称、图标、AI 归类说明，没传的不在里面。"""
+    texts = {col: str(body[col] or "").strip() for col in ("name", "icon", "ai_hint") if col in body}
+    if "name" in texts and not 1 <= len(texts["name"]) <= 20:
+        raise HTTPException(status_code=400, detail="分类名称要 1 到 20 个字")
+    if len(texts.get("icon", "")) > 16:  # 一家四口那样的一个 emoji，拆开算有七八个字
+        raise HTTPException(status_code=400, detail="图标用一个 emoji 就好")
+    return texts
+
+
 def _ensure_category_name_free(conn: Any, name: str, own_id: int | None = None) -> None:
     row = conn.execute("SELECT id, is_active FROM categories WHERE name = ?", (name,)).fetchone()
     if row and row["id"] != own_id:
@@ -829,12 +830,10 @@ async def api_categories_create(request: Request) -> JSONResponse:
     actor = require_actor(request)
     db: Database = request.app.state.db
     body = await json_body(request)
-    name = str(body.get("name") or "").strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="分类名称不能为空")
-    icon = str(body.get("icon") or "📌").strip()
+    texts = _category_texts({"name": "", **body})
+    name = texts["name"]
+    icon = texts.get("icon") or "📌"
     quick_tags = body.get("quick_tags") if isinstance(body.get("quick_tags"), list) else []
-    ai_hint = str(body.get("ai_hint") or "").strip()
     sort_order = as_int(body.get("sort_order", 100), "sort_order")
 
     with db.session(actor) as conn:
@@ -844,7 +843,7 @@ async def api_categories_create(request: Request) -> JSONResponse:
             INSERT INTO categories (name, icon, sort_order, is_active, quick_tags, ai_hint)
             VALUES (?, ?, ?, 1, ?, ?)
             """,
-            (name, icon, sort_order, json.dumps(quick_tags, ensure_ascii=False), ai_hint),
+            (name, icon, sort_order, json.dumps(quick_tags, ensure_ascii=False), texts.get("ai_hint", "")),
         )
         cid = cur.lastrowid
         activity.log(conn, "ledger", f"新增分类「{name}」")
@@ -857,14 +856,9 @@ async def api_categories_update(request: Request) -> JSONResponse:
     cid = int(request.path_params["category_id"])
     body = await json_body(request)
 
-    fields: list[str] = []
-    params: list[Any] = []
-    for col in ("name", "icon", "ai_hint"):
-        if col in body:
-            fields.append(f"{col} = ?")
-            params.append(str(body[col]).strip())
-    if "name" in body and not str(body["name"] or "").strip():
-        raise HTTPException(status_code=400, detail="分类名称不能为空")
+    texts = _category_texts(body)
+    fields = [f"{col} = ?" for col in texts]
+    params: list[Any] = list(texts.values())
     if "sort_order" in body:
         fields.append("sort_order = ?")
         params.append(as_int(body["sort_order"], "sort_order"))
@@ -883,8 +877,8 @@ async def api_categories_update(request: Request) -> JSONResponse:
         old = conn.execute("SELECT * FROM categories WHERE id = ?", (cid,)).fetchone()
         if not old:
             raise HTTPException(status_code=404, detail="分类不存在")
-        if "name" in body:
-            _ensure_category_name_free(conn, str(body["name"]).strip(), cid)
+        if "name" in texts:
+            _ensure_category_name_free(conn, texts["name"], cid)
         if "is_active" in body and not body["is_active"]:
             others = conn.execute(
                 "SELECT COUNT(*) FROM categories WHERE is_active = 1 AND id != ?", (cid,)
@@ -1143,6 +1137,12 @@ async def ledger_error_handler(request: Request, exc: LedgerError) -> JSONRespon
     return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
 
 
+async def unstorable_handler(request: Request, exc: OverflowError | UnicodeEncodeError) -> JSONResponse:
+    """编号大到存不下、文字里夹着半个 emoji：都是传来的内容不对，不算服务器出错。"""
+    why = "数字太大了" if isinstance(exc, OverflowError) else "文字里有坏掉的字符"
+    return JSONResponse({"error": f"{why}，请检查传的内容"}, status_code=400)
+
+
 async def backup_error_handler(request: Request, exc: BackupError) -> JSONResponse:
     return JSONResponse({"error": str(exc)}, status_code=exc.status_code)
 
@@ -1164,6 +1164,31 @@ class WebFiles(StaticFiles):
         resp = super().file_response(*args, **kwargs)
         resp.headers["Cache-Control"] = "no-cache"
         return resp
+
+
+class SafetyHeaders:
+    """
+    第二道保险：万一哪里漏了转义，混进页面的脚本也执行不了，只有自家的脚本文件能跑。
+    样式有不少直接写在标签上，所以放行；data: 和 blob: 是样式里的小图标和压缩截图要用的。
+    """
+
+    HEADERS = {
+        "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "same-origin",
+    }
+
+    def __init__(self, app: Any):
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        async def send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).update(self.HEADERS)
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers if scope["type"] == "http" else send)
 
 
 def create_app(settings: Settings | None = None) -> Starlette:
@@ -1229,6 +1254,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
         routes=routes,
         lifespan=lifespan,
         middleware=[
+            Middleware(SafetyHeaders),
             Middleware(
                 CORSMiddleware,
                 allow_origins=["*"],
@@ -1240,6 +1266,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
             HTTPException: http_exception_handler,
             LedgerError: ledger_error_handler,
             BackupError: backup_error_handler,
+            OverflowError: unstorable_handler,
+            UnicodeEncodeError: unstorable_handler,
             ClientDisconnect: disconnect_handler,
         },
     )

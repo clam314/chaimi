@@ -13,9 +13,9 @@ from app.activity import SideChange, log
 from app.api_common import as_int, json_body, require_actor, resolve_category_id, resolve_user_id
 from app.db import CST, now_cst_str
 from app.hints import all_hints
-from app.ledger import delete_expense
+from app.ledger import delete_expense, money
 
-MAX_BATCH = 500
+MAX_BATCH = 5000
 
 
 # === 漏记提示 ===
@@ -90,8 +90,10 @@ async def api_expenses_batch(request: Request) -> JSONResponse:
     actor = require_actor(request)
     body = await json_body(request)
     ids = body.get("ids")
-    if not isinstance(ids, list) or not 0 < len(ids) <= MAX_BATCH:
-        raise HTTPException(status_code=400, detail=f"ids 要有 1 到 {MAX_BATCH} 个")
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(status_code=400, detail="ids 要是账单编号的数组，至少一个")
+    if len(ids) > MAX_BATCH:
+        raise HTTPException(status_code=400, detail=f"一次最多整理 {MAX_BATCH} 笔，请分几次来")
     ids = list(dict.fromkeys(as_int(i, "ids") for i in ids))
     with request.app.state.db.session(actor) as conn:
         marks = ", ".join("?" * len(ids))
@@ -100,7 +102,7 @@ async def api_expenses_batch(request: Request) -> JSONResponse:
             for b in bills:
                 delete_expense(conn, b["id"])
             cents = sum(b["amount_cents"] for b in bills if b["status"] == "active")
-            said = f"删除了 {len(bills)} 笔，共 ¥{cents / 100:.2f}"
+            said = f"删除了 {len(bills)} 笔，共 {money(cents)}"
         else:
             category_id = resolve_category_id(conn, body.get("category_id"), body.get("category_name"))
             name = conn.execute("SELECT name FROM categories WHERE id = ?", (category_id,)).fetchone()["name"]

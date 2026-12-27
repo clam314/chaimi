@@ -825,6 +825,8 @@ button, input, select, textarea {
   border: 1px solid transparent;
   text-align: left;
 }
+.banner-card > .btn-row { flex-shrink: 0; }
+@media (max-width: 439px) { .banner-card > .btn-row { flex-direction: column; } }
 .banner-left {
   display: flex;
   align-items: center;
@@ -1426,6 +1428,7 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+@media (max-width: 439px) { .hero-metric-sub > span { display: none; } } /* 手机上放不下笔数 */
 
 .spectrum-bar {
   display: flex;
@@ -1599,8 +1602,17 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
 .trend-bar-hit.is-selected .trend-bar-rect {
   fill: var(--obsidian);
 }
-.trend-bar-hit.is-peak:not(.is-selected) .trend-bar-rect {
+.trend-bar-hit.is-peak .trend-bar-rect {
   fill: #E07A38;
+}
+.trend-bar-hit.is-peak.is-selected .trend-bar-rect {
+  fill: #C2571A;
+}
+.trend-cut {
+  fill: none;
+  stroke: var(--surface);
+  stroke-width: 3;
+  pointer-events: none;
 }
 .trend-bar-rect.is-zero-tick {
   fill: #E8E8E5;
@@ -1862,6 +1874,7 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
 }
 .top-rank-row:active { background: var(--surface-2); }
 .top-rank-row:last-child { border-bottom: none; padding-bottom: 4px; }
+.top-rank-row .hint-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rank-num {
   width: 22px;
   height: 22px;

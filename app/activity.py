@@ -11,7 +11,7 @@ import sqlite3
 from typing import Any
 
 from app.db import EXPENSE_SNAPSHOT, EXPENSE_TRACKED, now_cst_str
-from app.ledger import LedgerError, delete_expense, forget_expense
+from app.ledger import LedgerError, delete_expense, forget_expense, money
 
 MAX_LINES = 6
 
@@ -76,11 +76,11 @@ class Wording:
         self.categories = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM categories")}
 
     def bill(self, b: dict[str, Any]) -> str:
-        return f"{b['note'] or b['merchant'] or self.categories.get(b['category_id'], '账单')} ¥{b['amount_cents'] / 100:.2f}"
+        return f"{b['note'] or b['merchant'] or self.categories.get(b['category_id'], '账单')} {money(b['amount_cents'])}"
 
     def value(self, field: str, val: Any) -> str:
         if field in ("amount_cents", "refunded_cents"):
-            return f"¥{val / 100:.2f}"
+            return money(val)
         if field == "occurred_at":
             return val[:16]
         if field in ("category_id", "user_id"):
@@ -117,7 +117,7 @@ def _render(rows: list[sqlite3.Row], words: Wording, max_lines: int = MAX_LINES)
     if not title and len(changes) == 1:
         title, lines = f"{words.action(*changes[0])} {words.bill(changes[0][1])}", words.details(*changes[0])
     elif not title and all(before is None for before, _ in changes):
-        title = f"记了 {len(changes)} 笔，共 ¥{sum(after['amount_cents'] for _, after in changes) / 100:.2f}"
+        title = f"记了 {len(changes)} 笔，共 {money(sum(after['amount_cents'] for _, after in changes))}"
     elif not title:
         title = f"改动了 {len(changes)} 笔"
     head = rows[0]
