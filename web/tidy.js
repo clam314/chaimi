@@ -1,4 +1,4 @@
-// 流水页的批量整理：多选改分类或删除、回收站、合并分类。
+// 流水页的批量整理：多选改分类或删除、回收站。
 
 import { $, api, closeModal, escapeHtml, guarded, openModal, showToast, state } from "./core.js";
 import { getCategoryVisual } from "./icons.js";
@@ -114,7 +114,7 @@ export async function openTrash() {
   const render = (total) => {
     const html = `
       <h3>回收站</h3>
-      <p class="sheet-text">删除、合并掉和已全额退款的账单都在这里，不计入总支出，也不会自动清空。</p>
+      <p class="sheet-text">删除、合并掉和已全额退款的账单都在这里，不计入总支出，也不会自动清空。不想留的，管理员可以在后台的「备份与恢复」里清掉。</p>
       ${
         bills
           .map((e) => {

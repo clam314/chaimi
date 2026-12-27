@@ -420,7 +420,7 @@ function openRuleForm(rule) {
         </div>
         <div class="field-group">
           <label for="arule-max">最高金额（元，选填）</label>
-          <input id="arule-max" type="number" min="0" step="0.01" value="${maxVal}" placeholder="如填 70 表示 ≤¥70 命中" />
+          <input id="arule-max" type="number" min="0.01" step="0.01" value="${maxVal}" placeholder="如填 70 表示 ≤¥70 命中" />
         </div>
       </div>
       <div class="btn-row">
@@ -613,8 +613,10 @@ export const RULES_ACTIONS = {
     if (box) box.innerHTML = renderRulesTableInner();
   },
   "rules-cat-filter"(_, select) {
+    // 只换表格里的内容，不重画整栏：上面的参数可能改了还没保存
     state.rulesCatFilter = Number(select.value) || 0;
-    rerenderAdmin();
+    select.classList.toggle("is-active-filter", state.rulesCatFilter > 0);
+    $("arules-table-box").innerHTML = renderRulesTableInner();
   },
   "rules-edit-rule"(idStr) {
     const id = Number(idStr);

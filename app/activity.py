@@ -61,6 +61,11 @@ def _bill(snapshot: str) -> dict[str, Any]:
     return {"refunded_cents": 0, **json.loads(snapshot)}  # 旧版留下的记录里没有退款这一项
 
 
+def _was_there(before: dict[str, Any] | None) -> bool:
+    """改动之前是一笔没删掉的账。恢复这次改动就要让它回来，从回收站里清掉之后就做不到了。"""
+    return before is not None and before["status"] != "deleted"
+
+
 def _side_changes(rows: list[sqlite3.Row]) -> list[SideChange]:
     return [change for r in rows if r["topic"] != "expense" and r["before_json"] for change in json.loads(r["before_json"])]
 
@@ -74,6 +79,7 @@ class Wording:
     def __init__(self, conn: sqlite3.Connection):
         self.users = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM users")}
         self.categories = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM categories")}
+        self.purged = {r["id"] for r in conn.execute("SELECT id FROM expenses WHERE purged_at != ''")}
 
     def bill(self, b: dict[str, Any]) -> str:
         return f"{b['note'] or b['merchant'] or self.categories.get(b['category_id'], '账单')} {money(b['amount_cents'])}"
@@ -108,7 +114,9 @@ class Wording:
 
 
 def _render(rows: list[sqlite3.Row], words: Wording, max_lines: int = MAX_LINES) -> dict[str, Any]:
-    changes = list(_bill_changes(rows).values())
+    bills = _bill_changes(rows)
+    changes = list(bills.values())
+    gone = any(eid in words.purged and _was_there(before) for eid, (before, _) in bills.items())
     title = "；".join(r["detail"] for r in rows if r["detail"])
     lines = []
     for before, after in changes:
@@ -130,7 +138,7 @@ def _render(rows: list[sqlite3.Row], words: Wording, max_lines: int = MAX_LINES)
         "lines": lines[:max_lines],
         "more_lines": max(0, len(lines) - max_lines),
         "undone": head["undone_at"] != "",
-        "can_undo": bool(changes or _side_changes(rows)) and not head["undone_at"],
+        "can_undo": bool(changes or _side_changes(rows)) and not head["undone_at"] and not gone,
     }
 
 
@@ -198,9 +206,11 @@ def undo(conn: sqlite3.Connection, batch: int) -> None:
         now = conn.execute("SELECT * FROM expenses WHERE id = ?", (eid,)).fetchone()
         if not now or any(now[f] != after[f] for f in EXPENSE_TRACKED):
             raise LedgerError(f"「{words.bill(after)}」后来又被改过，不能直接恢复，请在流水里手动修改", 409)
+        if now["purged_at"] and _was_there(before):
+            raise LedgerError(f"「{words.bill(after)}」已经从回收站里清掉了，不能再恢复", 409)
         twin = before["duplicate_of_id"] if before else None
         if twin and not conn.execute("SELECT 1 FROM expenses WHERE id = ?", (twin,)).fetchone():
-            raise LedgerError(f"和「{words.bill(after)}」重复的那笔已经随导入撤销，不能直接恢复", 409)
+            raise LedgerError(f"和「{words.bill(after)}」重复的那笔已经不在了，不能直接恢复", 409)
         if now["source"] == "csv_import":
             imported.add(eid)
 

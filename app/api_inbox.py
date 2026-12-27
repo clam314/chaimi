@@ -301,17 +301,17 @@ def _row_action(row: sqlite3.Row, item: ParsedBillItem, bill: sqlite3.Row | None
     """
     这一行还能怎么处理，网页照这个显示按钮，没有就是空的。
 
-    record：当时跳过的，还是记上；correct：按重新识别的结果改；refund：指明退的是哪一笔；restore：恢复被删掉的那笔
+    record：当时跳过的，或者记过又彻底清掉的，还是记上；correct：按重新识别的结果改；refund：指明退的是哪一笔；restore：恢复被删掉的那笔
     """
     outcome = row["outcome"]
     if outcome == "refund_unmatched":
         return "refund"
     if bill is None:
-        return "record" if outcome in ("overlap", "income", "repayment", "family", "refunded") else ""
+        return "" if outcome in ("refund_matched", "refund_seen") else "record"
     if outcome.startswith("refund"):
         return ""
     if bill["status"] == "deleted":
-        return "restore"
+        return "record" if bill["purged_at"] else "restore"  # 回收站里已经清掉的恢复不了，只能重新记
     if outcome == "differs" and _what_and_when(item) != (paid_cents(bill), bill["occurred_at"][:10]):
         return "correct"
     return "record" if outcome == "overlap" else ""
@@ -545,7 +545,7 @@ async def api_inbox_recheck(request: Request) -> JSONResponse:
 async def api_inbox_row_resolve(request: Request) -> JSONResponse:
     """
     处理识别记录里的一行，能做哪一种以这一行的 action 为准：
-      - "record": 当时跳过了，其实该记，按识别出的样子记一笔
+      - "record": 当时跳过了，其实该记，按识别出的样子记一笔；记过又从回收站里清掉的，也这样重新记
       - "correct": 把账单改成重新识别出的金额和日期
       - "refund": 指明这笔退款退的是哪一笔（expense_id），从那笔里扣掉；整笔退掉的直接移除
     返回的 batch 可以用 POST /activity/{batch}/undo 撤销。
@@ -568,7 +568,7 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
             files = json.loads(job["files_json"] or "[]")
             image = files[row["file_index"]]["rel_path"] if row["file_index"] is not None else ""
             bill_id, outcome = insert_expense(conn, job, image, item, category_id, note), "recorded"
-            what = "把识别时跳过的一行记上了"
+            what = "把识别时跳过的一行记上了" if bill is None or not bill["purged_at"] else "把清掉的一行重新记上了"
         elif action == "correct":
             correct_expense(conn, bill["id"], item)
             conn.execute(

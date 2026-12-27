@@ -91,10 +91,18 @@ export async function signOut() {
 export function adminProblems(backup, ai) {
   const found = ai.problems.map((p) => ({ section: "ai", text: `AI 配置有问题：${p}` }));
   if (backup.error) found.unshift({ section: "backup", text: `上次备份失败：${backup.error}` });
-  else if (backup.last_at && elapsed(backup.last_at) > 2 * DAY_MS)
+  else if (backup.last_at && isBackupLate(backup))
     found.unshift({ section: "backup", text: `${when(backup.last_at)} 之后没有再备份成` });
   return found;
 }
+
+/** 过了该备份的日子一整天还没有新的，才算没备份成。自己关掉了自动备份的不提醒 */
+const isBackupLate = ({ last_at: lastAt, schedule }) =>
+  schedule?.enabled && elapsed(lastAt) > (schedule.interval_days + 1) * DAY_MS;
+
+/** 自动备份的安排，写成一句话 */
+export const describeSchedule = ({ enabled, interval_days: days, hour }) =>
+  enabled ? `${days === 1 ? "每天" : `每 ${days} 天`} ${String(hour).padStart(2, "0")}:00 后自动备份` : "自动备份已关闭";
 
 /** 现在由谁识别截图和一句话 */
 export function describeAi({ recognizer, models, assistant }) {

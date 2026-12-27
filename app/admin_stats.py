@@ -40,14 +40,16 @@ def resolve_window_months(
     today_ym: str,
     last_active_ym: str | None,
 ) -> tuple[str, list[str]]:
-    """把 6m / 12m / YYYY 解析成连续的 YYYY-MM 列表（从早到晚）。"""
+    """
+    把 6m / 12m / YYYY 解析成连续的 YYYY-MM 列表（从早到晚）。
+
+    last_active_ym：到这个月为止最后一个记过账的月份。停记两个月以上的账本，往回看到它为止，免得整张表都是空的。
+    """
     raw = (window or "12m").strip().lower()
     if raw in ("6m", "12m"):
         count = 6 if raw == "6m" else 12
-        anchor = today_ym
-        if last_active_ym:
-            if last_active_ym > today_ym or _ym_diff(last_active_ym, today_ym) > 2:
-                anchor = last_active_ym
+        idle = bool(last_active_ym) and _ym_diff(last_active_ym, today_ym) > 2
+        anchor = last_active_ym if idle else today_ym
         months = [_shift_ym(anchor, i - (count - 1)) for i in range(count)]
         return raw, months
     if re.fullmatch(r"[12]\d{3}", raw):
@@ -70,16 +72,16 @@ def build_admin_stats(
         if not member:
             raise HTTPException(status_code=400, detail="找不到指定的成员")
 
-    span_row = conn.execute(
-        """
-        SELECT MIN(substr(occurred_at, 1, 7)) AS first_ym,
-               MAX(substr(occurred_at, 1, 7)) AS last_ym
-        FROM expenses
-        WHERE status = 'active'
-        """
-    ).fetchone()
-    first_ym_all: str | None = span_row["first_ym"] if span_row else None
-    last_ym_all: str | None = span_row["last_ym"] if span_row else None
+    # 看多长一段按全家的账本来定，切换成员时各列不会跟着变；日期填到将来的账不能把整张表推到后面去
+    last_ym_all: str | None = conn.execute(
+        "SELECT MAX(substr(occurred_at, 1, 7)) FROM expenses WHERE status = 'active' AND substr(occurred_at, 1, 7) <= ?",
+        (today_ym,),
+    ).fetchone()[0]
+    # 算平均从谁的第一笔账开始：只看某个成员时，TA 加入之前的月份不能算进来
+    first_ym: str | None = conn.execute(
+        "SELECT MIN(substr(occurred_at, 1, 7)) FROM expenses WHERE status = 'active' AND ? IN (0, user_id)",
+        (user_id,),
+    ).fetchone()[0]
 
     avail_years = [
         r["y"]
@@ -105,12 +107,8 @@ def build_admin_stats(
     elapsed_months = [
         ym
         for ym in months
-        if ym <= today_ym and (not first_ym_all or ym >= first_ym_all)
+        if ym <= today_ym and (not first_ym or ym >= first_ym)
     ]
-    if not elapsed_months and last_ym_all:
-        # 查看历史归档年份或特殊区间时，按区间内有实际账本生命周期的月份算
-        elapsed_months = [ym for ym in months if not first_ym_all or ym >= first_ym_all]
-    denom_months = max(1, len(elapsed_months))
 
     fixed_row = conn.execute(
         "SELECT id, name FROM categories WHERE name = ? AND is_active = 1",
@@ -190,6 +188,9 @@ def build_admin_stats(
         prev_c, prev_n = cat_totals.get(cid, (0, 0))
         cat_totals[cid] = (prev_c + cents, prev_n + cnt)
 
+    # 整段都还没到来（只看明年）时，有几个月记了账就按几个月算
+    denom_months = len(elapsed_months) or sum(mt["count"] > 0 for mt in month_totals.values()) or 1
+
     grand_cents = sum(mt["total_cents"] for mt in month_totals.values())
     grand_count = sum(mt["count"] for mt in month_totals.values())
     fixed_total_cents = sum(mt["fixed_cents"] for mt in month_totals.values())
@@ -254,7 +255,7 @@ def build_admin_stats(
         c_peak_ym = ""
         by_month: list[dict[str, Any]] = []
 
-        for idx, ym in enumerate(months):
+        for ym in months:
             m_cents, m_cnt = cell_map.get((ym, cid), (0, 0))
             if m_cents > c_max_cents:
                 c_max_cents = m_cents
@@ -267,13 +268,6 @@ def build_admin_stats(
                 elif m_cents >= c_avg_cents * 1.30 and (m_cents - c_avg_cents) >= 5000:
                     heat = 1
 
-            prev_cents = cell_map.get((months[idx - 1], cid), (0, 0))[0] if idx > 0 else 0
-            mom_pct = (
-                round((m_cents - prev_cents) / prev_cents * 100, 1)
-                if idx > 0 and prev_cents > 0
-                else None
-            )
-
             by_month.append(
                 {
                     "ym": ym,
@@ -281,7 +275,6 @@ def build_admin_stats(
                     "count": m_cnt,
                     "ratio_to_avg": ratio,
                     "heat": heat,
-                    "mom_pct": mom_pct,
                 }
             )
 

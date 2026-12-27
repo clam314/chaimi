@@ -83,7 +83,7 @@ curl -H "Authorization: Bearer $ASSISTANT_API_TOKEN" "$BASE_URL/review-queue?rec
 ```
 - `items`: 系统已标记需核对的记录：
   - `status == "active"` 且 `needs_review == true`：**已先计入总支出**，但缺商品名或陌生收款方（如微信列表仅显示 `拼多多`、陌生个人码）。
-  - `status == "pending_confirm"`：**暂挂起未计入总支出**（包括疑似与手记撞车的重提记录，字段 `duplicate_target` 会附带原记录详情；或 `>= 200` 元的未知私人转账、检测到同额退款的原消费）。
+  - `status == "pending_confirm"`：**暂挂起未计入总支出**（包括疑似与手记撞车的重提记录，字段 `duplicate_target` 会附带原记录详情；或满 200 元（默认值，管理员可调）的未知私人转账、检测到同额退款的原消费）。
   - 用 `review_kind` 区分该怎么问：`category` 分类拿不准；`duplicate` 疑似重复；`transfer` 大额个人转账；`refund` 疑似整笔退了；`partial_refund` 退了一部分，已经从这笔里扣掉；`released` 原重复对象已删、已改为计入。`review_reason` 是写给人看的原因，可以直接引用。
 - `recent_active_expenses`: 近 2 天发生或近 2 天录入（含补传的旧账单）的全部已入账记录，供助理检查是否存在跨时段拼图（例如上午有黑盒 `拼多多 89.3`，下午有口头记录 `插排 89`）或明显归类偏差（如几十元的物业公司实为停车费，可直接调 `PATCH /expenses/{id}` 纠偏并设 `save_merchant_rule: true`）。
 

@@ -787,7 +787,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   font-variant-numeric: tabular-nums;
 }
 .astats-matrix th, .astats-matrix td {
-  padding: 8px 5px;
+  padding: 8px 3px; /* 13 寸屏上 12 个月加合计正好放得下，不用横着滚 */
   border-bottom: 1px solid var(--line);
   vertical-align: middle;
 }
@@ -805,7 +805,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   z-index: 2;
   background: var(--surface);
   text-align: left;
-  min-width: 184px;
+  min-width: 176px;
   padding-left: 4px;
   padding-right: 10px;
   border-right: 1px solid rgba(24, 24, 27, 0.06);
@@ -819,7 +819,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
 }
 .astats-matrix .share-col {
   text-align: right;
-  min-width: 78px;
+  min-width: 66px;
   padding-right: 4px;
 }
 .astats-matrix .summary-col {
@@ -846,7 +846,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   background: transparent;
   color: inherit;
   font: inherit;
-  padding: 2px 6px;
+  padding: 2px 4px;
   border-radius: 6px;
   cursor: pointer;
 }
@@ -931,8 +931,8 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   align-items: flex-end;
   justify-content: center;
   width: 100%;
-  min-width: 58px;
-  padding: 5px 6px;
+  min-width: 52px;
+  padding: 5px 4px;
   border: none;
   border-radius: 9px;
   background: transparent;
@@ -1005,7 +1005,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   color: var(--ink-2);
 }
 .astats-share-bar {
-  width: 58px;
+  width: 52px;
   height: 5px;
   border-radius: 99px;
   background: var(--surface-3);

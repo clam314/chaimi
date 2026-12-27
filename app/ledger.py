@@ -69,6 +69,25 @@ def yuan_to_cents(val: Any) -> int:
     return _within_limit(cents)
 
 
+def rule_limits(body: dict[str, Any], old: Any = None) -> tuple[int | None, int | None]:
+    """商户规则的金额条件 (最低, 最高)，None 是不限。body 里没提的沿用 old；空着是不限，最低填 0 也是不限。"""
+
+    def given(name: str) -> int | None:
+        if f"{name}_amount_yuan" not in body:
+            return old[f"{name}_amount_cents"] if old else None
+        raw = body[f"{name}_amount_yuan"]
+        if raw is None or str(raw).strip() == "":
+            return None
+        if name == "min" and str(raw).strip().strip("0") in ("", "."):
+            return None
+        return yuan_to_cents(raw)
+
+    low, high = given("min"), given("max")
+    if low is not None and high is not None and low > high:
+        raise LedgerError("最小金额不能大于最大金额")
+    return low, high
+
+
 def amount_from_body(body: dict[str, Any], name: str = "amount") -> int:
     """接口里的金额统一入口：amount_cents（整数分）或 amount_yuan（元）。"""
     if body.get(f"{name}_cents") is not None:
@@ -421,6 +440,21 @@ def forget_expense(conn: sqlite3.Connection, expense_id: int) -> None:
     conn.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
 
 
+def purge_trash(conn: sqlite3.Connection, before: str = "") -> int:
+    """
+    把回收站里的账单清掉，返回清了几笔。before：只清这个时间之前删的，留空就是全部。
+
+    清掉的只是不再显示、不能恢复，行本身留着：删了它，重传有重叠的截图、再导入同一个 CSV 时，这些账又会冒出来。
+    """
+    return conn.execute(
+        """
+        UPDATE expenses SET purged_at = ?, image_path = ''
+        WHERE status = 'deleted' AND purged_at = '' AND (? = '' OR updated_at < ?)
+        """,
+        (now_cst_str(), before, before),
+    ).rowcount
+
+
 def _release_duplicates(conn: sqlite3.Connection, expense_id: int) -> None:
     """因“疑似与本条重复”而挂起的账单失去了参照，必须放行计入，否则这笔支出会两头落空。"""
     conn.execute(
@@ -438,6 +472,8 @@ def restore_expense(conn: sqlite3.Connection, expense_id: int) -> None:
     exp = get_expense(conn, expense_id)
     if exp["status"] != "deleted":
         return
+    if exp["purged_at"]:
+        raise LedgerError("这笔已经从回收站里清掉了，不能再恢复，需要的话请重新记一笔", 409)
     now = now_cst_str()
     # 恢复到删除前的状态：挂起待确认的记录撤销删除后仍应挂起，不能借此混入总额
     conn.execute(

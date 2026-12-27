@@ -27,6 +27,7 @@ import {
   activityRows,
   adminProblems,
   describeAi,
+  describeSchedule,
   deviceRows,
   deviceSeen,
   elapsed,
@@ -166,10 +167,16 @@ function render() {
   const html = SECTIONS[section]();
   if (html === shown) return section === "flow" && showFlow(); // 没变化就不重画，免得打断正在操作的下拉框
   closeFlow();
-  const controls = () => [...$("admin-main").querySelectorAll("[data-change]")];
+  const main = $("admin-main");
+  const controls = () => [...main.querySelectorAll("[data-change]")];
   const at = controls().indexOf(document.activeElement);
-  $("admin-main").innerHTML = shown = html;
-  controls()[at]?.focus({ preventScroll: true }); // 用键盘的人可以接着往下选
+  const { do: action, id } = (main.contains(document.activeElement) && document.activeElement.dataset) || {};
+  const place = main.querySelector(".astats-table-wrap")?.scrollLeft;
+  main.innerHTML = shown = html;
+  // 用键盘的人可以接着往下选；横着滚过的大表格，停在原来那几个月
+  const again = action && [...main.querySelectorAll(`button[data-do="${action}"]`)].find((el) => el.dataset.id === id);
+  (controls()[at] || again)?.focus({ preventScroll: true });
+  if (place) main.querySelector(".astats-table-wrap")?.scrollTo(place, 0);
   if (section === "flow") showFlow();
 }
 
@@ -235,12 +242,7 @@ function renderOverview() {
     : byModel
       ? escapeHtml(reason || "原图都在，会自动再试")
       : `最早一份 ${oldest(stuck)} 交上来`;
-  const sched = backup.schedule;
-  const schedHint = !sched
-    ? "每天凌晨 3 点后自动进行"
-    : !sched.enabled
-      ? "已关闭自动备份"
-      : `${sched.interval_days === 1 ? "每天" : `每 ${sched.interval_days} 天`} ${String(sched.hour).padStart(2, "0")}:00 后自动运行`;
+  const schedHint = backup.schedule ? describeSchedule(backup.schedule) : "读不到备份情况";
 
   return [
     pageHead(
@@ -782,10 +784,7 @@ function renderBackup() {
     ? `<p class="sheet-text is-alert">上次备份失败：${escapeHtml(backup.error)}</p>`
     : `<p class="sheet-text">${backup.last_at ? `上次备份 ${when(backup.last_at)}，保留着 ${backup.count} 份自动快照。` : "还没有自动备份记录。"}</p>`;
 
-  const sched = backup.schedule || { enabled: true, interval_days: 1, hour: 3, keep_days: 30 };
-  const schedSummary = sched.enabled
-    ? `${sched.interval_days === 1 ? "每天" : `每 ${sched.interval_days} 天`} ${String(sched.hour).padStart(2, "0")}:00 后自动备份，完整保留最近 ${sched.keep_days} 天（更早的按月留 1 份）`
-    : "已关闭定时自动备份（仅保留手动备份与外部设备拉取）";
+  const sched = backup.schedule; // 读不到备份情况时是空的
 
   const st = backup.storage;
   const storageTiles = st
@@ -793,12 +792,12 @@ function renderBackup() {
         <div class="tile">
           <span class="tile-label">账本数据库</span>
           <strong class="tile-value">${fileSize(st.db_bytes)}</strong>
-          <span class="hint-text">SQLite 在线一致性保护中</span>
+          <span class="hint-text">全部账单、分类和操作记录都在里面</span>
         </div>
         <div class="tile">
           <span class="tile-label">上传凭证截图</span>
           <strong class="tile-value">${st.uploads_count} 张 · ${fileSize(st.uploads_bytes)}</strong>
-          <span class="hint-text">${st.orphan_images_count ? `其中 ${st.orphan_images_count} 张（${fileSize(st.orphan_images_bytes)}）已无账单引用` : "全部与有效记录关联"}</span>
+          <span class="hint-text">${st.orphan_images_count ? `其中 ${st.orphan_images_count} 张（${fileSize(st.orphan_images_bytes)}）已经用不着` : "都还用得着"}</span>
         </div>
         <div class="tile">
           <span class="tile-label">本地备份与回收站</span>
@@ -812,11 +811,11 @@ function renderBackup() {
   const cleanupCard = st
     ? card(
         "回收站与闲置空间清理",
-        "彻底清除已删除的账单、放弃的识别任务及不再被任何记录引用的截图（不影响正常账单和去重合并线索）",
+        "清掉已删除的账单、放弃的识别任务和用不着的截图。正常的账单不受影响，清掉的账重传截图时也不会再记回来",
         `<p class="sheet-text">${
           cleanable
-            ? `当前可清理范围：回收站 ${st.trash_count} 笔已删账单、${st.discarded_jobs_count} 条已放弃任务、${st.orphan_images_count} 张无引用原图。`
-            : "当前回收站为空，也没有闲置的无引用截图。"
+            ? `现在能清理的：回收站里 ${st.trash_count} 笔已删账单、${st.discarded_jobs_count} 条已放弃任务、${st.orphan_images_count} 张用不着的截图。`
+            : "回收站是空的，也没有用不着的截图。"
         }</p>
         <div class="btn-row">
           ${button("清理 30 天前已删项", "cleanup-storage", "30", "btn-outline")}
@@ -841,11 +840,19 @@ function renderBackup() {
            ${button("立即备份", "backup-now", "", "btn-outline")}
          </div>
          <p class="hint-text card-note">压缩包里有全家的账单和截图，请妥善保管。${backup.copied_at ? `上次存到别处是 ${when(backup.copied_at)}` : ""}</p>`
-      )}${card(
-        "自动备份策略",
-        "到了设定时间若服务器正好休眠或关机，下次启动后会自动补跑",
-        row(sched.enabled ? "已开启自动备份" : "自动备份已关闭", escapeHtml(schedSummary), button("修改策略", "backup-schedule"))
-      )}${card(
+      )}${
+        sched
+          ? card(
+              "自动备份策略",
+              "到了设定时间若服务器正好休眠或关机，下次启动后会自动补上",
+              row(
+                describeSchedule(sched),
+                sched.enabled ? `最近 ${sched.keep_days} 天的都留着，更早的每月留一份` : "只有手动备份，以及别的设备来取的",
+                button("修改策略", "backup-schedule")
+              )
+            )
+          : ""
+      }${card(
         "让别的设备定时来取",
         "NAS 或另一台电脑用密钥自动下载完整备份。这种密钥只能下载备份，看不了也改不了账",
         keyRows("backup") || `<p class="hint-text">还没有设备来取</p>`,
@@ -875,7 +882,7 @@ function renderBackup() {
 }
 
 function openBackupScheduleForm() {
-  const s = state.backup?.schedule || { enabled: true, interval_days: 1, hour: 3, keep_days: 30 };
+  const s = state.backup.schedule;
   const modeVal = s.enabled ? String(s.interval_days) : "off";
   const modes = [
     ["1", "每天自动备份（推荐）"],
@@ -1394,14 +1401,14 @@ const ACTIONS = {
       const days = Number(daysStr) || 0;
       const msg =
         days === 0
-          ? "立即彻底清空回收站里的全部已删账单、已放弃任务及无引用截图？清空后不可从回收站找回。"
-          : `清理超过 ${days} 天的回收站已删账单及无引用截图？`;
+          ? "清空整个回收站，连同放弃的识别任务和用不着的截图？清掉的账单不能再恢复。"
+          : `清掉 ${days} 天前删除的账单、放弃的识别任务，还有用不着的截图？清掉的账单不能再恢复。`;
       if (!window.confirm(msg)) return;
       const res = await post("/storage/cleanup", { older_than_days: days });
       state.backup = res.backup;
       showToast(
         res.purged_bills || res.purged_images || res.purged_jobs
-          ? `已清理 ${res.purged_bills} 笔已删账单、${res.purged_images} 张闲置图（释放 ${fileSize(res.freed_bytes)}）`
+          ? `清掉了 ${res.purged_bills} 笔已删账单、${res.purged_jobs} 条放弃的任务、${res.purged_images} 张截图，腾出 ${fileSize(res.freed_bytes)}`
           : "没有需要清理的过期项"
       );
       await refresh();

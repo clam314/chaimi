@@ -7,13 +7,12 @@ import { yuan } from "./parts.js";
 const STRUCT_COLORS = {
   fixed: "#3F3F46", // 固定账单底盘
   everyday: "#0D9488", // 日常高频开销
-  major: "#EA580C", // 单笔 ≥¥300 偶发大额
+  major: "#EA580C", // 单笔满“偶发大额”分界线的
   baseline: "#18181B", // 剔除大额后的日常底盘折线
 };
 
 Object.assign(state, {
   adminStats: null,
-  adminStatsLoading: false,
   statsFilter: {
     window: "12m", // "6m" | "12m" | "YYYY"
     userId: 0, // 0 = 全部成员
@@ -71,16 +70,28 @@ function syncSelections(data) {
 
 let fetchSeq = 0;
 
+/** 换一个筛选条件。没取到数据就退回原来的，不能让选中的是一个、看到的数字却是另一个 */
+async function changeFilter(change) {
+  const old = state.statsFilter;
+  const next = (state.statsFilter = { ...old, ...change });
+  try {
+    await loadAdminStats();
+  } catch (err) {
+    if (state.statsFilter === next) state.statsFilter = old;
+    throw err;
+  } finally {
+    rerenderAdmin();
+  }
+}
+
 export async function loadAdminStats() {
   const seq = ++fetchSeq;
-  state.adminStatsLoading = true;
   const { window: win, userId } = state.statsFilter;
   const qs = new URLSearchParams({ window: win });
   if (userId > 0) qs.set("user_id", String(userId));
   const data = await api(`/api/v1/admin/stats?${qs}`);
   if (seq !== fetchSeq) return;
   state.adminStats = data;
-  state.adminStatsLoading = false;
   syncSelections(data);
 }
 
@@ -117,7 +128,7 @@ function renderToolbar(data) {
       <select class="pill-select astats-select ${userId > 0 ? "is-active-filter" : ""}" data-change="stats-user" aria-label="按成员筛选">
         ${userOptions}
       </select>
-      <button type="button" class="btn-outline astats-export-btn" data-do="stats-export">导出 CSV</button>
+      <button type="button" class="btn-outline astats-export-btn" data-do="stats-export" title="导出当前这几个月、当前成员的账单">导出 CSV</button>
     </div>`;
 }
 
@@ -686,21 +697,13 @@ export function renderAdminStats() {
 
 export const STATS_ACTIONS = {
   async "stats-window"(win) {
-    if (!win || state.statsFilter.window === win) return;
-    state.statsFilter.window = win;
-    await loadAdminStats();
-    rerenderAdmin();
+    if (win && state.statsFilter.window !== win) await changeFilter({ window: win });
   },
   async "stats-year"(_, select) {
-    const val = select.value;
-    state.statsFilter.window = val || "12m";
-    await loadAdminStats();
-    rerenderAdmin();
+    await changeFilter({ window: select.value || "12m" });
   },
   async "stats-user"(_, select) {
-    state.statsFilter.userId = Number(select.value) || 0;
-    await loadAdminStats();
-    rerenderAdmin();
+    await changeFilter({ userId: Number(select.value) || 0 });
   },
   "stats-toggle-cat"(idStr) {
     const cid = Number(idStr);
@@ -736,10 +739,13 @@ export const STATS_ACTIONS = {
     await openDrillModal(rawId);
   },
   async "stats-export"() {
-    const win = state.statsFilter.window;
-    const isYear = /^\d{4}$/.test(win);
-    const url = isYear ? `/api/v1/export/csv?month=${encodeURIComponent(win)}` : "/api/v1/export/csv";
-    const fname = isYear ? `chaimi_${win}.csv` : `chaimi_${todayStr()}.csv`;
-    await saveFile(url, fname, "text/csv");
+    if (!state.adminStats) return;
+    // 页面上看的是哪几个月、谁的账，导出的就是哪些
+    const { months, user_id: userId } = state.adminStats;
+    const [from, to] = [months[0].ym, months.at(-1).ym];
+    const qs = new URLSearchParams({ from: `${from}-01`, to: `${to}-31` });
+    if (userId) qs.set("user_id", userId);
+    const who = userId ? `_${state.users.find((u) => u.id === userId)?.name || userId}` : "";
+    await saveFile(`/api/v1/export/csv?${qs}`, `chaimi_${from}_${to}${who}.csv`, "text/csv");
   },
 };

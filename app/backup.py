@@ -1,7 +1,8 @@
 """
-自动备份：每天凌晨给账本留一份快照，并把新增的截图复制过去，都放在 data/backups 里。从备份恢复见 restore.py。
+自动备份：默认每天凌晨 3 点后给账本留一份快照，并把新增的截图复制过去，都放在 data/backups 里。
+多久一次、几点、留多久都能在管理后台里改，见 admin_prefs.py。从备份恢复见 restore.py。
 
-- jizhang-日期-时间.db                账本快照。最近 30 天的都留着，更早的每月留一份
+- jizhang-日期-时间.db                账本快照。默认最近 30 天的都留着，更早的每月留一份
 - jizhang-before-upgrade-日期-时间.db 升级账本结构之前的原样
 - jizhang-before-restore-日期-时间.db 恢复备份之前的原样，恢复错了靠它换回来
 - jizhang-uploaded-日期-时间.db       在后台上传的备份。和上面两种一样，各留最近 3 份
@@ -19,9 +20,10 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -29,13 +31,14 @@ from app.activity import log
 from app.auth import Actor
 from app.config import Settings
 from app.db import CST, Database
+from app.ledger import purge_trash
 
 logger = logging.getLogger("jizhang.backup")
 
-RUN_AFTER_HOUR = 3
 KEEP_ALL_DAYS = 30
 KEEP_OTHER_COPIES = 3
 CHECK_INTERVAL_SECONDS = 600
+SETTLE_SECONDS = 3600
 
 # 操作记录里的这句话，也用来判断上次把备份存到别处是什么时候
 DOWNLOADED = "下载了备份"
@@ -161,6 +164,36 @@ class _ZipSink:
         return out
 
 
+# === 占用的空间 ===
+
+# 放弃识别、也没认出过东西的任务。认出过的要留着：那几行可能已经记成了账，或者扣过退款
+_USELESS_JOB = "status = 'discarded' AND id NOT IN (SELECT inbox_job_id FROM inbox_rows)"
+
+
+def _files_in(root: Path) -> list[tuple[Path, os.stat_result]]:
+    """目录里的全部文件，连同大小和修改时间，不算写到一半的。"""
+    found = []
+    for path in root.rglob("*") if root.is_dir() else ():
+        try:
+            if path.is_file() and not path.name.endswith(".partial"):
+                found.append((path, path.stat()))
+        except FileNotFoundError:  # 刚好被别人删掉了
+            continue
+    return found
+
+
+def _bytes(files: list[tuple[Path, os.stat_result]]) -> int:
+    return sum(stat.st_size for _, stat in files)
+
+
+def _images_in_use(conn: sqlite3.Connection, bills: str = "TRUE", jobs: str = "TRUE") -> set[str]:
+    """账单和识别任务用到的截图。bills、jobs：只看哪些账单和任务。"""
+    paths = {r["image_path"] for r in conn.execute(f"SELECT DISTINCT image_path FROM expenses WHERE {bills}")}
+    for r in conn.execute(f"SELECT files_json FROM inbox_jobs WHERE {jobs}"):
+        paths.update(f["rel_path"] for f in json.loads(r["files_json"] or "[]") if f.get("rel_path"))
+    return paths
+
+
 class BackupKeeper:
     def __init__(self, db: Database, settings: Settings):
         self.db = db
@@ -192,136 +225,97 @@ class BackupKeeper:
                 copy_image(path, target)
 
     def run_if_due(self) -> bool:
-        """按配置的频率和时间点自动备份；到了钟点若当时关机，开机后也会补上。"""
+        """按设好的频率和钟点自动备份。到点时关着机的，开机后马上补上，哪怕已经过了零点。"""
         if not self.settings.backup_enabled:
             return False
-        now = datetime.now(CST)
-        due = now.replace(hour=self.settings.backup_hour, minute=0, second=0, microsecond=0)
+        now, hour = datetime.now(CST), self.settings.backup_hour
+
+        def turn(at: datetime) -> date:
+            """这个时间归哪天的那一次管：还没到钟点的，算前一天的。"""
+            return (at - timedelta(hours=hour)).date()
+
         daily = list_backups(self.settings, "daily")
-        if now < due or any(b.at >= due for b in daily):
-            return False
-        if self.settings.backup_interval_days > 1 and daily:
-            if (now.date() - daily[-1].at.date()).days < self.settings.backup_interval_days:
-                return False
-        self.run()
-        return True
+        if daily:
+            due = (turn(now) - turn(daily[-1].at)).days >= self.settings.backup_interval_days
+        else:
+            # 一份都还没有：今天到点了就备；没到点的，看上一次到点时是不是已经在用了
+            due = now.hour >= hour or self._in_use_since() < f"{turn(now)} {hour:02d}:00:00"
+        if due:
+            self.run()
+        return due
+
+    def _in_use_since(self) -> str:
+        with self.db.session() as conn:
+            return conn.execute("SELECT COALESCE(MIN(created_at), '9999') FROM users").fetchone()[0]
 
     # === 查看、下载与存储维护 ===
 
     def storage_info(self) -> dict[str, Any]:
+        """占了多少空间，以及全部清理的话能清掉什么。"""
         db_bytes = sum(
             p.stat().st_size
             for suffix in ("", "-wal", "-shm")
             if (p := self.settings.data_dir / f"jizhang.db{suffix}").is_file()
         )
-        up_root = self.settings.uploads_dir
-        upload_files = (
-            [p for p in up_root.rglob("*") if p.is_file() and not p.name.endswith(".partial")]
-            if up_root.is_dir()
-            else []
-        )
-        uploads_bytes = sum(p.stat().st_size for p in upload_files)
-
-        bak_root = self.settings.backup_dir
-        backups_bytes = (
-            sum(p.stat().st_size for p in bak_root.rglob("*") if p.is_file() and not p.name.endswith(".partial"))
-            if bak_root.is_dir()
-            else 0
-        )
-
         with self.db.session() as conn:
             trash_count = conn.execute(
-                "SELECT COUNT(*) FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NULL"
+                "SELECT COUNT(*) FROM expenses WHERE status = 'deleted' AND purged_at = ''"
             ).fetchone()[0]
-            discarded_jobs = conn.execute(
-                "SELECT COUNT(*) FROM inbox_jobs WHERE status = 'discarded'"
-            ).fetchone()[0]
-            referenced = {
-                r["image_path"]
-                for r in conn.execute(
-                    "SELECT DISTINCT image_path FROM expenses WHERE image_path != '' AND (status != 'deleted' OR duplicate_of_id IS NOT NULL)"
-                )
-            }
-            for r in conn.execute("SELECT files_json FROM inbox_jobs WHERE status != 'discarded'"):
-                referenced.update(
-                    f["rel_path"] for f in json.loads(r["files_json"] or "[]") if f.get("rel_path")
-                )
-
-        orphans = [p for p in upload_files if p.relative_to(up_root).as_posix() not in referenced]
+            discarded_jobs = conn.execute(f"SELECT COUNT(*) FROM inbox_jobs WHERE {_USELESS_JOB}").fetchone()[0]
+            in_use = _images_in_use(conn, "status != 'deleted'", f"NOT ({_USELESS_JOB})")
+        uploads = _files_in(self.settings.uploads_dir)
+        idle = self._idle_images(in_use)
         return {
             "db_bytes": db_bytes,
-            "uploads_count": len(upload_files),
-            "uploads_bytes": uploads_bytes,
-            "backups_bytes": backups_bytes,
+            "uploads_count": len(uploads),
+            "uploads_bytes": _bytes(uploads),
+            "backups_bytes": _bytes(_files_in(self.settings.backup_dir)),
             "trash_count": trash_count,
             "discarded_jobs_count": discarded_jobs,
-            "orphan_images_count": len(orphans),
-            "orphan_images_bytes": sum(p.stat().st_size for p in orphans),
+            "orphan_images_count": len(idle),
+            "orphan_images_bytes": _bytes(idle),
         }
 
+    def _idle_images(self, in_use: set[str]) -> list[tuple[Path, os.stat_result]]:
+        """没有哪条记录还用得着的截图。刚存进来的不算：上传时先存图、后登记，图多的时候中间会隔一会儿。"""
+        root, settled = self.settings.uploads_dir, time.time() - SETTLE_SECONDS
+        return [
+            (path, stat)
+            for path, stat in _files_in(root)
+            if path.relative_to(root).as_posix() not in in_use and stat.st_mtime < settled
+        ]
+
     def cleanup_storage(self, actor: Actor, older_than_days: int = 30) -> dict[str, int]:
-        """清理回收站里未作合并线索的已删账单、已放弃的识别任务，以及不再被任何记录引用的截图文件。"""
-        cutoff = (
-            (datetime.now(CST) - timedelta(days=older_than_days)).strftime("%Y-%m-%d %H:%M:%S")
-            if older_than_days > 0
-            else ""
-        )
+        """
+        清掉回收站里的账单、放弃了也没认出过东西的识别任务，以及因此没人再用的截图。older_than_days=0 是全部清掉。
+
+        清掉的账单仍然参与去重，见 ledger.purge_trash()；任务里认出过账单的，识别记录要留着。
+        """
+        before = ""
+        if older_than_days > 0:
+            before = (datetime.now(CST) - timedelta(days=older_than_days)).strftime("%Y-%m-%d %H:%M:%S")
         with self.db.session(actor) as conn:
-            if older_than_days > 0:
-                purged_bills = conn.execute(
-                    "DELETE FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NULL AND updated_at < ?",
-                    (cutoff,),
-                ).rowcount
-                purged_jobs = conn.execute(
-                    "DELETE FROM inbox_jobs WHERE status = 'discarded' AND updated_at < ?",
-                    (cutoff,),
-                ).rowcount
-            else:
-                purged_bills = conn.execute(
-                    "DELETE FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NULL"
-                ).rowcount
-                purged_jobs = conn.execute("DELETE FROM inbox_jobs WHERE status = 'discarded'").rowcount
-
-            still_referenced = {
-                r["image_path"]
-                for r in conn.execute("SELECT DISTINCT image_path FROM expenses WHERE image_path != ''")
-            }
-            for r in conn.execute("SELECT files_json FROM inbox_jobs"):
-                still_referenced.update(
-                    f["rel_path"] for f in json.loads(r["files_json"] or "[]") if f.get("rel_path")
-                )
-
-            up_root = self.settings.uploads_dir
-            purged_images = 0
-            freed_bytes = 0
-            if up_root.is_dir():
-                for path in list(up_root.rglob("*")):
-                    if not path.is_file() or path.name.endswith(".partial"):
-                        continue
-                    rel = path.relative_to(up_root).as_posix()
-                    if rel not in still_referenced:
-                        size = path.stat().st_size
-                        path.unlink(missing_ok=True)
-                        purged_images += 1
-                        freed_bytes += size
-                for sub in sorted([p for p in up_root.rglob("*") if p.is_dir()], reverse=True):
-                    try:
-                        sub.rmdir()
-                    except OSError:
-                        pass
-
-            if purged_bills or purged_jobs or purged_images:
-                scope_txt = "全部" if older_than_days == 0 else f" {older_than_days} 天前的"
-                log(
-                    conn,
-                    "account",
-                    f"清理{scope_txt}回收站与闲置素材：{purged_bills} 笔已删账单、{purged_images} 张无引用截图",
-                )
+            purged_bills = purge_trash(conn, before)
+            purged_jobs = conn.execute(
+                f"DELETE FROM inbox_jobs WHERE {_USELESS_JOB} AND (? = '' OR updated_at < ?)", (before, before)
+            ).rowcount
+            idle = self._idle_images(_images_in_use(conn))
+            if purged_bills or purged_jobs or idle:
+                scope = f" {older_than_days} 天前的" if before else ""
+                done = [
+                    purged_bills and f"{purged_bills} 笔已删账单",
+                    purged_jobs and f"{purged_jobs} 条放弃识别的素材",
+                    idle and f"{len(idle)} 张用不着的截图",
+                ]
+                log(conn, "account", f"清理了{scope}回收站和闲置素材：{'、'.join(filter(None, done))}")
+        # 账本改好了再删文件：中途出错的话，账本还指着的图一定都在
+        for path, _ in idle:
+            path.unlink(missing_ok=True)
         return {
             "purged_bills": purged_bills,
             "purged_jobs": purged_jobs,
-            "purged_images": purged_images,
-            "freed_bytes": freed_bytes,
+            "purged_images": len(idle),
+            "freed_bytes": _bytes(idle),
         }
 
     def status(self) -> dict[str, Any]:

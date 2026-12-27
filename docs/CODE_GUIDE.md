@@ -22,6 +22,8 @@ jizhang/
 │   ├── auth.py                 # 账号规则与存储：密码、登录限次、设备会话、设密码链接、访问密钥；识别请求是谁发的 (Actor)
 │   ├── ai.py                   # 模型调用层：Gemini / OpenAI 兼容两种协议、按配置顺序切换 + 历史重分类批处理 + 测试连接
 │   ├── ai_settings.py          # 管理后台里保存的模型配置 (data/ai.json)，保存后立即生效
+│   ├── admin_prefs.py          # 管理后台里保存的判定参数和备份计划 (data/preferences.json)，保存后立即生效
+│   ├── admin_stats.py          # 管理后台「支出统计」的数据：分类 × 月份、每月的固定 / 日常 / 大额构成。只读账本
 │   ├── ai_test.png             # 测试连接用的假账单截图，金额要和 ai.py 里的 _TEST_AMOUNT_CENTS 一致
 │   ├── ledger.py               # 业务规则层：金额/时间校验、商户识别、熟店记忆、重复与退款匹配、删除/恢复/合并
 │   ├── pipeline.py             # 收件箱异步任务调度器、定时自愈重试循环、去重与分级落库流水线、重新识别时的逐行对照
@@ -29,11 +31,11 @@ jizhang/
 │   ├── importer.py             # 导入别的软件导出的 CSV：认表头、预览、写入
 │   ├── activity.py             # 操作记录：查看谁改了什么、把一次操作恢复回去
 │   ├── flow.py                 # 运转全景的数据：每笔账从哪进来、拦下了什么、归到哪，最近几次记账各走了哪条路。只读账本
-│   ├── backup.py               # 每日自动备份、升级前和恢复前备份、打包下载
+│   ├── backup.py               # 按计划自动备份、升级前和恢复前备份、打包下载、清理回收站和用不着的截图
 │   ├── restore.py              # 从备份恢复：比较差异、整体换回、检查上传的备份
 │   ├── api_common.py           # 接口层共用：读请求体、按身份放行 (require_actor / require_admin)、账单怎么返回
 │   ├── api_accounts.py         # 账号接口：首次设置、登录、密码、设备、成员、访问密钥
-│   ├── api_admin.py            # 管理后台接口：运转全景、AI 模型、备份与恢复、导入账单
+│   ├── api_admin.py            # 管理后台接口：支出统计、运转全景、判定参数、AI 模型、备份与恢复、导入账单
 │   ├── api_inbox.py            # 收件箱与识别记录接口：提交、重试、助理代识别、逐行处理、重新识别
 │   ├── api_tidy.py             # 整理账单的接口：漏记提示、批量改分类和删除、合并分类
 │   ├── manage.py               # 服务器命令行：重设密码
@@ -46,13 +48,15 @@ jizhang/
 │   ├── core.js                 # 两个页面共用的底层：接口请求、轻提示、弹窗、下载与复制
 │   ├── parts.js                # 两个页面共用的界面片段：时间说法、密码框、设备列表、操作记录、服务器状况
 │   ├── account.js              # 登录与设密码，设置页里的密码、设备、最近操作和后台入口
-│   ├── app.js                  # 记账页主逻辑（加减法计算器、收件箱上传轮询、待核对裁决、统计钻取、设置）
+│   ├── app.js                  # 记账页主逻辑（加减法计算器、收件箱上传轮询、待核对裁决、统计钻取）
 │   ├── bill.js                 # 一笔账单的弹窗：编辑、核对、看原图
 │   ├── records.js              # 识别记录：每一批认出了哪些行、怎么处理的，指明退款，重新识别
-│   ├── tidy.js                 # 流水页的多选整理、回收站、合并分类
-│   ├── hints.js                # 流水页的漏记提示，设置页里不再提醒的固定账单
+│   ├── tidy.js                 # 流水页的多选整理、回收站
+│   ├── hints.js                # 流水页的漏记提示
 │   ├── admin.html / admin.css  # 管理后台的骨架和版式，颜色与控件沿用 styles.css
-│   ├── admin.js                # 管理后台：概览、运转全景、成员与设备、AI 与助理、备份与恢复、导入账单、操作记录
+│   ├── admin.js                # 管理后台的入口：换栏目、统一处理动作，以及下面两个文件和运转全景以外的各栏
+│   ├── admin-stats.js          # 管理后台「支出统计」：走势图、构成图、分类 × 月份矩阵、点开看账单
+│   ├── admin-rules.js          # 管理后台「分类与归类」：判定参数、分类与合并、商户规则、不再提醒的固定账单
 │   ├── flow.js / flow.css      # 运转全景：什么时候流什么、每一站正在做什么、上面的文字和小票
 │   ├── flow-map.js             # 运转全景的地图：站点摆在哪、线怎么走、每笔账落在账本的什么位置。只算位置
 │   ├── flow-stage.js           # 运转全景的画布：用 WebGL 2 画线、光点和账本；画不了的画一张不动的图
@@ -86,7 +90,7 @@ jizhang/
 
 ## 3. 数据库 Schema 详解 (`app/db.py`)
 
-数据库默认位于 `DATA_DIR/jizhang.db`，共 12 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 3）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
+数据库默认位于 `DATA_DIR/jizhang.db`，共 12 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 4）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
 
 ### 3.1 `users`（家庭成员表）
 | 字段 | 类型 | 说明 |
@@ -130,7 +134,7 @@ jizhang/
 | `max_amount_cents` | `INTEGER NULL` | 可选最大金额（单位：分，如 `7000` 表示 ≤70 元） |
 | `category_id` | `INTEGER FK` | 命中后强制指定的分类 ID |
 | `default_note` | `TEXT` | 当原记录无商品备注时自动填充的默认备注（如 `停车费`） |
-| `hit_count` | `INTEGER` | 累计命中次数（用于设置页按高频排序展示） |
+| `hit_count` | `INTEGER` | 累计命中次数（后台按它从多到少排） |
 | `origin` | `TEXT` | `user`（用户教的，始终优先）或 `builtin`（内置品牌规则，仅在看不出具体商品时兜底） |
 
 ### 3.5 `inbox_jobs`（收件箱异步任务表）
@@ -167,13 +171,14 @@ jizhang/
 | `image_path` | `TEXT` | 凭证图片相对路径（非空时前端可点击查看原图） |
 | `status` | `TEXT` | **`active`**（正式计入总支出）、**`pending_confirm`**（暂挂起不计入总支出）、**`deleted`**（软删除） |
 | `needs_review` | `INTEGER` | `0` 无需核对 / `1` 待核对 |
-| `review_kind` | `TEXT` | 待核对类型：`category`（分类拿不准）、`duplicate`（疑似重复）、`transfer`（大额个人转账）、`refund`（疑似整笔退了）、`partial_refund`（已扣掉部分退款，请人确认）、`released`（原重复对象被删而放行）。只有 `category` / `released` 会 72 小时过期 |
+| `review_kind` | `TEXT` | 待核对类型：`category`（分类拿不准）、`duplicate`（疑似重复）、`transfer`（大额个人转账）、`refund`（疑似整笔退了）、`partial_refund`（已扣掉部分退款，请人确认）、`released`（原重复对象被删而放行）。只有 `category` / `released` 会过期，默认 72 小时，由 `settings.review_expire_hours` 决定 |
 | `review_reason` | `TEXT` | 标记待核对的具体原因说明 |
 | `duplicate_of_id` | `INTEGER FK` | 当因疑似重记而挂起时，指向疑似撞车的已有 `expenses.id` |
 | `reviewed` | `INTEGER` | 是否已被核对流程确认过 (`0`/`1`) |
 | `bill_key` | `TEXT` | 截图原始行身份 `上传成员\|时间\|当初付的金额\|商户`，重叠去重只认它。编辑账单时**不能跟着改**，只有按重新识别的结果改账时才更新 |
 | `refund_at` | `TEXT` | 问过“是不是整笔退了”的退款时间（分钟）。不为空的不再问，防止同一条退款被反复处理 |
 | `status_before_delete` | `TEXT` | 软删除前的状态，恢复时还原 |
+| `purged_at` | `TEXT` | 从回收站里清掉的时间，空 = 没清。清掉的不再列出、不能恢复，但这一行要留着参与去重，不能 `DELETE` |
 
 ### 3.7 `invites`（设密码链接）
 只存哈希，用过即删，同一个人只留最新一条。`user_id` 为空表示邀请新成员（`name` 是给他起的名字），设好密码后才建成员；不为空表示给已有成员设密码或重置。`expires_at` 为 24 小时后。
@@ -244,10 +249,10 @@ jizhang/
   2. **Step 2**（仅截图）：用 `bill_key` 与之前截图比对，同成员、同分钟、同金额、`merchants_compatible()` 相容则跳过；已删除的行也参与比对，一行只抵一行；
   3. **Step 3**（仅截图）：与 `HAND_SOURCES`（`manual / assistant / ai_text / csv_import`）前后 `±1 天` 同金额账单按时间就近一对一配对，命中则 `pending_confirm` 并记录 `duplicate_of_id`；
   4. **Step 4**：`match_merchant_rule()` 匹配熟店字典，用户规则始终覆盖，内置规则仅在缺少具体商品时兜底（带金额区间的除外）；
-  5. **Step 5**：按顺序判定：手记撞车 → 同图两行相同 → 与另一种截图撞车 → `≥ 200 元` 个人转账（以上均挂起）→ 低置信度（计入并打问号）→ 正常入账；
+  5. **Step 5**：按顺序判定：手记撞车 → 同图两行相同 → 与另一种截图撞车 → 满 `settings.large_transfer_cents`（默认 200 元）的个人转账（以上均挂起）→ 低置信度（计入并打问号）→ 正常入账；
   6. **Step 6**：`settle_refund()` 为每条退款找回当初的消费，见 4.3。
 - **一张图出错不连累别的**：`InboxProcessor._recognize()` 里每张图各用一个事务，识别或入库出了任何意外都只让这一张留着重试，任务记成 `waiting_retry`。`recover_interrupted_jobs()` 每轮轮询开头都把写着 `processing`、却不在 `_running` 里的任务放回队列，所以不重启也不会一直停在“识别中”。
-- 删除、恢复、合并必须走 `ledger.delete_expense / restore_expense / merge_expense`，不要直接 `UPDATE status`，它们负责维护重复项的挂起与放行。
+- 删除、恢复、合并必须走 `ledger.delete_expense / restore_expense / merge_expense`，不要直接 `UPDATE status`，它们负责维护重复项的挂起与放行。清空回收站走 `ledger.purge_trash()`，只记下 `purged_at`、放掉截图。
 
 ### 4.3 退款 (`app/ledger.py`)
 - **净额与付款金额**：`amount_cents` 是扣掉退款之后的，求总额只用它；凡是判断“是不是同一笔”，都要比 `paid_cents()`，因为截图上显示的一直是付款金额。接口收发金额统一经过 `amounts_from_body()` 和 `serialize_expense()`，`amount`（实际计入）、`paid`（当初付的）、`refunded`（退掉的）只传要改的那一项就行，其余的会推出来。
@@ -281,7 +286,9 @@ jizhang/
 - **scrypt 每次约 0.1 秒、16 MB**，一律通过 `in_password_thread()` 在单独的线程里算，不能占住事件循环。
 
 ### 4.8 备份与恢复 (`app/backup.py` + `app/restore.py`)
-- **备份**是 `snapshot()`：SQLite 在线备份到临时文件，检查通过才改成正式文件名。除了每日备份，升级前、恢复前、上传的各留最近 3 份，用文件名区分。
+- **备份**是 `snapshot()`：SQLite 在线备份到临时文件，检查通过才改成正式文件名。除了自动备份，升级前、恢复前、上传的各留最近 3 份，用文件名区分。
+- **什么时候备份**由 `BackupKeeper.run_if_due()` 判断：按“该轮到的那一天”算，不按上次实际备份的时刻算，所以半夜没开机、早上补的那次，不会让后面的都往后挪。
+- **清理 `cleanup_storage()`**：账单只标记 `purged_at`；放弃的任务和截图，凡是 `inbox_rows` 还引用着的都留下，否则识别记录会断、旧图能重复记账。刚传上来不到一小时的文件不动，那时账本里可能还没写到它。先提交账本，再删文件。
 - **打开备份**一律走 `restore._opened()`：先复制一份，升级到当前结构并检查，再使用，不会改动备份文件。换结构版本时，旧备份因此仍能恢复。
 - **预览 `preview()`**：账单按“编号 + 录入时间”配对，两者都相同才算同一笔，分成会没有的、会变回去的、会回来的。
 - **恢复 `restore()`**：在一个事务里清空再放回 `_LEDGER_TABLES` 里的七张表，其他表不动。新加的表如果属于账本，要一并加进去。先占住写锁再留底，所以留下的正好是恢复前一刻的账本。不能改成把后来的账标为已删除：已删除的账单和截图仍参与去重，会让那几天的截图再也传不进来。
@@ -334,7 +341,7 @@ jizhang/
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | 公开 | 健康检查及当前由谁识别 (`recognizer`) |
 | `GET` | `/meta` | 助理 | 获取当前登录者信息、成员表、分类表、待核对数量、收件箱排队数量与 AI 接入情况 (`ai`) |
-| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`；`limit` 默认 100、最多 5000；`keyword` 按原样找，`%` 和 `_` 不是通配符），返回列表及匹配的 `active_sum_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前 |
+| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`；`limit` 默认 100、最多 5000；`keyword` 按原样找，`%` 和 `_` 不是通配符），返回列表及匹配的 `active_sum_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前。从回收站里清掉的，怎么查都不列出 |
 | `POST` | `/expenses` | 助理 | 直接新增单笔或批量 (`{"items": [...]}`) 正式支出；支持中文 `category_name`、`user_name`（不存在的成员返回 400）与幂等 `request_id`；返回 `possible_duplicates` 提示当天同额记录 |
 | `PATCH` | `/expenses/{id}` | 助理 | 修改单笔支出字段；退了一部分的只传 `{"refunded_yuan": 30}`，付款金额不变、计入的自动减少；支持 `save_merchant_rule: true` 同步写入记忆字典。不传 `status` 就不改变是否计入：挂起的仍旧挂起，已删除的返回 409；`{"status": "active"}` 才是同意计入或恢复 |
 | `DELETE` | `/expenses/{id}` | 助理 | 软删除账单 (`status='deleted'`) |
@@ -342,12 +349,13 @@ jizhang/
 | `GET` | `/review-queue` | 助理 | 获取所有待核对记录（含撞车对照的原账单 `duplicate_target`）；传 `?recent_days=2` 附带近期发生或近期录入的全部已入账流水供外部助理全局复核 |
 | `POST` | `/expenses/{id}/resolve` | 助理 | 裁决存疑账单：`action` 支持 `confirm` / `update`（可改全部字段）/ `merge_into_existing` / `discard`，可选 `save_merchant_rule`；已被处理过的返回 409 |
 | `GET` | `/stats/monthly` | 助理 | 统计看板接口：`?month=YYYY-MM` 按月统计或 `?month=YYYY` 按年统计，含环比（本期未结束时只比同期）、每日/月度时间序列 `series`、`structure`（日均和月均，从第一笔账那天算起；日常与大额拆分，单笔满 `major_threshold_yuan` 或属于 `fixed_category` 的算大额）、待确认未计入金额、各分类占比与同期增减 `diff_yuan` 及类内按备注聚合的 `top_items`、成员分布、Top 10 大额单笔 |
-| `POST` | `/categories` | 成员 | 新增一级分类 |
-| `PATCH` | `/categories/{id}` | 成员 | 编辑分类图标、名称、快捷词、`ai_hint` 或启停状态 |
-| `POST` | `/categories/reclassify` | 成员 | 两步：空对象返回 AI 建议 `changes`（不落库）；`{"apply": [...]}` 应用所选建议，对调 from/to 再提交即撤销 |
-| `GET` / `POST` | `/merchant-rules` | 成员 | 查询、新增商户/收款人自动归类规则 |
-| `DELETE` | `/merchant-rules/{id}` | 成员 | 删除一条规则 |
-| `GET` | `/export/csv` | 成员 | 导出带 UTF-8 BOM 的 Excel 友好 CSV 账单文件 |
+| `POST` | `/categories` | 管理员 | 新增一级分类 |
+| `PATCH` | `/categories/{id}` | 管理员 | 编辑分类图标、名称、快捷词、`ai_hint` 或启停状态 |
+| `POST` | `/categories/reclassify` | 管理员 | 两步：空对象返回 AI 建议 `changes`（不落库）；`{"apply": [...]}` 应用所选建议，对调 from/to 再提交即撤销 |
+| `GET` / `POST` | `/merchant-rules` | 管理员 | 查询、新增商户/收款人自动归类规则 |
+| `PATCH` | `/merchant-rules/{id}` | 管理员 | 修改一条规则，只传要改的；金额上下限传空就是不限 |
+| `DELETE` | `/merchant-rules/{id}` | 管理员 | 删除一条规则 |
+| `GET` | `/export/csv` | 管理员 | 导出带 UTF-8 BOM 的 Excel 友好 CSV 账单文件；可用 `from`、`to`、`user_id` 只导一部分，不写就是全部 |
 | `GET` | `/activity`（别名 `/changes`） | 成员 | 操作记录，新的在前（网页端统一走 `/changes`，避开浏览器广告拦截扩展对 `/activity` 关键词的误杀）。默认略去单纯的新记账，`?all=1` 全部显示；`?before=<上一页最后一条的 id>` 往下翻；可用 `?topic=expense\|ledger\|account`、`?by=user:3\|assistant\|system` 筛选 |
 | `GET` | `/activity/{id}`（别名 `/changes/{id}`） | 成员 | 一次操作的全部明细（列表里每次最多显示 6 条） |
 | `POST` | `/activity/{id}/undo`（别名 `/changes/{id}/undo`） | 成员 | 把这次操作恢复回去；其中有账单后来又被改过则返回 409 |
@@ -376,7 +384,7 @@ jizhang/
 | `POST` | `/hints/days` | 助理 | `{"from", "to"}` 这几天没花钱；`"quiet": false` 收回。助理代答时加 `user_name` |
 | `POST` | `/hints/bills` | 助理 | `{"label", "month"}` 这一期没有这笔固定账单，不写 `month` 就是不再提醒；`"skip": false` 收回 |
 | `POST` | `/expenses/batch` | 成员 | 一次最多 5000 笔：`{"ids": [...], "category_id": 5}` 改分类，或 `{"ids": [...], "action": "delete"}` 删除。返回 `{changed, batch}` |
-| `POST` | `/categories/{id}/merge` | 成员 | `{"into_category_id": 5}` 把账单和商户记忆都搬过去，原分类停用。返回 `{changed, batch}` |
+| `POST` | `/categories/{id}/merge` | 管理员 | `{"into_category_id": 5}` 把账单和商户记忆都搬过去，原分类停用。返回 `{changed, batch}` |
 
 返回里带 `batch` 的，都可以用 `POST /activity/{batch}/undo` 整批撤销。
 
@@ -384,6 +392,8 @@ jizhang/
 
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
+| `GET` | `/admin/stats` | 管理员 | 「支出统计」的数据：`?window=6m`、`12m` 或某一年 `2026`，`?user_id=` 只看一个人。时间段截止到最近有账的月份，填了将来日期的账不会把它往后推；月均从这个人第一笔账那个月算起 |
+| `GET` / `PUT` | `/preferences` | 管理员 | 判定参数，见 4.12。`PUT` 只传要改的，有一项不对就整个不存 |
 | `GET` | `/flow` | 管理员 | 「运转全景」整张图的数据，`?days=7`、`30` 或 `0`（全部），按记进来的时间算：总数 `total`、各入口 `sources`、各分类 `categories`、每一笔 `bills`、认出却没另记的 `skipped`、收件箱现状、等人确认的 `held`、最近几次记账 `stories`，以及接着问新动静用的 `cursor` |
 | `GET` | `/flow/news` | 管理员 | `?after=<上一次的 cursor>`：之后刚交上来的素材 `arrived`、记完的 `stories`、收件箱现状，和新的 `cursor`。`cursor` 不对返回 400 |
 | `GET` | `/ai` | 管理员 | 主模型和备用模型的配置（密钥只给末 4 位）、配置问题、是否以后台保存的为准 |
@@ -391,12 +401,22 @@ jizhang/
 | `POST` | `/ai/{slot}/test` | 管理员 | 用假账单截图试一遍，返回 `{ok, message, seconds}`，不保存 |
 | `DELETE` | `/ai` | 管理员 | 删掉后台保存的配置，改回用 `.env` 里的 |
 | `GET` / `POST` | `/backups` | 管理员 | 备份清单、上次备份时间、失败原因、上次存到别处的时间；立即备份 |
+| `PUT` | `/backups/schedule` | 管理员 | 改自动备份的计划：`{enabled, interval_days, hour, keep_days}`，只传要改的 |
 | `GET` | `/backups/{name}` | 管理员 | 恢复这一份会变什么 |
+| `GET` | `/backups/{name}/download` | 管理员 | 单独下载这一份 `.db`，不含截图 |
+| `DELETE` | `/backups/{name}` | 管理员 | 删掉这一份，删了找不回来 |
+| `POST` | `/storage/cleanup` | 管理员 | `{"older_than_days": 30}` 清掉这么多天以前移除的账单、放弃的任务和用不着的截图，`0` 是全部 |
 | `POST` | `/backups/{name}/restore` | 管理员 | 恢复。正在识别截图时返回 409 |
 | `POST` | `/import/preview` | 管理员 | 导入 CSV 前先看看：`multipart/form-data`，`file` 是文件，`choices` 是 JSON，写着分类和成员各归到哪里、疑似记过的要不要也导入。返回里 `to` 为空的必须选好才能导入 |
 | `POST` | `/import` | 管理员 | 参数同上，确认导入。返回 `{count, total_yuan, to_review, batch}` |
 | `POST` | `/backups/upload` | 管理员 | 请求体就是下载过的 `.zip` 或 `.db`，检查通过后加进清单，返回 `{name}`，不改账本 |
 | `GET` | `/admin/backup` | 管理员，或备份密钥 | 下载完整备份 `.zip`（账本 + 截图），目录结构和 `DATA_DIR` 一样；`?images=0` 只要账本 |
+
+### 4.12 后台里能调的参数 (`app/admin_prefs.py`)
+- 转账核对界线、大额界线、存疑转正时长、家人互转备注词和备份计划，都是 `Settings` 里的字段，用的地方一律读 `settings`，**不要再写成常量**，页面上的说明文字也要用接口给的数。
+- 存在 `data/preferences.json`，不进账本，所以恢复备份不会冲掉。只写保存过的那一类：只改过备份计划的，家人互转备注词仍旧听 `.env` 的。
+- 先写文件、写成了才生效；启动时哪一项不对就只忽略那一项。
+- 要多加一个参数：在 `config.py` 加字段和默认值，在 `_FIELDS` 里写明名字和怎么检查。
 
 ---
 

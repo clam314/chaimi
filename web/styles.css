@@ -1511,6 +1511,23 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
   background: var(--surface-2);
   color: var(--ink);
 }
+/* 手机上这一行要放下三样东西：月份框让出一点宽度，再窄就先收起去后台的入口（设置页里也有） */
+.stats-topbar .seg-control {
+  flex-shrink: 0;
+}
+@media (max-width: 400px) {
+  .stats-topbar .seg-btn {
+    padding: 6px 13px;
+  }
+  .stats-topbar .period-pill {
+    min-width: 104px;
+  }
+}
+@media (max-width: 345px) {
+  .stats-deep-link {
+    display: none;
+  }
+}
 .seg-control {
   display: inline-flex;
   background: var(--surface-3);
@@ -1525,6 +1542,7 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-2);
+  white-space: nowrap;
   cursor: pointer;
   transition: all 0.16s ease;
 }
@@ -1624,6 +1642,8 @@ details[open] > summary .banner-chevron::after { content: "收起 ▴"; }
   font-size: 10.5px;
   color: rgba(250, 249, 245, 0.6);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .hero-metric-val {
   display: block;

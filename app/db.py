@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 CST = timezone(timedelta(hours=8))
 
 # 改了表结构就加一：服务启动时据此判断要不要先备份、再升级
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def now_cst_str() -> str:
@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS inbox_jobs (
 );
 
 -- amount_cents 是实际计入的金额。退过一部分款的，当初付的是 amount_cents + refunded_cents
+-- purged_at 是从回收站里清掉的时间：不再显示、不能恢复，但这一行要留着，重传截图或重复导入时才认得出它
 CREATE TABLE IF NOT EXISTS expenses (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     external_id TEXT UNIQUE,
@@ -262,6 +263,7 @@ CREATE TABLE IF NOT EXISTS expenses (
     bill_key TEXT NOT NULL DEFAULT '',
     refund_at TEXT NOT NULL DEFAULT '',
     status_before_delete TEXT NOT NULL DEFAULT '',
+    purged_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -310,6 +312,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("expenses", "refund_at", "TEXT NOT NULL DEFAULT ''"),
     ("expenses", "status_before_delete", "TEXT NOT NULL DEFAULT ''"),
     ("expenses", "refunded_cents", "INTEGER NOT NULL DEFAULT 0"),
+    ("expenses", "purged_at", "TEXT NOT NULL DEFAULT ''"),
     ("users", "role", "TEXT NOT NULL DEFAULT 'member'"),
     ("users", "password_hash", "TEXT NOT NULL DEFAULT ''"),
     ("users", "disabled_at", "TEXT NOT NULL DEFAULT ''"),

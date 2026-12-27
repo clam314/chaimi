@@ -3,13 +3,17 @@
 
 存放在 data/preferences.json 中，修改后立即在内存生效，无需重启服务；
 不写入账本 SQLite 表，因此从历史备份恢复账单时不会冲掉当前服务器的备份计划与运行参数。
+
+文件里只有保存过的那一类：只改过备份计划的，家人称呼仍旧听 .env 的 COUPLE_PAYMENT_ALIASES。
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
-from typing import Any
+from typing import Any, Callable
+
+from starlette.exceptions import HTTPException
 
 from app.auth import clean_aliases
 from app.config import Settings
@@ -21,121 +25,115 @@ VALID_KEEP_DAYS = (7, 14, 30, 90, 180)
 VALID_EXPIRE_HOURS = (0, 24, 48, 72, 168)
 
 
-def _as_checked_int(val: Any, label: str, low: int, high: int) -> int:
-    try:
-        n = int(val)
-    except (TypeError, ValueError):
-        raise ValueError(f"{label} 必须是整数")
-    if not low <= n <= high:
-        raise ValueError(f"{label} 需在 {low} 到 {high} 之间")
-    return n
+def _whole(label: str, low: int, high: int) -> Callable[[Any], int]:
+    def check(val: Any) -> int:
+        try:
+            n = int(val)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{label}必须是整数")
+        if n != val and str(n) != str(val).strip():
+            raise ValueError(f"{label}必须是整数")
+        if not low <= n <= high:
+            raise ValueError(f"{label}需在 {low} 到 {high} 之间")
+        return n
+
+    return check
+
+
+def _one_of(message: str, choices: tuple[int, ...]) -> Callable[[Any], int]:
+    def check(val: Any) -> int:
+        if isinstance(val, bool) or val not in choices:
+            raise ValueError(message)
+        return int(val)
+
+    return check
+
+
+def _switch(val: Any) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError("开关只能是 true 或 false")
+    return val
+
+
+# 类别 -> {名称: (Settings 里的字段, 怎么检查)}。检查不通过时抛出 ValueError 或 HTTPException
+_FIELDS: dict[str, dict[str, tuple[str, Callable[[Any], Any]]]] = {
+    "backup": {
+        "enabled": ("backup_enabled", _switch),
+        "interval_days": ("backup_interval_days", _one_of("备份频率支持每天、每 3 天、每 7 天或每 14 天", VALID_INTERVALS)),
+        "hour": ("backup_hour", _whole("执行时间", 0, 23)),
+        "keep_days": ("backup_keep_days", _one_of("保留天数支持 7、14、30、90 或 180 天", VALID_KEEP_DAYS)),
+    },
+    "rules": {
+        "large_transfer_yuan": ("large_transfer_yuan", _whole("个人转账核对阈值", 20, 100000)),
+        "major_expense_yuan": ("major_expense_yuan", _whole("大额支出分界线", 20, 100000)),
+        "review_expire_hours": ("review_expire_hours", _one_of("存疑自动转正时长请选择预设项", VALID_EXPIRE_HOURS)),
+        "couple_aliases": ("couple_aliases", clean_aliases),
+    },
+}
+
+
+def _section(settings: Settings, name: str) -> dict[str, Any]:
+    return {key: getattr(settings, field) for key, (field, _) in _FIELDS[name].items()}
 
 
 def describe(settings: Settings) -> dict[str, Any]:
-    return {
-        "backup": {
-            "enabled": settings.backup_enabled,
-            "interval_days": settings.backup_interval_days,
-            "hour": settings.backup_hour,
-            "keep_days": settings.backup_keep_days,
-        },
-        "rules": {
-            "large_transfer_yuan": settings.large_transfer_yuan,
-            "major_expense_yuan": settings.major_expense_yuan,
-            "review_expire_hours": settings.review_expire_hours,
-            "couple_aliases": list(settings.couple_aliases),
-        },
-    }
+    return {name: _section(settings, name) for name in _FIELDS}
 
 
-def _write_disk(settings: Settings) -> None:
-    path = settings.prefs_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(".partial")
-    partial.unlink(missing_ok=True)
-    with partial.open("w", encoding="utf-8") as f:
-        json.dump(describe(settings), f, ensure_ascii=False, indent=2)
-    os.replace(partial, path)
+def _read_disk(settings: Settings) -> dict[str, Any]:
+    if not settings.prefs_path.exists():
+        return {}
+    try:
+        raw = json.loads(settings.prefs_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("读取 preferences.json 失败，使用默认参数：%s", exc)
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def load_saved(settings: Settings) -> None:
-    """启动时读取 data/preferences.json；文件不存在或损坏时保留默认值并记录日志。"""
+    """启动时读取 data/preferences.json。哪一项不对就只忽略那一项，不能因此起不来。"""
+    saved = _read_disk(settings)
+    for name, fields in _FIELDS.items():
+        section = saved.get(name)
+        for key, val in section.items() if isinstance(section, dict) else ():
+            if key not in fields:
+                continue
+            field, check = fields[key]
+            try:
+                setattr(settings, field, check(val))
+            except (ValueError, HTTPException) as exc:
+                logger.warning("preferences.json 里的 %s.%s 不对，已忽略：%s", name, key, getattr(exc, "detail", exc))
+
+
+def _save(settings: Settings, name: str, body: dict[str, Any]) -> None:
+    """body 里没提的保持不变。先写文件再生效：没写成的话，页面上看到的和重启后用的不能是两样。"""
+    changed = {key: check(body[key]) for key, (_, check) in _FIELDS[name].items() if key in body}
+    saved = {k: v for k, v in _read_disk(settings).items() if k in _FIELDS}
+    saved[name] = {**_section(settings, name), **changed}
+
     path = settings.prefs_path
-    if not path.exists():
-        return
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("not a JSON object")
-        bak = raw.get("backup")
-        if isinstance(bak, dict):
-            if "enabled" in bak:
-                settings.backup_enabled = bool(bak["enabled"])
-            if "interval_days" in bak:
-                settings.backup_interval_days = _as_checked_int(bak["interval_days"], "备份间隔", 1, 30)
-            if "hour" in bak:
-                settings.backup_hour = _as_checked_int(bak["hour"], "备份时间", 0, 23)
-            if "keep_days" in bak:
-                settings.backup_keep_days = _as_checked_int(bak["keep_days"], "保留天数", 7, 365)
-        rules = raw.get("rules")
-        if isinstance(rules, dict):
-            if "large_transfer_yuan" in rules:
-                settings.large_transfer_yuan = _as_checked_int(rules["large_transfer_yuan"], "转账核对阈值", 20, 100000)
-            if "major_expense_yuan" in rules:
-                settings.major_expense_yuan = _as_checked_int(rules["major_expense_yuan"], "大额支出分界线", 20, 100000)
-            if "review_expire_hours" in rules:
-                settings.review_expire_hours = _as_checked_int(rules["review_expire_hours"], "存疑自动转正时长", 0, 720)
-            if "couple_aliases" in rules and isinstance(rules["couple_aliases"], list):
-                settings.couple_aliases = clean_aliases(rules["couple_aliases"])
-    except (OSError, ValueError, TypeError) as exc:
-        logger.warning("读取 preferences.json 失败，使用默认参数：%s", exc)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_suffix(".partial")
+    partial.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(partial, path)
+    for key, val in changed.items():
+        setattr(settings, _FIELDS[name][key][0], val)
 
 
 def save_backup_schedule(settings: Settings, body: dict[str, Any]) -> str:
-    enabled = bool(body.get("enabled", True))
-    interval_days = _as_checked_int(body.get("interval_days", settings.backup_interval_days), "备份频率", 1, 30)
-    if interval_days not in VALID_INTERVALS:
-        raise ValueError("备份频率支持每天、每 3 天、每 7 天或每 14 天")
-    hour = _as_checked_int(body.get("hour", settings.backup_hour), "执行时间", 0, 23)
-    keep_days = _as_checked_int(body.get("keep_days", settings.backup_keep_days), "保留天数", 7, 365)
-    if keep_days not in VALID_KEEP_DAYS:
-        raise ValueError("保留天数支持 7、14、30、90 或 180 天")
-
-    settings.backup_enabled = enabled
-    settings.backup_interval_days = interval_days
-    settings.backup_hour = hour
-    settings.backup_keep_days = keep_days
-    _write_disk(settings)
-
-    if not enabled:
-        return "关闭了每日自动备份"
-    freq = "每天" if interval_days == 1 else f"每 {interval_days} 天"
-    return f"自动备份设为：{freq} {hour:02d}:00 后运行，完整保留最近 {keep_days} 天"
+    _save(settings, "backup", body)
+    if not settings.backup_enabled:
+        return "关闭了自动备份"
+    days = settings.backup_interval_days
+    freq = "每天" if days == 1 else f"每 {days} 天"
+    return f"自动备份设为：{freq} {settings.backup_hour:02d}:00 后运行，完整保留最近 {settings.backup_keep_days} 天"
 
 
 def save_rule_prefs(settings: Settings, body: dict[str, Any]) -> str:
-    transfer_yuan = _as_checked_int(
-        body.get("large_transfer_yuan", settings.large_transfer_yuan), "个人转账待核对阈值", 20, 100000
+    _save(settings, "rules", body)
+    hours = settings.review_expire_hours
+    return (
+        f"更新记账规则参数：个人转账 ≥¥{settings.large_transfer_yuan} 核对，统计大额 ≥¥{settings.major_expense_yuan}，"
+        f"存疑{f' {hours} 小时自动消标' if hours else '不自动消标'}"
     )
-    major_yuan = _as_checked_int(
-        body.get("major_expense_yuan", settings.major_expense_yuan), "大额支出分界线", 20, 100000
-    )
-    expire_hours = _as_checked_int(
-        body.get("review_expire_hours", settings.review_expire_hours), "存疑自动转正时长", 0, 720
-    )
-    if expire_hours not in VALID_EXPIRE_HOURS:
-        raise ValueError("存疑自动转正时长请选择预设项")
-
-    raw_aliases = body.get("couple_aliases", settings.couple_aliases)
-    if not isinstance(raw_aliases, list):
-        raise ValueError("家人互转称呼必须是数组")
-    aliases = clean_aliases(raw_aliases)
-
-    settings.large_transfer_yuan = transfer_yuan
-    settings.major_expense_yuan = major_yuan
-    settings.review_expire_hours = expire_hours
-    settings.couple_aliases = aliases
-    _write_disk(settings)
-
-    exp_txt = "不自动消标" if expire_hours == 0 else f"{expire_hours} 小时自动消标"
-    return f"更新记账规则参数：个人转账 ≥¥{transfer_yuan} 核对，统计大额 ≥¥{major_yuan}，存疑 {exp_txt}"

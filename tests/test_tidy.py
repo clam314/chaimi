@@ -358,6 +358,39 @@ async def test_recognizing_again_does_not_repeat_refunds():
         assert await e.total() == 76 and await outcomes(e, job) == ["refund_matched"]
 
 
+async def test_emptying_the_trash_does_not_bring_bills_back():
+    """回收站清空之后，重传有重叠的截图、重新识别，删掉的账都不能自己冒出来；想要的话可以一行行重新记。"""
+    async with env() as e:
+        image = [bill(at(2, "08:00"), 5, "早餐铺"), bill(at(2, "09:00"), 30, "超市")]
+        job = await e.images(image)
+        gone = next(b for b in await bills(e) if b["merchant"] == "超市")
+        await e.req("DELETE", f"/expenses/{gone['id']}", 200)
+        assert (await e.req("POST", "/storage/cleanup", 200, json={"older_than_days": 0}))["purged_bills"] == 1
+
+        again = await e.images(image)
+        assert again["skipped_overlap"] == 2 and await e.total() == 5
+        await recheck(e, job, image)
+        assert await e.total() == 5 and await outcomes(e, job) == ["recorded", "recorded"]
+
+        row = next(r for r in await rows(e, job) if r["merchant"] == "超市")
+        assert row["action"] == "record", "已经清掉的恢复不了，给的是重新记"
+        done = await e.req("POST", f"/inbox/rows/{row['id']}/resolve", 200, json={"action": "record"})
+        assert await e.total() == 35 and done["expense"]["id"] != gone["id"]
+        assert next(r for r in await rows(e, job) if r["merchant"] == "超市")["action"] == ""
+
+
+async def test_rows_whose_bill_was_wiped_can_be_recognized_again():
+    """早先的一版清理时把账单整条删掉了，那些行没有账单可对照，重新识别时不能出错。"""
+    async with env() as e:
+        image = [bill(at(2, "08:00"), 5, "早餐铺"), bill(at(2, "09:00"), 30, "超市")]
+        job = await e.images(image)
+        with e.db.session() as c:
+            c.execute("DELETE FROM expenses WHERE merchant = '超市'")
+        assert [r["action"] for r in await rows(e, job) if r["merchant"] == "超市"] == ["record"]
+        await recheck(e, job, image)
+        assert await e.total() == 35 and await outcomes(e, job) == ["recorded", "recorded"]
+
+
 async def test_failed_recheck_leaves_the_results_alone():
     async with env() as e:
         job = await e.images([bill(at(1, "10:00"), 10, "店")], [bill(at(1, "11:00"), 20, "店二")])

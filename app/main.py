@@ -53,8 +53,8 @@ from app.ledger import (
     merge_expense,
     normalize_occurred_at,
     restore_expense,
+    rule_limits,
     save_merchant_rule,
-    yuan_to_cents,
 )
 from app.pipeline import InboxProcessor
 
@@ -269,7 +269,7 @@ async def api_expenses_list(request: Request) -> JSONResponse:
     db: Database = request.app.state.db
     qp = request.query_params
 
-    where = []
+    where = ["e.purged_at = ''"]  # 从回收站里清掉的，哪里都不再列出来
     params: list[Any] = []
 
     status_filter = qp.get("status", "active").strip()
@@ -324,7 +324,7 @@ async def api_expenses_list(request: Request) -> JSONResponse:
         where.append(f"instr(lower({columns}), lower(?)) > 0")
         params.append(kw)
 
-    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+    where_sql = "WHERE " + " AND ".join(where)
     order = "e.updated_at DESC, e.id DESC" if qp.get("sort") == "updated" else "e.occurred_at DESC, e.id DESC"
     limit = min(5000, max(1, as_int(qp.get("limit", "100"), "limit")))
     offset = max(0, as_int(qp.get("offset", "0"), "offset"))
@@ -527,7 +527,6 @@ async def api_expense_resolve(request: Request) -> JSONResponse:
     )
 
 
-MAJOR_CENTS = 30000  # 统计页里单笔到了 300 元算大额
 FIXED_CATEGORY = "固定账单"
 
 
@@ -1021,6 +1020,7 @@ async def api_merchant_rules_create(request: Request) -> JSONResponse:
     db: Database = request.app.state.db
     body = await json_body(request)
     pattern = str(body.get("pattern") or "").strip()
+    min_cents, max_cents = rule_limits(body)
     with db.session(actor) as conn:
         rid = save_merchant_rule(
             conn,
@@ -1028,8 +1028,8 @@ async def api_merchant_rules_create(request: Request) -> JSONResponse:
             resolve_category_id(conn, body.get("category_id"), body.get("category_name")),
             str(body.get("default_note") or "").strip(),
             match_type=str(body.get("match_type") or "contains"),
-            min_cents=yuan_to_cents(body["min_amount_yuan"]) if body.get("min_amount_yuan") else None,
-            max_cents=yuan_to_cents(body["max_amount_yuan"]) if body.get("max_amount_yuan") else None,
+            min_cents=min_cents,
+            max_cents=max_cents,
         )
         _log_rule(conn, rid)
     return JSONResponse({"id": rid, "pattern": pattern}, status_code=201)
@@ -1058,18 +1058,7 @@ async def api_merchant_rules_update(request: Request) -> JSONResponse:
             if "default_note" in body
             else old["default_note"]
         )
-        min_cents = (
-            (yuan_to_cents(body["min_amount_yuan"]) if body.get("min_amount_yuan") not in (None, "") else None)
-            if "min_amount_yuan" in body
-            else old["min_amount_cents"]
-        )
-        max_cents = (
-            (yuan_to_cents(body["max_amount_yuan"]) if body.get("max_amount_yuan") not in (None, "") else None)
-            if "max_amount_yuan" in body
-            else old["max_amount_cents"]
-        )
-        if min_cents is not None and max_cents is not None and min_cents > max_cents:
-            raise LedgerError("最小金额不能大于最大金额")
+        min_cents, max_cents = rule_limits(body, old)
         conflict = conn.execute(
             """
             SELECT id FROM merchant_rules
@@ -1106,14 +1095,23 @@ async def api_merchant_rules_delete(request: Request) -> JSONResponse:
 
 
 async def api_export_csv(request: Request) -> StreamingResponse:
+    """导出计入总支出的账单，不给条件就是全部：?month=（某月或某年）、?from=&to=（日期，含当天）、?user_id="""
     require_admin(request)
     db: Database = request.app.state.db
-    month = _period_param(request.query_params.get("month", ""))
+    qp = request.query_params
+    month = _period_param(qp.get("month", ""))
     where = "WHERE e.status = 'active'"
     params: list[Any] = []
     if month:
         where += " AND e.occurred_at LIKE ?"
         params.append(f"{month}%")
+    for name, compare in (("from", ">="), ("to", "<=")):
+        if day := qp.get(name, "").strip():
+            where += f" AND substr(e.occurred_at, 1, 10) {compare} ?"
+            params.append(day)
+    if qp.get("user_id"):
+        where += " AND e.user_id = ?"
+        params.append(as_int(qp["user_id"], "user_id"))
 
     with db.session() as conn:
         rows = conn.execute(

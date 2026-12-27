@@ -7,13 +7,15 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import sqlite3
 import stat
 import tempfile
 import zipfile
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from unittest.mock import patch
 
 import httpx
@@ -21,7 +23,8 @@ from test_accounts import BOB, _old_ledger, bearer, names
 from test_ai_setup import chat_reply, fake_provider
 from test_business_rules import PASSWORD, at, bill, env, run_tests
 
-from app import ai, backup
+from app import admin_prefs, admin_stats, ai, backup
+from app.config import Settings
 from app.db import CST, SCHEMA_VERSION, Database
 
 COFFEE = {"amount_yuan": 9, "category_name": "日常吃喝"}
@@ -508,9 +511,17 @@ async def test_history_can_be_filtered_and_expanded():
         await e.req("GET", "/activity/99999", 404)
 
 
+@asynccontextmanager
+async def today_is(day: str) -> AsyncIterator[None]:
+    """后台统计以为今天是这一天，免得真过了年测试就不成立。"""
+    with patch.object(admin_stats, "datetime", wraps=datetime) as fake:
+        fake.now.return_value = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=CST)
+        yield
+
+
 async def test_admin_stats_matrix_and_structure():
     """后台跨月统计：分类×月份矩阵、热力异常高亮、固定/日常/大额三层切分，且不把启用前的空白月算进月均。"""
-    async with env() as e:
+    async with env() as e, today_is("2026-12-27"):
         bob_id = (await names(e))["小波"]
         bob = await e.join(user_id=bob_id)
 
@@ -552,79 +563,167 @@ async def test_admin_stats_matrix_and_structure():
 
         only_bob = await e.req("GET", f"/admin/stats?window=2026&user_id={bob_id}")
         assert len(only_bob["months"]) == 12 and only_bob["summary"]["total_yuan"] == 1200.0
+        assert only_bob["effective_months"] == 2, "TA 11 月才开始记账，月均不能连 10 月也算进来"
+
+        # 日期填到明年的一笔，不能把整张表推到明年去；只看明年时，按记了账的月份算平均
+        await e.manual(50, "2027-08-01 12:00:00", note="预付的营地")
+        shifted = await e.req("GET", "/admin/stats?window=6m")
+        assert shifted["months"][-1]["ym"] == "2026-12" and shifted["summary"]["total_yuan"] == 2910.0
+        assert (await e.req("GET", "/admin/stats?window=2027"))["summary"]["monthly_avg_yuan"] == 50
+
+        # 导出的和页面上看的是同一批账
+        async def exported(query: str) -> int:
+            r = await e.client.get(f"/api/v1/export/csv?{query}", headers=e.hdr)
+            assert r.status_code == 200, r.text
+            return len(r.text.strip().splitlines()) - 1
+
+        assert await exported("") == 9 and await exported("from=2026-07-01&to=2026-12-31") == 8
+        assert await exported(f"from=2026-07-01&to=2026-12-31&user_id={bob_id}") == 1
+        assert await exported("from=2026-12-05&to=2026-12-05") == 1, "起止两天都算在内"
         await e.req("GET", "/admin/stats?window=bad", 400)
         await e.req("GET", "/admin/stats?user_id=9999", 400)
 
 
-async def test_backup_schedule_snapshot_actions_and_storage_cleanup():
-    """自动备份策略动态调整、单份历史快照下载与删除、回收站与无引用截图清理。"""
-    from app import backup
+def run_at(keeper: Any, text: str) -> bool:
+    """到了这个时间，会不会自动备份。"""
+    with patch.object(backup, "datetime", wraps=datetime) as fake:
+        fake.now.return_value = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=CST)
+        return keeper.run_if_due()
 
+
+async def test_backup_schedule_and_snapshot_actions():
+    """自动备份策略动态调整，单份历史快照下载与删除。"""
     async with env() as e:
-        # 1. 修改自动备份策略（每 3 天 22:00 后运行，保留 14 天）并持久化
-        st = await e.req("PUT", "/backups/schedule", 200, json={"enabled": True, "interval_days": 3, "hour": 22, "keep_days": 14})
-        assert st["schedule"] == {"enabled": True, "interval_days": 3, "hour": 22, "keep_days": 14}
-        await e.req("PUT", "/backups/schedule", 400, json={"enabled": True, "interval_days": 5, "hour": 22, "keep_days": 14})
+        # 每 3 天 22:00 后运行，保留 14 天
+        plan = {"enabled": True, "interval_days": 3, "hour": 22, "keep_days": 14}
+        assert (await e.req("PUT", "/backups/schedule", 200, json=plan))["schedule"] == plan
+        await e.req("PUT", "/backups/schedule", 400, json={**plan, "interval_days": 5})
 
         keeper = e.app.state.backups
+        assert not run_at(keeper, "2026-06-01 21:50"), "没到 22:00 不触发"
+        assert run_at(keeper, "2026-06-01 22:05"), "到了 22:00 触发首次自动备份"
+        assert not run_at(keeper, "2026-06-02 22:30"), "间隔 3 天，第 2 天不触发"
+        assert not run_at(keeper, "2026-06-03 23:00"), "第 3 天仍差 1 天"
+        assert run_at(keeper, "2026-06-04 22:10"), "满 3 天再次触发"
 
-        def run_at(text: str) -> bool:
-            now_dt = datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=CST)
-            with patch.object(backup, "datetime", wraps=datetime) as fake:
-                fake.now.return_value = now_dt
-                return keeper.run_if_due()
-
-        assert not run_at("2026-06-01 21:50"), "没到 22:00 不触发"
-        assert run_at("2026-06-01 22:05"), "到了 22:00 触发首次自动备份"
-        assert not run_at("2026-06-02 22:30"), "间隔 3 天，第 2 天不触发"
-        assert not run_at("2026-06-03 23:00"), "第 3 天仍差 1 天"
-        assert run_at("2026-06-04 22:10"), "满 3 天再次触发"
-
-        await e.req("PUT", "/backups/schedule", 200, json={"enabled": False, "interval_days": 3, "hour": 22, "keep_days": 14})
-        assert not run_at("2026-06-10 23:00"), "关闭自动备份后不再定时触发"
+        await e.req("PUT", "/backups/schedule", 200, json={"enabled": False})
+        assert not run_at(keeper, "2026-06-10 23:00"), "关闭自动备份后不再定时触发"
+        assert (await e.req("PUT", "/backups/schedule", 200, json={"keep_days": 14}))["schedule"] == {
+            **plan, "enabled": False,
+        }, "没提到的保持不变，不能顺带又打开"
 
         # 重启后策略仍然保留
-        e.restart()
-        after_restart = await e.req("GET", "/backups")
-        assert after_restart["schedule"] == {"enabled": False, "interval_days": 3, "hour": 22, "keep_days": 14}
-        assert len(after_restart["files"]) == 2
+        fresh = Settings(data_dir=e.cfg.data_dir)
+        admin_prefs.load_saved(fresh)
+        assert admin_prefs.describe(fresh)["backup"] == {**plan, "enabled": False}
 
-        # 2. 单份快照下载与删除
-        first_name = after_restart["files"][0]["name"]
-        dl = await e.client.get(f"/api/v1/backups/{first_name}/download", headers=e.hdr)
-        assert dl.status_code == 200 and dl.content[:16] == b"SQLite format 3\x00"
-        after_del = await e.req("DELETE", f"/backups/{first_name}", 200)
-        assert len(after_del["files"]) == 1
+        # 单份快照下载与删除。拿走一份旧的，不算把现在的账本存到了别处
+        latest, older = [f["name"] for f in (await e.req("GET", "/backups"))["files"]]
+        for name, counts in ((older, False), (latest, True)):
+            dl = await e.client.get(f"/api/v1/backups/{name}/download", headers=e.hdr)
+            assert dl.status_code == 200 and dl.content[:16] == b"SQLite format 3\x00"
+            assert bool((await e.req("GET", "/backups"))["copied_at"]) == counts
+        assert len((await e.req("DELETE", f"/backups/{latest}", 200))["files"]) == 1
 
-        # 3. 回收站与无引用截图清理（保留正常账单及合并去重线索）
+
+async def test_backup_missed_overnight_is_made_up_the_next_morning():
+    """设在深夜、到点时总是关着机的，第二天开机就要补上，不能永远等不到。"""
+    async with env() as e:
+        keeper, cfg = e.app.state.backups, e.cfg
+        cfg.backup_hour = 22
+        assert not run_at(keeper, "2026-06-02 08:00"), "刚装好，还没到过点，没有错过什么"
+        with e.db.session() as c:
+            c.execute("UPDATE users SET created_at = '2026-06-01 10:00:00'")
+        assert run_at(keeper, "2026-06-02 08:00"), "昨晚 22 点关着机，今天早上补"
+        assert not run_at(keeper, "2026-06-02 21:00"), "补过了，到今晚之前不再备份"
+        assert run_at(keeper, "2026-06-03 07:30") and not run_at(keeper, "2026-06-03 12:00")
+
+        cfg.backup_interval_days = 3
+        assert not run_at(keeper, "2026-06-05 21:59"), "上次补的是 2 号那一次，下一次该是 5 号 22 点"
+        assert run_at(keeper, "2026-06-05 22:00")
+
+
+async def test_storage_cleanup_keeps_what_dedup_and_records_need():
+    """清空回收站：看不到也恢复不了，但那几行还在，识别记录也还在；只删真正用不着的截图。"""
+    async with env() as e:
         kept = await e.manual(60, at(1, "10:00"), note="保留的")
         trashed = await e.manual(45, at(1, "11:00"), note="删掉的")
         await e.req("DELETE", f"/expenses/{trashed['id']}", 200)
 
-        orphan_rel = "2026-01/orphan.jpg"
-        kept_rel = "2026-01/kept.jpg"
-        (e.cfg.uploads_dir / "2026-01").mkdir(parents=True, exist_ok=True)
-        (e.cfg.uploads_dir / orphan_rel).write_bytes(b"orphan-image-bytes")
-        (e.cfg.uploads_dir / kept_rel).write_bytes(b"kept-image-bytes")
+        uploads = e.cfg.uploads_dir / "2026-01"
+        uploads.mkdir(parents=True)
+        for name in ("orphan.jpg", "kept.jpg", "just-uploaded.jpg"):
+            (uploads / name).write_bytes(b"0123456789")
+            if name != "just-uploaded.jpg":
+                os.utime(uploads / name, (1_700_000_000, 1_700_000_000))
         with e.db.session() as c:
-            c.execute("UPDATE expenses SET image_path = ? WHERE id = ?", (kept_rel, kept["id"]))
-            # 作为合并线索的 deleted 行不能被清除
+            c.execute("UPDATE expenses SET image_path = '2026-01/kept.jpg' WHERE id = ?", (kept["id"],))
+            # 并到别的账单上的，在回收站里也看得到，要一起清掉
             c.execute(
                 "INSERT INTO expenses (user_id, amount_cents, occurred_at, category_id, status, duplicate_of_id, created_at, updated_at)"
                 " VALUES (1, 6000, '2026-01-01 10:00:00', 2, 'deleted', ?, '2026-01-01 10:00:00', '2026-01-01 10:00:00')",
                 (kept["id"],),
             )
+            # 放弃的任务：一条什么都没认出来，一条已经扣过一笔退款
+            for n in (1, 2):
+                c.execute(
+                    "INSERT INTO inbox_jobs (id, user_id, input_type, status, created_at, updated_at)"
+                    " VALUES (?, 1, 'images', 'discarded', '2026-01-01 10:00:00', '2026-01-01 10:00:00')", (n,)
+                )
+            c.execute(
+                "INSERT INTO inbox_rows (inbox_job_id, bill_key, item_json, outcome, created_at)"
+                " VALUES (2, '1|2026-01-01|100|x', '{}', 'refund_matched', '2026-01-01 10:00:00')"
+            )
 
-        pre_st = (await e.req("GET", "/backups"))["storage"]
-        assert pre_st["trash_count"] == 1 and pre_st["orphan_images_count"] == 1
+        before = (await e.req("GET", "/backups"))["storage"]
+        assert (before["trash_count"], before["discarded_jobs_count"], before["orphan_images_count"]) == (2, 1, 1)
+        await e.req("POST", "/storage/cleanup", 400, json={"older_than_days": -1})
+        month = await e.req("POST", "/storage/cleanup", 200, json={"older_than_days": 30})
+        assert (month["purged_bills"], month["purged_jobs"], month["purged_images"]) == (1, 1, 1), "刚删的那笔先留着"
+        assert month["freed_bytes"] == 10
+        assert sorted(p.name for p in uploads.iterdir()) == ["just-uploaded.jpg", "kept.jpg"], "可能正在上传的不能删"
 
-        clean = await e.req("POST", "/storage/cleanup", 200, json={"older_than_days": 0})
-        assert clean["purged_bills"] == 1 and clean["purged_images"] == 1 and clean["freed_bytes"] == len(b"orphan-image-bytes")
-        assert not (e.cfg.uploads_dir / orphan_rel).exists()
-        assert (e.cfg.uploads_dir / kept_rel).exists()
+        rest = await e.req("POST", "/storage/cleanup", 200, json={"older_than_days": 0})
+        assert rest["purged_bills"] == 1 and rest["backup"]["storage"]["trash_count"] == 0
+        assert (await e.req("GET", "/expenses?status=deleted"))["total_count"] == 0
+        assert (await e.req("GET", "/expenses?status=all"))["total_count"] == 1
         with e.db.session() as c:
-            merged_trail = c.execute("SELECT COUNT(*) FROM expenses WHERE status = 'deleted' AND duplicate_of_id IS NOT NULL").fetchone()[0]
-            assert merged_trail == 1, "合并线索保留完好"
+            assert c.execute("SELECT COUNT(*) FROM expenses WHERE status = 'deleted'").fetchone()[0] == 2
+            assert c.execute("SELECT id FROM inbox_jobs").fetchall()[0][0] == 2
+        assert await e.total() == 60
+
+        assert "清掉" in (await e.req("POST", f"/expenses/{trashed['id']}/restore", 409))["error"]
+        deletion = next(i for i in (await e.req("GET", "/activity?topic=expense"))["items"] if "删掉的" in i["title"])
+        assert not deletion["can_undo"], "恢复不了的就不要给按钮"
+        assert "清掉" in (await e.req("POST", f"/activity/{deletion['id']}/undo", 409))["error"]
+        assert await e.total() == 60
+
+
+async def test_preferences_are_saved_one_section_at_a_time():
+    """只改备份计划，不能把 .env 里的家人称呼也定死；文件写坏了一项，只丢那一项。"""
+    async with env() as e:
+        path = e.cfg.prefs_path
+        await e.req("PUT", "/backups/schedule", 200, json={"hour": 5})
+        assert set(json.loads(path.read_text(encoding="utf-8"))) == {"backup"}
+        fresh = Settings(data_dir=e.cfg.data_dir, couple_aliases=["孩他爸"])
+        admin_prefs.load_saved(fresh)
+        assert fresh.couple_aliases == ["孩他爸"] and fresh.backup_hour == 5
+
+        with patch.object(admin_prefs.os, "replace", side_effect=OSError(28, "No space left on device")):
+            await e.req("PUT", "/preferences", 500, json={"major_expense_yuan": 800})
+        assert (await e.req("GET", "/preferences"))["rules"]["major_expense_yuan"] == 300, "没存下来的不能先生效"
+        for bad in ({"major_expense_yuan": "很多"}, {"major_expense_yuan": 300.5}, {"review_expire_hours": 5}):
+            await e.req("PUT", "/preferences", 400, json=bad)
+
+        path.write_text(json.dumps({
+            "backup": {"hour": 99, "keep_days": 90},
+            "rules": {"couple_aliases": ["微信支付"], "large_transfer_yuan": 500},
+        }), encoding="utf-8")
+        fresh = Settings(data_dir=e.cfg.data_dir)
+        admin_prefs.load_saved(fresh)
+        assert (fresh.backup_hour, fresh.backup_keep_days, fresh.large_transfer_yuan) == (3, 90, 500)
+        path.write_text("不是 JSON", encoding="utf-8")
+        admin_prefs.load_saved(Settings(data_dir=e.cfg.data_dir))
 
 
 async def test_rule_preferences_and_merchant_rule_editing():
@@ -666,6 +765,15 @@ async def test_rule_preferences_and_merchant_rule_editing():
         rules = (await e.req("GET", "/merchant-rules"))["rules"]
         edited = next(r for r in rules if r["id"] == made["id"])
         assert edited["category_name"] == "车与交通" and edited["max_amount_cents"] == 5000 and edited["default_note"] == "临时停车"
+
+        # 新建和修改对金额条件的看法要一样：最低填 0 就是不限，最高填 0 没有意义
+        for method, path, ok in (("POST", "/merchant-rules", 201), ("PATCH", f"/merchant-rules/{made['id']}", 200)):
+            body = {"pattern": f"金额条件{method}", "category_id": cats["孩子"]}
+            await e.req(method, path, 400, json={**body, "max_amount_yuan": 0})
+            await e.req(method, path, 400, json={**body, "min_amount_yuan": 9, "max_amount_yuan": 8})
+            await e.req(method, path, ok, json={**body, "min_amount_yuan": 0, "max_amount_yuan": ""})
+            rule = next(r for r in (await e.req("GET", "/merchant-rules"))["rules"] if r["pattern"] == body["pattern"])
+            assert (rule["min_amount_cents"], rule["max_amount_cents"]) == (None, None)
 
 
 if __name__ == "__main__":

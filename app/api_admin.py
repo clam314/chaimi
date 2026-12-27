@@ -20,7 +20,7 @@ from app.activity import log
 from app.ai import check_model
 from app.api_common import as_int, json_body, require_admin
 from app.auth import Actor
-from app.backup import DOWNLOADED, BackupError, BackupKeeper
+from app.backup import DOWNLOADED, BackupError, BackupKeeper, list_backups
 from app.config import AIModel
 from app.db import CST
 
@@ -151,9 +151,12 @@ async def api_backup_schedule(request: Request) -> JSONResponse:
 async def api_backup_file_download(request: Request) -> FileResponse:
     """单独下载备份清单里的某一份历史账本快照（.db）。"""
     actor = require_admin(request)
-    target = restore._find(request.app.state.settings, request.path_params["name"])
+    settings = request.app.state.settings
+    target = restore._find(settings, request.path_params["name"])
+    # 下载的是最新那份，才算把账本存到了别处；拿走一份很久以前的，该提醒的还得提醒
+    is_latest = target in list_backups(settings, "daily")[-1:]
     with request.app.state.db.session(actor) as conn:
-        log(conn, "account", DOWNLOADED)
+        log(conn, "account", DOWNLOADED if is_latest else f"下载了旧备份 {target.path.name}")
     return FileResponse(
         target.path,
         media_type="application/octet-stream",

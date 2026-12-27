@@ -323,8 +323,12 @@ def _compare_with_last_time(
     if not items:
         return [], []  # 什么都没认出来，多半是这次没看清，上次的结果都留着
     marks = ", ".join("?" * len(_SETTLED))
+    # 早先的一版清理回收站时会把账单整条删掉，那些行已经没有账单可以对照，也重新判断
     conn.execute(
-        f"DELETE FROM inbox_rows WHERE inbox_job_id = ? AND file_index IS ? AND outcome NOT IN ({marks})",
+        f"""
+        DELETE FROM inbox_rows WHERE inbox_job_id = ? AND file_index IS ?
+          AND (outcome NOT IN ({marks}) OR (expense_id IS NULL AND outcome != 'refund_matched'))
+        """,
         (job["id"], file_index, *_SETTLED),
     )
     # 没标出自哪张图的旧行也拿来对照，对上了就归到这张图
@@ -334,6 +338,7 @@ def _compare_with_last_time(
             f"""
             SELECT * FROM inbox_rows
             WHERE inbox_job_id = ? AND (file_index IS ? OR file_index IS NULL) AND outcome IN ({marks})
+              AND (expense_id IS NOT NULL OR outcome = 'refund_matched')
             """,
             (job["id"], file_index, *_SETTLED),
         )
