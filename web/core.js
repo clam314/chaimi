@@ -120,7 +120,22 @@ export async function api(path, { json, ...options } = {}) {
   return data;
 }
 
-/** 下载文件。主屏幕全屏模式下直接打开文件会没有返回键，iPhone 上优先用系统分享面板存到“文件”。 */
+/** iPhone 和 iPad。iPad 默认自称 Mac，靠能不能多点触控分辨。 */
+const isAppleMobile = () =>
+  /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+
+function downloadFile(file) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+/**
+ * 下载文件。iPhone 主屏幕全屏模式下直接打开文件会没有返回键，所以那边用系统分享面板存到“文件”。
+ * 别的设备一律直接下载：电脑和安卓的 Chrome 也说自己能分享，真分享 .zip、.md 时却会拒绝。
+ */
 export async function saveFile(path, filename, type) {
   const resp = await request(path);
   if (!resp.ok) {
@@ -128,22 +143,18 @@ export async function saveFile(path, filename, type) {
     throw new Error(data.error || `下载失败 (${resp.status})`);
   }
   const file = new File([await resp.blob()], filename, { type });
-  if (!navigator.canShare?.({ files: [file] })) {
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(file);
-    link.download = file.name;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+  if (!isAppleMobile() || !navigator.canShare?.({ files: [file] })) {
+    downloadFile(file);
     return;
   }
-  const share = () =>
+  const share = (onBlocked) =>
     navigator.share({ files: [file] }).catch((err) => {
       if (err.name === "AbortError") return;
       if (err.name !== "NotAllowedError") throw err;
-      // 文件大、下载久了，系统会忘记这是用户点出来的，需要再点一下
-      showToast("文件准备好了", "保存", guarded(share), 60000);
+      onBlocked();
     });
-  await share();
+  // 文件大、下载久了，系统会忘记这是用户点出来的，需要再点一下；还是不让分享就直接下载，不能反复弹同一条
+  await share(() => showToast("文件准备好了", "保存", guarded(() => share(() => downloadFile(file))), 60000));
 }
 
 export async function copyText(text) {
