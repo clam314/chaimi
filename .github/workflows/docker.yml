@@ -24,6 +24,11 @@ concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: true
 
+# 默认会把触发人的邮箱等信息打进运行日志和构建记录，仓库公开后谁都能看，两样都关掉
+env:
+  BUILDX_METADATA_PROVENANCE: disabled
+  DOCKER_BUILD_SUMMARY: false
+
 jobs:
   image:
     runs-on: ubuntu-latest
