@@ -24,12 +24,9 @@ export function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-export function todayStr() {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+/** 服务器和账本统一用北京时间（UTC+8），手机在别的时区也按北京时间算今天/昨天。 */
+export function todayStr(deltaDays = 0) {
+  return new Date(Date.now() + (8 * 3600 + deltaDays * 86400) * 1000).toISOString().slice(0, 10);
 }
 
 /** 是不是从主屏幕图标打开的。iPhone 上它和 Safari 各存各的登录状态。 */
@@ -216,7 +213,7 @@ document.addEventListener("keydown", (e) => {
   let pulled = 0;
 
   sheet.addEventListener("touchstart", (e) => {
-    let inside = e.target.closest("input, textarea, select"); // 在输入框里拖是选字
+    let inside = e.target.closest("input, textarea, select, audio"); // 在输入框或语音进度条里拖不触发下拉关弹窗
     for (let el = e.target; el && !inside; el = el === sheet ? null : el.parentElement) inside = el.scrollTop > 0; // 还没翻到顶
     from = inside || e.touches.length > 1 ? null : e.touches[0].clientY;
     pulled = 0;

@@ -381,7 +381,7 @@ function renderMembers() {
         ${avatar(m.name)}
         <div class="row-main">
           <strong>${memberTitle(m)}</strong>
-          <div class="hint-text">${m.payment_aliases.length ? `支付昵称：${escapeHtml(m.payment_aliases.join("、"))}` : "没有填支付昵称"}</div>
+          <div class="hint-text">${m.payment_aliases.length ? `支付昵称：${escapeHtml(m.payment_aliases.join("、"))}` : "没有填支付昵称"} · 语音：${m.voice_mode === "confirm" ? "先确认再入账" : "直接入账"}</div>
         </div>
         <div class="btn-row">
           ${button("编辑", "edit-member", m.id)}
@@ -503,13 +503,21 @@ function openMemberForm(m) {
         <option value="member">成员：记账、改账、核对</option>
         <option value="admin" ${m.role === "admin" ? "selected" : ""}>管理员：还能进这个后台</option>
       </select>
+    </div>
+    <div class="field-group">
+      <label for="member-voice-mode">语音记账方式</label>
+      <select id="member-voice-mode">
+        <option value="direct">直接入账：说完即进收件箱异步识别，记完可一键撤销</option>
+        <option value="confirm" ${m.voice_mode === "confirm" ? "selected" : ""}>先确认再入账：先识别出金额和分类，本人核对后再入账</option>
+      </select>
     </div>`;
   openForm({ title: `编辑「${escapeHtml(m.name)}」`, body, submit: "保存" }, async () => {
     const role = $("member-role").value;
+    const voiceMode = $("member-voice-mode").value;
     const losesAccess = isMe(m) && m.role === "admin" && role !== "admin";
     if (losesAccess && !window.confirm("把自己改成普通成员后，就进不了这个后台了。确定吗？")) return;
     const aliases = $("member-aliases").value.split(/[、,，;；\n]/);
-    const json = { name: $("member-name").value, payment_aliases: aliases, role };
+    const json = { name: $("member-name").value, payment_aliases: aliases, role, voice_mode: voiceMode };
     await api(`/api/v1/members/${m.id}`, { method: "PATCH", json });
     if (losesAccess) return location.reload();
     closeModal();
@@ -591,10 +599,18 @@ function renderAi() {
     ? state.jobs
         .map((j) => {
           const canAct = ["pending", "waiting_retry", "failed"].includes(j.status);
-          const thumb = j.files.length
-            ? `<img src="${escapeHtml(j.files[0].url)}" class="record-thumb" loading="lazy" alt="" />`
-            : `<span class="record-thumb record-thumb-text">${UI_ICONS.sparkle}</span>`;
-          const titleText = j.files.length ? `${j.files.length} 张截图` : `「${j.raw_text_input}」`;
+          const thumb =
+            j.input_type === "images" && j.files.length
+              ? `<img src="${escapeHtml(j.files[0].url)}" class="record-thumb" loading="lazy" alt="" />`
+              : `<span class="record-thumb record-thumb-text">${j.input_type === "voice" ? UI_ICONS.mic : UI_ICONS.sparkle}</span>`;
+          const titleText =
+            j.input_type === "images"
+              ? `${j.files.length} 张截图`
+              : j.input_type === "voice"
+                ? j.raw_text_input
+                  ? `语音「${j.raw_text_input}」`
+                  : "1 条语音"
+                : `「${j.raw_text_input}」`;
           return `
             <div class="rule-row ajob-row">
               <div class="ajob-left">
@@ -671,6 +687,17 @@ async function openJobDetail(jobId) {
   const shotsHtml = job.files
     .map((f) => {
       const fRows = job.rows.filter((r) => r.file_index === f.file_index);
+      if (job.input_type === "voice") {
+        return `
+          <div class="record-shot record-shot-voice">
+            <div class="record-shot-head">
+              <strong>原始录音</strong>
+              <audio controls preload="metadata" src="${escapeHtml(f.url)}" class="voice-audio-player"></audio>
+            </div>
+            ${canRecheck ? button("重新识别", "recheck-job-shot", `${job.id}:${f.file_index}`) : ""}
+          </div>
+          ${fRows.map(rowLine).join("")}`;
+      }
       const title = job.files.length > 1 ? `第 ${f.file_index + 1} 张截图` : "上传原图";
       return `
         <div class="record-shot">

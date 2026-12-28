@@ -592,6 +592,8 @@ async def api_device_revoke(request: Request) -> JSONResponse:
 
 # === 成员（管理员） ===
 
+VOICE_MODES = {"direct": "直接入账", "confirm": "先确认再入账"}
+
 
 async def api_members_list(request: Request) -> JSONResponse:
     require_admin(request)
@@ -601,7 +603,7 @@ async def api_members_list(request: Request) -> JSONResponse:
     with request.app.state.db.session() as conn:
         members = conn.execute(
             """
-            SELECT u.id, u.name, u.role, u.payment_aliases, u.password_hash != '' AS has_password, u.disabled_at,
+            SELECT u.id, u.name, u.role, u.voice_mode, u.payment_aliases, u.password_hash != '' AS has_password, u.disabled_at,
                    COUNT(DISTINCT t.token_hash) AS device_count, COALESCE(MAX(t.last_seen_at), '') AS last_seen_at,
                    (SELECT COUNT(*) FROM passkeys p WHERE p.user_id = u.id) AS passkey_count
             FROM users u LEFT JOIN auth_tokens t ON t.user_id = u.id AND t.expires_at > ?
@@ -702,6 +704,12 @@ async def api_member_update(request: Request) -> JSONResponse:
                 raise HTTPException(status_code=409, detail=admin_guard)
             conn.execute("UPDATE users SET role = ? WHERE id = ?", (body["role"], user_id))
             log(conn, "account", f"把「{name}」设为{ROLE_NAMES[body['role']]}")
+
+        if "voice_mode" in body and body["voice_mode"] != member["voice_mode"]:
+            if body["voice_mode"] not in VOICE_MODES:
+                raise HTTPException(status_code=400, detail="voice_mode 只能是 direct 或 confirm")
+            conn.execute("UPDATE users SET voice_mode = ? WHERE id = ?", (body["voice_mode"], user_id))
+            log(conn, "account", f"「{name}」的语音记账方式改为：{VOICE_MODES[body['voice_mode']]}")
 
         if "disabled" in body and bool(body["disabled"]) != bool(member["disabled_at"]):
             if body["disabled"] and user_id == actor.user_id:

@@ -16,9 +16,10 @@ import {
 } from "./core.js";
 import { loadHints } from "./hints.js";
 import { UI_ICONS, getCategoryVisual } from "./icons.js";
-import { ledgerChanged, orderNote, when, yuan } from "./parts.js";
+import { ledgerChanged, offerUndo, orderNote, when, yuan } from "./parts.js";
 import { openRecord, openRecords } from "./records.js";
 import { cancelPicking, isPicking, syncPicks, togglePick } from "./tidy.js";
+import { initVoiceRecorder } from "./voice.js";
 
 const LAST_CAT_KEY = "jz_last_cat_id";
 
@@ -158,14 +159,7 @@ const BACKDATE_KEEP_MS = 30 * 60000;
 let manualDateSetOn = "";
 let manualDateUsedAt = 0;
 
-function offsetDayStr(deltaDays) {
-  const d = new Date();
-  d.setDate(d.getDate() + deltaDays);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
+const offsetDayStr = (deltaDays) => todayStr(deltaDays);
 
 const yesterdayStr = () => offsetDayStr(-1);
 
@@ -609,6 +603,7 @@ document.addEventListener("keydown", (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (!$("modal-backdrop").classList.contains("hidden")) return;
   if (!document.querySelector("#tab-record.active")) return;
+  if ($("inbox-drop-bar")?.classList.contains("is-recording")) return;
   if (e.target === $("manual-note-input") && e.key === "Enter") {
     e.preventDefault();
     if (evalExpression(state.calcExpr) > 0) submitManualExpense();
@@ -729,6 +724,11 @@ $("inbox-file-input").addEventListener("change", async (e) => {
   }
 });
 
+initVoiceRecorder({
+  onDirectQueued: (jobId) => watchInboxJob(jobId),
+  onConfirmed: (res) => loadRecordPulse({ highlightId: res.expenses?.[0]?.id || 0 }),
+});
+
 /* 收件箱：一句话快记 */
 let lastFailedText = null; // { text, requestId }
 $("quick-text-form").addEventListener("submit", async (e) => {
@@ -784,6 +784,33 @@ function announceFinishedJobs(jobs) {
       showToast(`识别暂时没成功，素材已保存${job.status === "waiting_retry" ? "，稍后自动重试" : ""}`, "", null, 5000);
       continue;
     }
+    const viewJob = guarded(async () => {
+      await switchTab("tab-list");
+      await openRecord(job.id);
+    });
+    const isSpoken = job.input_type === "voice";
+    if (!s.inserted_count && !s.refunds_matched && !s.refunds_unmatched && isSpoken) {
+      const heard = job.raw_text_input ? `（「${job.raw_text_input.slice(0, 22)}」）` : "";
+      showToast(`没听出具体支出金额${heard}，未入账`, "查看", viewJob, 8000);
+      continue;
+    }
+    if (
+      (isSpoken || job.input_type === "text") &&
+      s.inserted_count > 0 &&
+      s.batch &&
+      !s.refunds_matched &&
+      !s.refunds_unmatched
+    ) {
+      const prefix = isSpoken ? "语音" : "快记";
+      const preview = s.items_preview || [];
+      const reviewSuffix = s.flagged_review ? `（${s.flagged_review} 笔待核对）` : "";
+      const text =
+        s.inserted_count === 1 && preview[0]
+          ? `${prefix}已记：${preview[0].label} ${yuan(preview[0].amount_yuan)}（${preview[0].category_name}${s.flagged_review ? " · 待核对" : ""}）`
+          : `${prefix}记了 ${s.inserted_count} 笔 共 ${yuan(s.total_yuan)}：${preview.map((p) => p.label).join("、")}${reviewSuffix}`;
+      offerUndo(text, s.batch);
+      continue;
+    }
     const skipped = [];
     if (s.skipped_overlap) skipped.push(`重复 ${s.skipped_overlap}`);
     if (s.skipped_non_expense) skipped.push(`非消费 ${s.skipped_non_expense}`);
@@ -796,10 +823,7 @@ function announceFinishedJobs(jobs) {
     showToast(
       parts.length ? parts.join("，") : "未识别到有效账单，可换张清晰的图或手动记一笔",
       "查看",
-      guarded(async () => {
-        await switchTab("tab-list");
-        await openRecord(job.id);
-      }),
+      viewJob,
       8000
     );
   }
@@ -1012,6 +1036,11 @@ async function loadReviewQueue() {
                 }）</div>`
               : ""
           }
+          ${
+            it.audio_url
+              ? `<audio controls preload="metadata" src="${escapeHtml(it.audio_url)}" class="voice-audio-player mt-8"></audio>`
+              : ""
+          }
           <div class="review-actions">
             ${
               isRefund
@@ -1067,7 +1096,7 @@ async function loadReviewQueue() {
 }
 
 const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const SOURCE_LABELS = { ai_image: "识图", ai_text: "快记", assistant: "助理" };
+const SOURCE_LABELS = { ai_image: "识图", ai_text: "快记", ai_voice: "语音", assistant: "助理" };
 
 const LIST_PAGE_SIZE = 200;
 let listedExpenses = [];

@@ -59,7 +59,7 @@ curl -X POST "{{BASE_URL}}/api/v1/inbox" -H "Authorization: Bearer $CHAIMI_TOKEN
   -F "files=@1.jpg" -F "files=@2.jpg" -F "user_name=成员A"
 ```
 
-图片放在 `files`，可以有多张，`user_name` 写是谁的。不要自己照着图一笔笔 `POST /expenses`，那样不会和以前的截图去重。你拿不到图片原件的话，请对方在手机网页上传。
+图片放在 `files`（可以有多张），如果收到的是原始语音文件也可以用 `-F "audio=@voice.m4a"` 交一条语音，`user_name` 写是谁的。不要自己照着图一笔笔 `POST /expenses`，那样不会和以前的截图去重。你拿不到原件的话，请对方在手机网页上传。
 
 返回的 `job_id` 是这一批的编号，是空的说明这几张以前都交过。接着看 `/meta` 的 `ai.recognizer`：
 

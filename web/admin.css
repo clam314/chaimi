@@ -38,7 +38,7 @@ html { overflow-y: scroll; } /* 栏目有长有短，滚动条一直占着位置
   text-decoration: none;
 }
 .admin-brand img {
-  border-radius: 9px;
+  border-radius: 24%;
   box-shadow: 0 2px 6px rgba(24, 24, 27, 0.12);
 }
 .admin-brand-tag {

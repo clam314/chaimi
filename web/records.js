@@ -46,23 +46,33 @@ function jobStatusBadge(job) {
   return "";
 }
 
+function jobThumb(job) {
+  if (job.input_type === "images" && job.files.length) {
+    return `<img src="${escapeHtml(job.files[0].url)}" class="record-thumb" loading="lazy" alt="" />`;
+  }
+  const icon = job.input_type === "voice" ? UI_ICONS.mic : UI_ICONS.sparkle;
+  return `<span class="record-thumb record-thumb-text">${icon}</span>`;
+}
+
+function jobTitle(job) {
+  if (job.input_type === "images") return `${job.files.length} 张截图`;
+  if (job.input_type === "voice") return job.raw_text_input ? `语音「${escapeHtml(job.raw_text_input)}」` : "1 条语音";
+  return `「${escapeHtml(job.raw_text_input)}」`;
+}
+
 function renderList() {
   const html = `
     <h3>识别记录</h3>
-    <p class="sheet-text">交过的截图和文字都在这里，点开能看到每一行是怎么处理的。</p>
+    <p class="sheet-text">交过的截图、语音和文字都在这里，点开能看到每一行是怎么处理的。</p>
     ${
       jobs
         .map(
           (job) => `
           <button type="button" class="nav-row record-job-row" data-do="open" data-id="${job.id}">
-            ${
-              job.files.length
-                ? `<img src="${escapeHtml(job.files[0].url)}" class="record-thumb" loading="lazy" alt="" />`
-                : `<span class="record-thumb record-thumb-text">${UI_ICONS.sparkle}</span>`
-            }
+            ${jobThumb(job)}
             <span class="nav-row-main">
               <span class="record-job-title">
-                <strong>${job.files.length ? `${job.files.length} 张截图` : `「${escapeHtml(job.raw_text_input)}」`}</strong>
+                <strong>${jobTitle(job)}</strong>
                 ${jobStatusBadge(job)}
               </span>
               <span class="hint-text">${escapeHtml(describeJob(job))}</span>
@@ -71,7 +81,7 @@ function renderList() {
             <span class="nav-row-chevron">${UI_ICONS.chevronRight}</span>
           </button>`
         )
-        .join("") || `<p class="sheet-text">还没有识别过截图或文字。</p>`
+        .join("") || `<p class="sheet-text">还没有识别过截图、语音或文字。</p>`
     }
     ${hasMore ? `<button type="button" id="records-more-btn" class="btn-outline full-width mt-12">加载更早的</button>` : ""}`;
   openModal(html, { name: "records" });
@@ -174,6 +184,17 @@ function partHtml(bill) {
 function shotHtml(job, file) {
   const rows = job.rows.filter((r) => r.file_index === file.file_index);
   const canRecheck = state.ai.recognizer !== "none" && !["pending", "processing", "waiting_retry"].includes(job.status);
+  if (job.input_type === "voice") {
+    return `
+      <div class="record-shot record-shot-voice">
+        <div class="record-shot-head">
+          <strong>原始录音</strong>
+          <audio controls preload="metadata" src="${escapeHtml(file.url)}" class="voice-audio-player"></audio>
+        </div>
+        ${canRecheck ? `<button type="button" class="btn-mini" data-do="recheck" data-id="${file.file_index}">重新识别</button>` : ""}
+      </div>
+      ${rows.map(rowHtml).join("")}`;
+  }
   const title = job.files.length > 1 ? `第 ${file.file_index + 1} 张` : "截图";
   return `
     <div class="record-shot">

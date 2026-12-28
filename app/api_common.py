@@ -80,14 +80,14 @@ def resolve_category_id(conn: Any, category_id: Any = None, category_name: Any =
     keep：账单现在的分类。修改旧账时原样传回来，停用了也照旧。
     """
     found = None
+    cname = str(category_name or "").strip()
     if category_id is not None and str(category_id).strip() != "":
         found = conn.execute("SELECT * FROM categories WHERE id = ?", (as_int(category_id, "category_id"),)).fetchone()
-    if not found and category_name:
-        cname = str(category_name).strip()
+    if not found and cname:
         found = conn.execute("SELECT * FROM categories WHERE name = ?", (cname,)).fetchone()
     if found and (found["is_active"] or found["id"] == keep):
         return found["id"]
-    if category_name:
+    if cname:
         # Fuzzy contains fallback for voice input (e.g. "吃喝" -> "日常吃喝", "交通" -> "车与交通")
         row = conn.execute(
             """
@@ -103,7 +103,7 @@ def resolve_category_id(conn: Any, category_id: Any = None, category_name: Any =
     )
     if found:
         raise HTTPException(status_code=400, detail=f"分类「{found['name']}」已停用，可选：{names}")
-    raise HTTPException(status_code=400, detail=f"找不到分类「{category_name or category_id or ''}」，可选：{names}")
+    raise HTTPException(status_code=400, detail=f"找不到分类「{cname or category_id or ''}」，可选：{names}")
 
 
 def resolve_user_id(conn: Any, default_user_id: int, user_id: Any = None, user_name: Any = None) -> int:
@@ -151,6 +151,7 @@ def member_to_find(conn: Any, name: str) -> int:
 def serialize_expense(row: Any) -> dict[str, Any]:
     d = dict(row)
     img = d.get("image_path") or ""
+    aud = d.get("audio_path") or ""
     return {
         "id": d["id"],
         "external_id": d.get("external_id"),
@@ -174,6 +175,7 @@ def serialize_expense(row: Any) -> dict[str, Any]:
         "source": d["source"],
         "inbox_job_id": d["inbox_job_id"],
         "image_url": f"/api/v1/uploads/{img}" if img else "",
+        "audio_url": f"/api/v1/uploads/{aud}" if aud else "",
         "status": d["status"],
         "needs_review": bool(d["needs_review"]),
         "review_kind": d["review_kind"],

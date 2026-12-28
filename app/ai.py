@@ -44,6 +44,45 @@ def image_type(head: bytes, declared: str) -> str:
     return declared if declared.startswith("image/") else ""
 
 
+_HEIC_BRANDS = (b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1")
+
+
+def audio_type(head: bytes, declared: str) -> str:
+    """按文件头认常见语音格式（m4a/mp4、webm、ogg、wav、mp3、aac、flac、amr），不是音频返回空字符串。"""
+    if not head:
+        return ""
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if head.startswith(b"OggS"):
+        return "audio/ogg"
+    if head.startswith(b"fLaC"):
+        return "audio/flac"
+    if head.startswith(b"#!AMR"):
+        return "audio/amr"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "audio/webm"
+    if head[4:8] == b"ftyp" and head[8:12] not in _HEIC_BRANDS:
+        return "audio/mp4"
+    if head.startswith(b"ID3"):
+        return "audio/mpeg"
+    if len(head) >= 3 and head[0] == 0xFF and not head.startswith(b"\xff\xfe"):
+        if (head[1] & 0xF6) == 0xF0:
+            return "audio/aac"
+        # 校验 MPEG 版本、Layer、码率与采样率保留位，避免把 UTF-16 BOM (0xFF 0xFE) 等二进制/文本误判成 MP3
+        if (
+            (head[1] & 0xE0) == 0xE0
+            and (head[1] & 0x18) != 0x08
+            and (head[1] & 0x06) != 0x00
+            and (head[2] & 0xF0) != 0xF0
+            and (head[2] & 0x0C) != 0x0C
+        ):
+            return "audio/mpeg"
+    base = declared.split(";", 1)[0].strip().lower()
+    if base.startswith("audio/") and not image_type(head, "") and not head.startswith(b"%PDF"):
+        return "audio/mp4" if base in ("audio/x-m4a", "audio/m4a") else base
+    return ""
+
+
 @dataclass
 class ParsedBillItem:
     occurred_at: str
@@ -76,7 +115,7 @@ def describe_ai_error(exc: Exception) -> str:
         return "请求超时"
     if isinstance(exc, httpx.HTTPStatusError):
         code = exc.response.status_code
-        hint = {400: "请求被拒绝（检查模型名、密钥，以及模型能不能看图）", 401: "密钥无效或没填", 403: "密钥无权限或地区受限", 404: "模型不存在或已下线", 429: "额度用尽或请求过快"}
+        hint = {400: "请求被拒绝（检查模型名、密钥，以及模型是否支持看图/听语音）", 401: "密钥无效或没填", 403: "密钥无权限或地区受限", 404: "模型不存在或已下线", 429: "额度用尽或请求过快"}
         return f"HTTP {code} {hint.get(code, '服务异常' if code >= 500 else '')}".strip()
     if isinstance(exc, httpx.HTTPError):
         return "网络连接失败"
@@ -231,6 +270,71 @@ EXTRACT_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 
+def build_voice_extraction_prompt(
+    reference_time: str,
+    categories: list[dict[str, Any]],
+    family_aliases: list[str],
+    extra_user_text: str = "",
+    large_transfer_yuan: int = LARGE_TRANSFER_CENTS // 100,
+) -> str:
+    cat_lines = "\n".join(f"- {c['name']}：{c.get('ai_hint') or ''}" for c in categories)
+    alias_str = "、".join(family_aliases) or "无"
+    text = extra_user_text.strip()
+    note_section = f"\n用户附带的补充文字说明：\n{text}\n" if text else ""
+
+    return f"""你是家庭共同支出记账系统的语音账单解析器。请仔细听输入的语音录音，转写说话人的原话并提取每一笔支出记录，严格输出 JSON。
+
+当前参考时间（录音时间）：{reference_time}
+家庭内部成员昵称（互转过滤参考）：{alias_str}
+
+可选的一级支出分类（category_name 必须严格从以下名称中选一个）：
+{cat_lines}
+{note_section}
+听写与提取规则：
+1. `transcript`（原话转写）：如实转写说话人说的中文内容（可把口语金额规范为阿拉伯数字以便阅读，如“三十八块五”写为“38.5”，去掉“呃、那个”等无意义语气词；若录音静音或全为杂音，填 `""`）。
+2. 口语改口与作废：
+   - 若说话人在同一段录音里当场改口更正（如“买菜38……不对是48块5”、“停车20，哦不对15”），**只按最后更正后的意思输出一条**，严禁把前面的口误数字也当成一笔输出。
+   - 若说话人明确说某笔“算了不记了 / 这笔别记”，则不要输出该笔。
+3. 多笔拆分：一段语音里说了多笔开销（如“早饭15，车充电46，给娃买绘本52”），按语义拆分为多条 `tx_type="expense"` 记录；若一次购物里报出了不同类别物品各自的金额（如“超市花了100，孩子奶粉70，家里拖把30”），也直接按各类金额拆成多条输出，`goods` 始终填 `[]`。
+4. 时间换算：将口语里的相对时间（如“今天”、“昨天”、“前天”、“上周五”、“11月1号”）结合当前参考时间换算为 `YYYY-MM-DD HH:MM:SS`；没说具体几点几分时，时分填 `12:00:00` 且 `has_clock_time` 设为 `false`；没提哪天时填当前参考时间且 `has_clock_time` 设为 `false`。
+5. 归类与备注：归类看**买了什么、花在谁身上**（例如给孩子买的东西一律归孩子），提取简短物品或用途到 `note`（不超过20字），提到店名则填 `merchant`（没提留空 `""`），`raw_excerpt` 填该笔对应的那句原话。
+6. 严禁臆造金额：
+   - 若只说了买什么却没说金额、或金额完全听不清，**不要猜测编造金额**（该笔不放入 `items`，只保留在 `transcript` 中）。
+   - 若金额听清了，但物品或用途发音含糊拿不准，`confidence` 设为 `"low"`，`low_confidence_reason` 填 `"语音物品描述不够清晰，请顺手核对"`。
+   - 若提到收入、还款、提现或转给家人({alias_str})，按对应 `tx_type`（`"income"` / `"repayment"` / `"transfer"`）如实标注；向陌生个人转账 >= {large_transfer_yuan} 元标为 `"transfer"`。
+
+请严格输出如下 JSON 对象结构（不要包含额外解释）：
+{{
+  "transcript": "今天买菜38.5，停车10块",
+  "items": [
+    {{
+      "occurred_at": "YYYY-MM-DD HH:MM:SS",
+      "has_clock_time": false,
+      "amount_yuan": 38.50,
+      "refunded_yuan": 0,
+      "tx_type": "expense",
+      "merchant": "",
+      "note": "买菜",
+      "raw_excerpt": "今天买菜38.5",
+      "category_name": "日常吃喝",
+      "goods": [],
+      "confidence": "high",
+      "low_confidence_reason": ""
+    }}
+  ]
+}}"""
+
+
+VOICE_EXTRACT_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "transcript": {"type": "STRING"},
+        "items": EXTRACT_RESPONSE_SCHEMA["properties"]["items"],
+    },
+    "required": ["transcript", "items"],
+}
+
+
 def _normalize_occurred_at(raw: Any, reference_time: str) -> tuple[str, bool]:
     """返回 (YYYY-MM-DD HH:MM:SS, 是否带有时分)。无法识别的时间退回参考时间。"""
     text = str(raw or "").strip().replace("T", " ")[:19]
@@ -324,6 +428,9 @@ def normalize_parsed_items(
         occ, has_clock = _normalize_occurred_at(it.get("occurred_at"), reference_time)
         if it.get("has_clock_time") is False:
             has_clock = False
+            # 当天没提具体几点几分的（模型按规则填了 12:00:00 占位），取实际提交时刻，避免上午记账显示成未来的中午 12:00
+            if occ[:10] == reference_time[:10]:
+                occ = reference_time
 
         tx_type = str(it.get("tx_type") or "expense").strip().lower()
         if tx_type not in {"expense", "refund", "income", "transfer", "repayment"}:
@@ -408,6 +515,28 @@ async def _call_gemini(
 
 # 已知不接受 response_format 的 (地址, 模型)，记住后不再每次多发一个注定失败的请求
 _NO_JSON_MODE: set[tuple[str, str]] = set()
+# 部分兼容 OpenAI 协议的反代网关不认 input_audio，而是直接透传 data:audio/... 的 image_url
+_AUDIO_AS_DATA_URI: set[tuple[str, str]] = set()
+_AUDIO_FORMATS = {
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/mp4": "mp4",
+    "audio/x-m4a": "m4a",
+    "audio/aac": "aac",
+    "audio/ogg": "ogg",
+    "audio/webm": "webm",
+    "audio/flac": "flac",
+    "audio/amr": "amr",
+}
+
+
+def _openai_media_part(data: bytes, mime: str, audio_as_uri: bool) -> dict[str, Any]:
+    b64 = base64.b64encode(data).decode("ascii")
+    if mime.startswith("audio/") and not audio_as_uri:
+        return {"type": "input_audio", "input_audio": {"data": b64, "format": _AUDIO_FORMATS.get(mime, "mp4")}}
+    return {"type": "image_url", "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{b64}"}}
 
 
 async def _call_openai_compatible(
@@ -417,29 +546,38 @@ async def _call_openai_compatible(
     任何兼容 OpenAI chat/completions 的服务。
 
     各家“兼容”的程度不同，只发送大家都认的字段：不带 temperature（不少新模型只接受默认值，否则报 400）；
-    response_format 被拒绝时去掉重发一次，靠提示词约束输出 JSON。
+    response_format 被拒绝时去掉重发一次，靠提示词约束输出 JSON；
+    音频优先发标准 input_audio，网关不认（400/422）时自动降级试一次 Data URI。
     """
-    content: list[dict[str, Any]] = [
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:{mime or 'image/jpeg'};base64,{base64.b64encode(data).decode('ascii')}"},
-        }
-        for data, mime in images
-    ]
-    content.append({"type": "text", "text": prompt})
-    payload: dict[str, Any] = {"model": model.model, "messages": [{"role": "user", "content": content}]}
     headers = {"Authorization": f"Bearer {model.api_key}"} if model.api_key else {}
     url = f"{model.base_url}/chat/completions"
     key = (model.base_url, model.model)
+    has_audio = any(m.startswith("audio/") for _, m in images)
+
+    def build_payload(audio_as_uri: bool) -> dict[str, Any]:
+        content = [_openai_media_part(data, mime, audio_as_uri) for data, mime in images]
+        content.append({"type": "text", "text": prompt})
+        return {"model": model.model, "messages": [{"role": "user", "content": content}]}
 
     async with httpx.AsyncClient(timeout=timeout, trust_env=_use_env_proxy(model.host)) as client:
+        use_uri = key in _AUDIO_AS_DATA_URI
+        payload = build_payload(use_uri)
         if key not in _NO_JSON_MODE:
-            json_mode = {**payload, "response_format": {"type": "json_object"}}
-            resp = await client.post(url, headers=headers, json=json_mode)
+            resp = await client.post(url, headers=headers, json={**payload, "response_format": {"type": "json_object"}})
         if key in _NO_JSON_MODE or resp.status_code in (400, 422):
             resp = await client.post(url, headers=headers, json=payload)
             if resp.is_success:
                 _NO_JSON_MODE.add(key)
+        if has_audio and not use_uri and resp.status_code in (400, 422):
+            alt_payload = build_payload(True)
+            alt_body = alt_payload if key in _NO_JSON_MODE else {**alt_payload, "response_format": {"type": "json_object"}}
+            resp = await client.post(url, headers=headers, json=alt_body)
+            if not resp.is_success and resp.status_code in (400, 422) and key not in _NO_JSON_MODE:
+                resp = await client.post(url, headers=headers, json=alt_payload)
+                if resp.is_success:
+                    _NO_JSON_MODE.add(key)
+            if resp.is_success:
+                _AUDIO_AS_DATA_URI.add(key)
     resp.raise_for_status()
     return _parse_json_reply(resp.json()["choices"][0]["message"]["content"])
 
@@ -551,6 +689,54 @@ async def parse_with_ai(
     )
     rows, provider = await _ask_models(settings, prompt, images, EXTRACT_RESPONSE_SCHEMA, "items")
     return normalize_parsed_items(rows, reference_time, set(names), default_category_name(names)), provider
+
+
+async def parse_voice_with_ai(
+    settings: Settings,
+    reference_time: str,
+    categories: list[dict[str, Any]],
+    family_aliases: list[str],
+    audio_data: bytes,
+    mime_type: str,
+    extra_user_text: str = "",
+) -> tuple[str, list[ParsedBillItem], str]:
+    """识别一条语音录音，返回 (转写原话, 账单条目, 实际使用的模型)。"""
+    if not categories:
+        raise ValueError("分类表为空")
+    if not settings.ai_models:
+        raise AIUnavailableError("没有配置 AI 模型")
+    names = [c["name"] for c in categories]
+    prompt = build_voice_extraction_prompt(
+        reference_time=reference_time,
+        categories=categories,
+        family_aliases=family_aliases,
+        extra_user_text=extra_user_text,
+        large_transfer_yuan=settings.large_transfer_yuan,
+    )
+    media = [(audio_data, mime_type or "audio/mp4")]
+    errors: list[str] = []
+    reply: Any = None
+    provider = ""
+    for model in settings.ai_models:
+        try:
+            candidate = await _call_model(model, settings.ai_timeout_seconds, prompt, media, VOICE_EXTRACT_RESPONSE_SCHEMA)
+            rows = _rows(candidate, "items")
+            reply, provider = candidate, model.model
+            break
+        except Exception as exc:
+            reason = describe_ai_error(exc)
+            logger.warning("%s (%s) voice call failed: %s (%s)", model.role, model.model, reason, type(exc).__name__)
+            errors.append(f"{model.role}：{reason}")
+    else:
+        raise AIUnavailableError("；".join(errors))
+
+    transcript = _text(reply.get("transcript") if isinstance(reply, dict) else "", 500)
+    items = normalize_parsed_items(rows, reference_time, set(names), default_category_name(names))
+    if transcript:
+        items = [
+            ParsedBillItem(**{**it.__dict__, "raw_excerpt": it.raw_excerpt or transcript[:240]}) for it in items
+        ]
+    return transcript, items, provider
 
 
 RECLASSIFY_RESPONSE_SCHEMA: dict[str, Any] = {

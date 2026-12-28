@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 import sys
 import tempfile
@@ -20,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app import ai, pipeline
+from app.ai import ParsedBillItem
 from app.api_inbox import MAX_UPLOAD_BYTES
 from app.config import AIModel, Settings
 from app.db import CST, Database, now_cst_str
@@ -777,6 +779,174 @@ async def test_hint_month_must_be_a_month():
         for bad in ("2026", "2026-13", "2026-1", "上个月", "2026-11-01"):
             await e.req("POST", "/hints/bills", 400, json={"label": "电费", "month": bad})
         await e.req("POST", "/hints/bills", 200, json={"label": "电费", "month": "2026-11"})
+
+
+async def test_voice_direct_and_confirm_modes_dedup_undo_and_screenshot_collision():
+    m4a_1 = b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00voice1"
+    m4a_2 = b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00voice2"
+    async with env() as e:
+        # 1) 直接入账模式：同一条语音里两笔同额（早饭15、停车15）都保留，重复上传同一文件跳过，支持按 batch 整批撤销
+        parsed_two = [
+            ParsedBillItem(
+                occurred_at=at(0, "08:30"), amount_cents=1500, tx_type="expense", merchant="",
+                note="早饭", raw_excerpt="早饭15", category_name="日常吃喝", confidence="high", has_clock=False,
+            ),
+            ParsedBillItem(
+                occurred_at=at(0, "08:30"), amount_cents=1500, tx_type="expense", merchant="",
+                note="停车", raw_excerpt="停车15", category_name="车与交通", confidence="high", has_clock=False,
+            ),
+        ]
+        with patch("app.pipeline.parse_voice_with_ai", return_value=("早饭15，停车15", parsed_two, "gemini-4-hydrogen")):
+            r1 = await e.req("POST", "/inbox", files=[("audio", ("a.m4a", m4a_1, "audio/mp4"))], data={"sync": "1"})
+            assert r1["inserted_count"] == 2 and await e.total() == 30
+            dup_file = await e.req("POST", "/inbox", files=[("audio", ("a.m4a", m4a_1, "audio/mp4"))])
+            assert dup_file["status"] == "duplicate_file_skipped"
+
+        job1 = (await e.req("GET", f"/inbox/{r1['job_id']}"))["job"]
+        batch1 = job1["summary"]["batch"]
+        assert batch1 and len(job1["summary"]["items_preview"]) == 2 and job1["summary"]["total_yuan"] == 30
+        await e.req("POST", f"/activity/{batch1}/undo", 200)
+        assert await e.total() == 0
+
+        # 2) 先确认再入账模式：voice-preview 不落库、不留文件；修改金额后 voice-confirm 落库并留存音频，幂等防重提
+        preview_parsed = [
+            ParsedBillItem(
+                occurred_at=at(0, "12:00"), amount_cents=4000, tx_type="expense", merchant="特来电",
+                note="", raw_excerpt="特来电充电40", category_name="日常吃喝", confidence="high", has_clock=False,
+            ),
+            ParsedBillItem(
+                occurred_at=at(0, "12:00"), amount_cents=20000, tx_type="transfer", merchant="老婆",
+                note="", raw_excerpt="转给老婆200", category_name="日常吃喝", confidence="high", has_clock=False,
+            ),
+        ]
+        files_before = set(e.cfg.uploads_dir.rglob("*.*"))
+        with patch("app.api_inbox.parse_voice_with_ai", return_value=("特来电充电40，转给老婆200", preview_parsed, "gemini-4-hydrogen")):
+            pv = await e.req("POST", "/inbox/voice-preview", 200, files=[("audio", ("b.m4a", m4a_2, "audio/mp4"))])
+        assert pv["transcript"] == "特来电充电40，转给老婆200" and pv["skipped_non_expense"] == 1
+        assert len(pv["items"]) == 1 and pv["items"][0]["category_name"] == "车与交通" and pv["items"][0]["note"] == "汽车充电"
+        assert await e.total() == 0 and set(e.cfg.uploads_dir.rglob("*.*")) == files_before, "预览阶段不写账本也不存文件"
+
+        # 用户在预览框里把听错的 40 改成 46 后确认入账
+        edited_items = json.dumps(
+            [{"amount_yuan": 46, "category_id": pv["items"][0]["category_id"], "note": "汽车充电", "merchant": "特来电", "occurred_at": at(0, "12:00")}],
+            ensure_ascii=False,
+        )
+        form_data = {"transcript": pv["transcript"], "items": edited_items, "request_id": "vcfm-test-1"}
+        c1 = await e.req("POST", "/inbox/voice-confirm", 201, files=[("audio", ("b.m4a", m4a_2, "audio/mp4"))], data=form_data)
+        c2 = await e.req("POST", "/inbox/voice-confirm", 200, files=[("audio", ("b.m4a", m4a_2, "audio/mp4"))], data=form_data)
+        assert c1["job_id"] == c2["job_id"] and await e.total() == 46
+        assert c1["expenses"][0]["source"] == "ai_voice" and c1["expenses"][0]["audio_url"].endswith(".m4a")
+        # 同一个 request_id 改了金额重发必须报 409，不能悄悄返回旧的那笔
+        changed_items = json.dumps(
+            [{"amount_yuan": 99, "category_id": pv["items"][0]["category_id"], "note": "汽车充电"}],
+            ensure_ascii=False,
+        )
+        await e.req(
+            "POST", "/inbox/voice-confirm", 409,
+            files=[("audio", ("b.m4a", m4a_2, "audio/mp4"))],
+            data={"transcript": pv["transcript"], "items": changed_items, "request_id": "vcfm-test-1"},
+        )
+
+        # 3) 白天语音记过 46 元，晚上上传微信账单截图又出现同一天 46 元 -> 自动拦截挂起防重复算进总支出
+        await e.images([bill(at(0, "12:03"), 46, "特来电新能源", category_name="车与交通")])
+        assert await e.total() == 46
+        q = await e.queue()
+        assert len(q) == 1 and q[0]["review_kind"] == "duplicate" and q[0]["duplicate_of_id"] == c1["expenses"][0]["id"]
+        await e.resolve(q[0]["id"], "merge_into_existing")
+        assert await e.total() == 46
+
+        # 4) 语音识别记录：重新识别不会把上次听错的转写喂回去，被跳过行点「还是记上」不会把音频路径塞进 image_url
+        m4a_3 = b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00voice3"
+        first_try = [
+            ParsedBillItem(
+                occurred_at=at(0, "14:00"), amount_cents=2000, tx_type="income", merchant="",
+                note="红包", raw_excerpt="抢红包20", category_name="日常吃喝", confidence="high", has_clock=False,
+            )
+        ]
+        with patch("app.pipeline.parse_voice_with_ai", return_value=("抢红包20", first_try, "gemini-4-hydrogen")):
+            r3 = await e.req("POST", "/inbox", files=[("audio", ("c.m4a", m4a_3, "audio/mp4"))], data={"sync": "1"})
+        row3 = (await e.req("GET", f"/inbox/{r3['job_id']}"))["job"]["rows"][0]
+        rec_res = await e.req("POST", f"/inbox/rows/{row3['id']}/resolve", 200, json={"action": "record"})
+        assert rec_res["expense"]["image_url"] == "" and rec_res["expense"]["audio_url"].endswith(".m4a")
+
+        seen_hints: list[str] = []
+        async def fake_recheck_voice(**kwargs: Any) -> tuple[str, list[ParsedBillItem], str]:
+            seen_hints.append(kwargs.get("extra_user_text", ""))
+            return "买咖啡20", [
+                ParsedBillItem(
+                    occurred_at=at(0, "14:00"), amount_cents=2000, tx_type="expense", merchant="",
+                    note="咖啡", raw_excerpt="买咖啡20", category_name="日常吃喝", confidence="high", has_clock=False,
+                )
+            ], "gemini-4-hydrogen"
+
+        with patch("app.pipeline.parse_voice_with_ai", side_effect=fake_recheck_voice):
+            await e.req("POST", f"/inbox/{r3['job_id']}/recheck", 200, json={"file_index": 0})
+        assert seen_hints == [""], "重新识别不能被上一次听错的转写文字带偏"
+        assert (await e.req("GET", f"/inbox/{r3['job_id']}"))["job"]["raw_text_input"] == "买咖啡20"
+
+        # 5) 当天没提具体几点几分时（模型填了 12:00:00 占位且 has_clock_time=false），应取实际提交时刻而非中午 12:00
+        norm = ai.normalize_parsed_items(
+            [{**bill("2026-12-29 12:00:00", 15, note="早饭"), "has_clock_time": False}],
+            "2026-12-29 08:25:10", {"日常吃喝"}, "日常吃喝",
+        )
+        assert norm[0].occurred_at == "2026-12-29 08:25:10" and norm[0].has_clock is False
+
+        # 6) 语音重识别：第一次听错金额（16 -> 46）甚至连物品词都改了（买菜16 -> 买葱46），不能翻倍多记一笔，应标 differs 由人一键更正；
+        #    重识别若偶发返回空，既不抹掉原转写，也不把文件计数清零导致重传重复入账
+        m4a_4 = b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00voice4"
+        before_total = await e.total()
+        misheard = [
+            ParsedBillItem(
+                occurred_at=at(0, "15:00"), amount_cents=1600, tx_type="expense", merchant="",
+                note="买菜", raw_excerpt="买菜16", category_name="日常吃喝", confidence="high", has_clock=False,
+            )
+        ]
+        with patch("app.pipeline.parse_voice_with_ai", return_value=("买菜16", misheard, "gemini-4-hydrogen")):
+            r4 = await e.req(
+                "POST", "/inbox",
+                files=[("audio", ("d.m4a", m4a_4, "audio/mp4"))],
+                data={"sync": "1", "request_id": "voc-req-4"},
+            )
+        assert await e.total() == before_total + 16
+        # 同一个 request_id 换了不同语音内容重发必须 409，不能悄悄吞掉新语音
+        m4a_other = b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00voice-other"
+        await e.req(
+            "POST", "/inbox", 409,
+            files=[("audio", ("e.m4a", m4a_other, "audio/mp4"))],
+            data={"request_id": "voc-req-4"},
+        )
+        corrected_hear = [
+            ParsedBillItem(
+                occurred_at=at(1, "12:00"), amount_cents=4600, tx_type="expense", merchant="",
+                note="买葱", raw_excerpt="昨天买葱46", category_name="日常吃喝", confidence="high", has_clock=False,
+            )
+        ]
+        with patch("app.pipeline.parse_voice_with_ai", return_value=("昨天买葱46", corrected_hear, "gemini-4-hydrogen")):
+            await e.req("POST", f"/inbox/{r4['job_id']}/recheck", 200, json={"file_index": 0})
+        assert await e.total() == before_total + 16, "重听金额不同时先保留原账并标 differs，绝不翻倍记成 16+46"
+        row4 = (await e.req("GET", f"/inbox/{r4['job_id']}"))["job"]["rows"][0]
+        assert row4["outcome"] == "differs" and row4["action"] == "correct"
+        await e.req("POST", f"/inbox/rows/{row4['id']}/resolve", 200, json={"action": "correct"})
+        assert await e.total() == before_total + 46
+
+        # 重识别偶发返回空结果：保留已有转写文字与去重哈希，不会让同一段录音重传再记一遍
+        with patch("app.pipeline.parse_voice_with_ai", return_value=("", [], "gemini-4-hydrogen")):
+            await e.req("POST", f"/inbox/{r4['job_id']}/recheck", 200, json={"file_index": 0})
+        job4 = (await e.req("GET", f"/inbox/{r4['job_id']}"))["job"]
+        assert job4["raw_text_input"] == "昨天买葱46"
+        dup4 = await e.req("POST", "/inbox", files=[("audio", ("d.m4a", m4a_4, "audio/mp4"))])
+        assert dup4["status"] == "duplicate_file_skipped"
+
+        # 7) 分类解析边界：传入已停用的 category_id 同时附带 category_name 时能按名称平滑兜底（不抛 500），纯空白名称报 400
+        cats = (await e.req("GET", "/meta"))["categories"]
+        disabled_cat = next(c for c in cats if c["name"] == "服饰美妆")
+        await e.req("PATCH", f"/categories/{disabled_cat['id']}", 200, json={"is_active": False})
+        fb = await e.req(
+            "POST", "/expenses", 201,
+            json={"amount_yuan": 12, "category_id": disabled_cat["id"], "category_name": "交通", "note": "地铁"},
+        )
+        assert fb["expense"]["category_name"] == "车与交通"
+        await e.req("POST", "/expenses", 400, json={"amount_yuan": 12, "category_name": "   "})
 
 
 def run_tests(namespace: dict[str, Any]) -> None:

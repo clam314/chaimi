@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Coroutine
 
-from app.ai import AIUnavailableError, ParsedBillItem, default_category_name, parse_with_ai
+from app.ai import AIUnavailableError, ParsedBillItem, default_category_name, parse_voice_with_ai, parse_with_ai
 from app.auth import Actor
 from app.config import Settings
 from app.db import CST, Database, now_cst_str
@@ -102,8 +102,8 @@ def ingest_parsed_items(
     """
     now, user_id = now_cst_str(), job["user_id"]
     files = json.loads(job["files_json"] or "[]")
-    from_image = bool(files)
-    image_path = files[file_index]["rel_path"] if file_index is not None else ""
+    from_image = job["input_type"] == "images"
+    image_path = files[file_index]["rel_path"] if (from_image and file_index is not None) else ""
     summary: dict[str, Any] = {**EMPTY_SUMMARY, "inserted_ids": []}
 
     def keep(item: ParsedBillItem, outcome: str, expense_id: int | None = None) -> None:
@@ -255,6 +255,26 @@ def row_item(row: sqlite3.Row) -> ParsedBillItem:
     return ParsedBillItem(**json.loads(row["item_json"]))
 
 
+def preview_classify(conn: sqlite3.Connection, item: ParsedBillItem) -> tuple[int, str, str]:
+    """预览阶段只读归类（不累加商户规则命中次数），返回 (分类 ID, 分类名, 备注)。"""
+    cats = conn.execute("SELECT id, name FROM categories WHERE is_active = 1 ORDER BY sort_order, id").fetchall()
+    by_id = {r["id"]: r["name"] for r in cats}
+    category_id = active_category_id(conn, item.category_name)
+    if category_id is None:
+        category_id = active_category_id(conn, default_category_name([r["name"] for r in cats]))
+    if item.parts:
+        return category_id, by_id[category_id], item.note
+    rule = match_merchant_rule(conn, item.merchant, item.note, item.amount_cents)
+    if rule and rule["origin"] != "user":
+        bounded = rule["min_amount_cents"] is not None or rule["max_amount_cents"] is not None
+        if item.note and item.confidence == "high" and not bounded:
+            rule = None
+    if not rule:
+        return category_id, by_id[category_id], item.note
+    cid = rule["category_id"] if rule["category_id"] in by_id else category_id
+    return cid, by_id[cid], item.note or rule["default_note"]
+
+
 def classify(conn: sqlite3.Connection, item: ParsedBillItem) -> tuple[int, str, dict[str, Any] | None]:
     """这一行该归到哪个分类，返回 (分类 ID, 备注, 用上的商户规则)。"""
     category_id = active_category_id(conn, item.category_name)  # 识别之后分类可能停用了，不能再往里记
@@ -287,6 +307,7 @@ def insert_expense(
 ) -> int:
     """把识别出的一行记成账单。review 是状态和要问人的事，不传就是直接计入。"""
     now, from_image = now_cst_str(), job["input_type"] == "images"
+    source = {"images": "ai_image", "voice": "ai_voice"}.get(job["input_type"], "ai_text")
     values = {
         "user_id": job["user_id"],
         "amount_cents": item.net_cents,
@@ -296,7 +317,7 @@ def insert_expense(
         "merchant": item.merchant,
         "note": note,
         "raw_excerpt": item.raw_excerpt,
-        "source": "ai_image" if from_image else "ai_text",
+        "source": source,
         "inbox_job_id": job["id"],
         "image_path": image_path,
         "bill_key": _key(job["user_id"], item) if from_image else "",
@@ -400,6 +421,11 @@ def _compare_with_last_time(
     for score, i, rid in likeness:
         if score and -i not in found and -rid not in found.values():
             found[-i] = -rid
+    # 单句语音只认出一笔支出、重听还是只有一笔支出：即便物品词和金额都重听变了，也是同一句的不同听写，标 differs 由人拍板而不是翻倍记两笔
+    if not found and job["input_type"] == "voice" and len(items) == 1 and len(before) == 1:
+        only_rid, only_old = next(iter(before.items()))
+        if _item_kind(items[0]) == _item_kind(only_old) == "expense":
+            found[0] = only_rid
 
     todo: list[ParsedBillItem] = []
     same: list[tuple[int, ParsedBillItem]] = []
@@ -440,26 +466,30 @@ def _compare_with_last_time(
     return todo, same
 
 
+def _item_kind(item: ParsedBillItem) -> str:
+    return "expense" if item.voided or item.tx_type == "transfer" else item.tx_type
+
+
 def _likeness(a: ParsedBillItem, b: ParsedBillItem) -> int:
     """两次识别里的两行有多像是同一行，0 是不像。"""
-
-    def kind(item: ParsedBillItem) -> str:
-        return "expense" if item.voided or item.tx_type == "transfer" else item.tx_type
-
     same_time = a.occurred_at[:16] == b.occurred_at[:16]
     same_day = a.occurred_at[:10] == b.occurred_at[:10]
     same_shop = merchants_compatible(a.merchant, b.merchant)
-    if kind(a) != kind(b) or not (same_day or same_shop):
+    if _item_kind(a) != _item_kind(b) or not (same_day or same_shop):
         return 0
     if a.amount_cents == b.amount_cents:
         return 16 + 8 * same_time + 4 * same_day + 2 * same_shop + (a.note == b.note)
-    # 金额不同的，要时间和店名都对得上，才算是同一行看错了金额
-    return int(same_time and same_shop and a.has_clock and b.has_clock and a.merchant != "" and b.merchant != "")
+    # 金额不同的：要么具体时分和店名都对得上（截图行看错数字），要么同天同店且备注写的是同一样东西（如语音无时分重听改了金额）
+    if same_time and same_shop and a.has_clock and b.has_clock and a.merchant != "" and b.merchant != "":
+        return 2
+    if same_day and same_shop and a.note != "" and b.note != "" and merchants_compatible(a.note, b.note):
+        return 1
+    return 0
 
 
-def tally(conn: sqlite3.Connection, job_id: int) -> dict[str, int]:
-    """一个任务到现在为止，一共记了几笔、跳过几行。"""
-    total = dict(EMPTY_SUMMARY)
+def tally(conn: sqlite3.Connection, job_id: int) -> dict[str, Any]:
+    """一个任务到现在为止，一共记了几笔、跳过几行，以及记进去的摘要。"""
+    total: dict[str, Any] = dict(EMPTY_SUMMARY)
     for r in conn.execute(
         "SELECT outcome, COUNT(*) AS n FROM inbox_rows WHERE inbox_job_id = ? GROUP BY outcome", (job_id,)
     ):
@@ -471,6 +501,23 @@ def tally(conn: sqlite3.Connection, job_id: int) -> dict[str, int]:
     total["flagged_review"] = conn.execute(
         "SELECT COUNT(*) FROM expenses WHERE inbox_job_id = ? AND needs_review = 1", (job_id,)
     ).fetchone()[0]
+    bills = conn.execute(
+        """
+        SELECT e.amount_cents, e.note, e.merchant, c.name AS category_name
+        FROM expenses e JOIN categories c ON c.id = e.category_id
+        WHERE e.inbox_job_id = ? AND e.status != 'deleted' ORDER BY e.id
+        """,
+        (job_id,),
+    ).fetchall()
+    total["total_yuan"] = round(sum(b["amount_cents"] for b in bills) / 100, 2)
+    total["items_preview"] = [
+        {
+            "label": b["note"] or b["merchant"] or b["category_name"],
+            "category_name": b["category_name"],
+            "amount_yuan": round(b["amount_cents"] / 100, 2),
+        }
+        for b in bills[:3]
+    ]
     return total
 
 
@@ -478,20 +525,28 @@ def add_summary(total: dict[str, Any], part: dict[str, Any]) -> dict[str, Any]:
     return {k: int(total.get(k, 0)) + int(part.get(k, 0)) for k in EMPTY_SUMMARY}
 
 
-def save_tally(conn: sqlite3.Connection, job_id: int) -> None:
+def save_tally(conn: sqlite3.Connection, job_id: int, batch: int | None = None) -> None:
     total = tally(conn, job_id)
+    if batch is None:
+        old = conn.execute("SELECT result_json FROM inbox_jobs WHERE id = ?", (job_id,)).fetchone()
+        prev = json.loads((old["result_json"] if old else "") or "{}")
+        batch = prev.get("batch")
+    if batch and total["inserted_count"]:
+        total["batch"] = batch
     conn.execute(
         "UPDATE inbox_jobs SET parsed_count = ?, result_json = ? WHERE id = ?",
-        (total["inserted_count"], json.dumps(total), job_id),
+        (total["inserted_count"], json.dumps(total, ensure_ascii=False), job_id),
     )
 
 
-def save_progress(conn: sqlite3.Connection, job_id: int, files: list[dict[str, Any]], provider: str) -> None:
+def save_progress(
+    conn: sqlite3.Connection, job_id: int, files: list[dict[str, Any]], provider: str, batch: int | None = None
+) -> None:
     conn.execute(
         "UPDATE inbox_jobs SET files_json = ?, provider_used = ?, updated_at = ? WHERE id = ?",
         (json.dumps(files, ensure_ascii=False), provider, now_cst_str(), job_id),
     )
-    save_tally(conn, job_id)
+    save_tally(conn, job_id, batch=batch)
 
 
 class InboxProcessor:
@@ -549,12 +604,30 @@ class InboxProcessor:
         self, job: sqlite3.Row, categories: list[dict[str, Any]], aliases: list[str]
     ) -> dict[str, Any]:
         job_id = job["id"]
+        is_voice = job["input_type"] == "voice"
         files: list[dict[str, Any]] = json.loads(job["files_json"] or "[]")
-        # 一句话 = 1 个处理单元；多张截图 = 每张一个单元，独立识别、独立落库，失败时只重试没成功的那几张
+        # 一句话 = 1 个处理单元；语音 = 1 个音频单元；多张截图 = 每张一个单元，独立识别、独立落库，失败时只重试没成功的那几张
         units: list[int | None] = [i for i, f in enumerate(files) if not f.get("done")] if files else [None]
         sem = asyncio.Semaphore(IMAGE_CONCURRENCY)
 
-        async def parse(unit: int | None) -> tuple[list[ParsedBillItem], str]:
+        async def parse(unit: int | None) -> tuple[str, list[ParsedBillItem], str]:
+            if is_voice and unit is not None:
+                path = self.settings.uploads_dir / files[unit]["rel_path"]
+                if not path.is_file():
+                    raise FileNotFoundError(files[unit].get("orig_name") or "语音")
+                mime = files[unit].get("mime_type") or "audio/mp4"
+                # 重新识别时不要把上次转写出的 raw_text_input 当补充说明喂回去，免得上次听错的字继续带偏模型
+                hint_text = "" if files[unit].get("again") else (job["raw_text_input"] or "")
+                async with sem:
+                    return await parse_voice_with_ai(
+                        settings=self.settings,
+                        reference_time=job["created_at"],
+                        categories=categories,
+                        family_aliases=aliases,
+                        audio_data=path.read_bytes(),
+                        mime_type=mime,
+                        extra_user_text=hint_text,
+                    )
             image: tuple[Path, str] | None = None
             if unit is not None:
                 path = self.settings.uploads_dir / files[unit]["rel_path"]
@@ -562,7 +635,7 @@ class InboxProcessor:
                     raise FileNotFoundError(files[unit].get("orig_name") or "图片")
                 image = (path, files[unit].get("mime_type") or "image/jpeg")
             async with sem:
-                return await parse_with_ai(
+                items, used = await parse_with_ai(
                     settings=self.settings,
                     reference_time=job["created_at"],
                     categories=categories,
@@ -570,6 +643,7 @@ class InboxProcessor:
                     image_file=image,
                     raw_text=job["raw_text_input"] or "",
                 )
+                return "", items, used
 
         results = await asyncio.gather(*(parse(u) for u in units), return_exceptions=True)
 
@@ -581,19 +655,25 @@ class InboxProcessor:
             try:
                 if isinstance(result, BaseException):
                     raise result
-                items, used = result
+                transcript, items, used = result
                 after = [dict(f) for f in files]
-                if unit is not None:
-                    after[unit].update(done=True, item_count=len(items))
-                    after[unit].pop("again", None)
-                # 入库与“该图已完成”的标记在同一事务内提交，进程中途退出也不会重复入账
+                # 入库与“该图/该语音已完成”的标记在同一事务内提交，进程中途退出也不会重复入账
                 with self.db.session(MODEL_ACTOR) as conn:
+                    if is_voice and (transcript or (files[unit].get("again") and items)):
+                        conn.execute("UPDATE inbox_jobs SET raw_text_input = ? WHERE id = ?", (transcript, job_id))
                     part = ingest_parsed_items(conn, self.settings, job, unit, items)
-                    save_progress(conn, job_id, after, used)
+                    if unit is not None:
+                        kept_cnt = conn.execute(
+                            "SELECT COUNT(*) FROM inbox_rows WHERE inbox_job_id = ? AND file_index = ?",
+                            (job_id, unit),
+                        ).fetchone()[0]
+                        after[unit].update(done=True, item_count=max(len(items), kept_cnt))
+                        after[unit].pop("again", None)
+                    save_progress(conn, job_id, after, used, batch=conn.batch())
                 files, provider, run_summary = after, used, add_summary(run_summary, part)
             except FileNotFoundError as exc:
-                files[unit]["done"] = True  # 原图已不在磁盘上，重试也没有意义
-                errors.append(f"原图已丢失：{exc}")
+                files[unit]["done"] = True  # 原文件已不在磁盘上，重试也没有意义
+                errors.append(f"{'原录音' if is_voice else '原图'}已丢失：{exc}")
             except AIUnavailableError as exc:
                 failed = True
                 errors.append(str(exc))

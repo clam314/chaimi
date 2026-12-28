@@ -1,6 +1,6 @@
 // 几个页面都要用的部分：时间和账单的说法、撤销、密码框、退出登录、服务器状况、设备列表、操作记录。
 
-import { $, api, escapeHtml, forgetLegacyToken, guarded, showToast, state } from "./core.js";
+import { $, api, escapeHtml, forgetLegacyToken, guarded, showToast, state, todayStr } from "./core.js";
 
 export const DAY_MS = 86400000;
 
@@ -9,7 +9,7 @@ export const post = (path, json = {}) => api(`/api/v1${path}`, { method: "POST",
 /* ================= 时间 ================= */
 
 /** 服务器给的时间都是北京时间，手机在别的时区也要按北京时间算是哪一天。 */
-const serverToday = () => new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+const serverToday = () => todayStr();
 
 /** 从服务器时间到现在过了多少毫秒 */
 export const elapsed = (text) => Date.now() - new Date(`${text.replace(" ", "T")}+08:00`);
@@ -120,13 +120,13 @@ const isBackupLate = ({ last_at: lastAt, schedule }) =>
 export const describeSchedule = ({ enabled, interval_days: days, hour }) =>
   enabled ? `${days === 1 ? "每天" : `每 ${days} 天`} ${String(hour).padStart(2, "0")}:00 后自动备份` : "自动备份已关闭";
 
-/** 现在由谁识别截图和一句话 */
+/** 现在由谁识别截图、语音和一句话 */
 export function describeAi({ recognizer, models, assistant }) {
-  if (recognizer === "none") return "没有接 AI，截图和一句话的入口已收起，手动记账不受影响";
-  if (recognizer === "assistant") return `没有配 AI 模型，截图和一句话交给助理「${assistant.name}」识别`;
+  if (recognizer === "none") return "没有接 AI，截图、语音和一句话的入口已收起，手动记账不受影响";
+  if (recognizer === "assistant") return `没有配 AI 模型，截图、语音和一句话交给助理「${assistant.name}」识别`;
   const [main, spare] = models.map((m) => m.model);
   const standIns = [spare && `换 ${spare}`, assistant.enabled && `交给助理「${assistant.name}」`].filter(Boolean);
-  return `截图和一句话由 ${main} 识别${standIns.length ? `；它出错时${standIns.join("，再不行就")}` : ""}`;
+  return `截图、语音和一句话由 ${main} 识别${standIns.length ? `；它出错时${standIns.join("，再不行就")}` : ""}`;
 }
 
 /* ================= 设备列表、操作记录 ================= */

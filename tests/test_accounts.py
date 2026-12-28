@@ -536,7 +536,9 @@ async def test_upgrade_keeps_everyone_signed_in_and_voids_the_pair_code():
                 return await client.request(method, path, headers=bearer(token) if token else {}, json=body or None)
 
             me = (await call("GET", "/meta", "bobs-phone")).json()
-            assert me["actor"] == {"kind": "user", "user_id": 1, "user_name": "小波", "role": "admin", "has_password": False}
+            assert me["actor"] == {
+                "kind": "user", "user_id": 1, "user_name": "小波", "role": "admin", "has_password": False, "voice_mode": "direct",
+            }
             assert [u["name"] for u in me["users"]] == ["小波", "Alice"]
             assert (await call("GET", "/meta", "alices-phone")).json()["actor"]["role"] == "member"
             assert (await call("GET", "/meta", "old-assistant")).status_code == 200, "接好的助理不用重新配置"
@@ -1256,6 +1258,25 @@ async def test_disabled_member_does_not_hold_the_old_domain():
         assert e.cfg.effective_rp_id == "jz.example.com"
         await e.req("DELETE", f"/passkeys/{mine['id']}", 200, headers=admin)
         assert e.cfg.effective_rp_id == ""
+
+
+async def test_per_member_voice_mode_setting():
+    """管理后台可按成员单独设置语音记账是直接入账还是先确认再入账。"""
+    async with env() as e:
+        ids = await names(e)
+        bob = await e.join(user_id=ids["小波"])
+        assert (await e.req("GET", "/meta"))["actor"]["voice_mode"] == "direct"
+        assert (await e.req("GET", "/meta", headers=bob))["actor"]["voice_mode"] == "direct"
+        await e.req("PATCH", f"/members/{ids['小波']}", 403, headers=bob, json={"voice_mode": "confirm"})
+        await e.req("PATCH", f"/members/{ids['小波']}", 400, json={"voice_mode": "auto"})
+        await e.req("PATCH", f"/members/{ids['小波']}", 200, json={"voice_mode": "confirm"})
+
+        members = {m["name"]: m["voice_mode"] for m in (await e.req("GET", "/members"))["members"]}
+        assert members == {"Alice": "direct", "小波": "confirm"}
+        assert (await e.req("GET", "/meta", headers=bob))["actor"]["voice_mode"] == "confirm"
+        assert (await e.req("GET", "/meta"))["actor"]["voice_mode"] == "direct"
+        logs = (await e.req("GET", "/changes?topic=account"))["items"]
+        assert "先确认再入账" in logs[0]["title"]
 
 
 if __name__ == "__main__":

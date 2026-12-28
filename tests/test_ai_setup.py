@@ -264,5 +264,77 @@ def test_local_and_lan_models_bypass_env_proxy():
         assert _use_env_proxy(public), public
 
 
+async def test_voice_audio_formats_and_dual_protocol_fallback():
+    m4a = b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00isom"
+    wav = b"RIFF\x24\x00\x00\x00WAVEfmt "
+    webm = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81"
+    ogg = b"OggS\x00\x02\x00\x00\x00\x00"
+    mp3 = b"ID3\x04\x00\x00\x00\x00\x00\x00"
+    for head, expected in ((m4a, "audio/mp4"), (wav, "audio/wav"), (webm, "audio/webm"), (ogg, "audio/ogg"), (mp3, "audio/mpeg")):
+        assert ai.audio_type(head, "application/octet-stream") == expected
+    assert ai.audio_type(b"\0\0\0\x18ftypheic", "application/octet-stream") == "", "HEIC 图片不能当成音频"
+    assert ai.audio_type(b"\xff\xfe<\x00?\x00x\x00", "application/octet-stream") == "", "UTF-16 文本 BOM 不能误判成 MP3"
+    assert ai.audio_type(b"\x89PNG\r\n\x1a\n", "audio/mp4") == "" and ai.audio_type(b"%PDF-1.4", "audio/wav") == ""
+
+    reply_json = json.dumps(
+        {
+            "transcript": "今天买菜38.5，充电46",
+            "items": [
+                bill(at(0, "10:00"), 38.5, note="买菜"),
+                bill(at(0, "10:00"), 46, "特来电", note="汽车充电", category_name="车与交通"),
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    # 1) Gemini 原生协议：inline_data 携带 audio/mp4
+    def gemini_handler(body: dict[str, Any]) -> tuple[int, Any]:
+        part = body["contents"][0]["parts"][0]["inline_data"]
+        assert part["mime_type"] == "audio/mp4"
+        return 200, {"candidates": [{"content": {"parts": [{"text": reply_json}]}}]}
+
+    async with fake_provider(gemini_handler) as (url, seen), env() as e:
+        e.cfg.ai_models = [AIModel("主模型", "gemini", "gemini-4-hydrogen", url, "gkey")]
+        res = await e.req(
+            "POST", "/inbox", files=[("audio", ("voice.m4a", m4a, "application/octet-stream"))], data={"sync": "1"}
+        )
+        assert res["status"] == "done" and res["inserted_count"] == 2 and await e.total() == 84.5
+        job = (await e.req("GET", f"/inbox/{res['job_id']}"))["job"]
+        assert job["input_type"] == "voice" and job["raw_text_input"] == "今天买菜38.5，充电46"
+        exps = (await e.req("GET", "/expenses?source=ai_voice"))["expenses"]
+        assert len(exps) == 2 and all(x["audio_url"].endswith(".m4a") and x["image_url"] == "" for x in exps)
+        audio_resp = await e.client.get(exps[0]["audio_url"], headers=e.hdr)
+        assert audio_resp.status_code == 200 and audio_resp.content == m4a
+
+    # 2) OpenAI 兼容网关：不认 input_audio 时自动降级试 data:audio/... Data URI
+    def proxy_that_wants_data_uri(body: dict[str, Any]) -> tuple[int, Any]:
+        part = body["messages"][0]["content"][0]
+        if part["type"] == "input_audio":
+            return 400, {"error": {"message": "input_audio unsupported"}}
+        assert part["image_url"]["url"].startswith("data:audio/webm;base64,")
+        return 200, chat_reply(reply_json)
+
+    async with fake_provider(proxy_that_wants_data_uri) as (url, _), env() as e:
+        e.cfg.ai_models = [AIModel("主模型", "openai", "gemini-4-neon", f"{url}/v1", "okey")]
+        res = await e.req("POST", "/inbox", files=[("audio", ("v.webm", webm, "audio/webm"))], data={"sync": "1"})
+        assert res["status"] == "done" and res["inserted_count"] == 2
+
+    # 3) 服务端未配模型时，外部助理可拉取语音任务并回填 transcript + items
+    async with env() as e:
+        e.cfg.ai_models = []
+        queued = await e.req("POST", "/inbox", 202, files=[("audio", ("v.ogg", ogg, "audio/ogg"))])
+        pending = (await e.req("GET", "/inbox/pending", 200, headers=e.assistant))["pending_jobs"]
+        assert len(pending) == 1 and pending[0]["input_type"] == "voice" and "transcript" in pending[0]["instructions"]
+        await e.req(
+            "POST",
+            f"/inbox/{queued['job_id']}/complete",
+            200,
+            headers=e.assistant,
+            json={"transcript": "买水果25", "items": [bill(at(0, "11:00"), 25, note="水果")]},
+        )
+        detail = (await e.req("GET", f"/inbox/{queued['job_id']}"))["job"]
+        assert detail["raw_text_input"] == "买水果25" and await e.total() == 25
+
+
 if __name__ == "__main__":
     run_tests(dict(globals()))

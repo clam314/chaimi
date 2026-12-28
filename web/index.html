@@ -9,10 +9,11 @@
   <meta name="apple-mobile-web-app-title" content="柴米记账" />
   <meta name="theme-color" content="#F6F6F4" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="icon" type="image/png" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=16" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=16" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=16" />
   <title>柴米 · 家里小账本</title>
-  <link rel="stylesheet" href="/styles.css?v=13" />
+  <link rel="stylesheet" href="/styles.css?v=16" />
 </head>
 <body>
   <!-- 登录 / 首次设置 / 打开一次性链接，密码与通行密钥模式共用，见 account.js -->
@@ -55,7 +56,7 @@
     <!-- Tab 1: 记账首屏 -->
     <section id="tab-record" class="tab-page active">
       <div class="record-layout">
-        <!-- 顶部：低调内敛的 AI 快记与识图栏 -->
+        <!-- 顶部：低调内敛的 AI 快记、语音与识图栏 -->
         <div id="inbox-drop-bar" class="ai-bar hidden">
           <form id="quick-text-form" class="ai-bar-form">
             <svg class="ai-bar-spark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -65,14 +66,32 @@
             <input id="quick-text-input" type="text" placeholder="AI 快记：如 插排 89，停车 10" autocomplete="off" />
             <button type="submit" id="quick-send-btn" class="ai-send-chip" aria-label="发送快记">发送</button>
           </form>
-          <label class="ai-cam-chip" for="inbox-file-input" title="上传账单或订单截图">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M14.5 4h-5L7.5 6.5H4.8A2.3 2.3 0 0 0 2.5 8.8v8.9A2.3 2.3 0 0 0 4.8 20h14.4a2.3 2.3 0 0 0 2.3-2.3V8.8a2.3 2.3 0 0 0-2.3-2.3h-2.7L14.5 4Z" />
-              <circle cx="12" cy="13" r="3.3" />
-            </svg>
-            <span>识图</span>
-            <input id="inbox-file-input" type="file" accept="image/*" multiple class="sr-only" />
-          </label>
+          <div class="ai-action-chips">
+            <button type="button" id="voice-start-btn" class="ai-cam-chip" title="语音记账">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="3.5" width="6" height="11" rx="3" />
+                <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.8M8.8 20.8h6.4" />
+              </svg>
+              <span>语音</span>
+            </button>
+            <label class="ai-cam-chip" for="inbox-file-input" title="上传账单或订单截图">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14.5 4h-5L7.5 6.5H4.8A2.3 2.3 0 0 0 2.5 8.8v8.9A2.3 2.3 0 0 0 4.8 20h14.4a2.3 2.3 0 0 0 2.3-2.3V8.8a2.3 2.3 0 0 0-2.3-2.3h-2.7L14.5 4Z" />
+                <circle cx="12" cy="13" r="3.3" />
+              </svg>
+              <span>识图</span>
+              <input id="inbox-file-input" type="file" accept="image/*" multiple class="sr-only" />
+            </label>
+          </div>
+          <div id="voice-rec-bar" class="voice-rec-bar hidden">
+            <button type="button" id="voice-cancel-btn" class="voice-cancel-chip">取消</button>
+            <div class="voice-rec-status">
+              <span class="voice-rec-dot"></span>
+              <span id="voice-rec-timer" class="voice-rec-timer">0:00</span>
+              <span id="voice-rec-hint" class="voice-rec-hint">正在听，说完点发送</span>
+            </div>
+            <button type="button" id="voice-send-btn" class="voice-send-chip">发送</button>
+          </div>
         </div>
 
         <!-- 上部轻量脉搏：今日/本月速览 + 最近刚记的 1~2 笔微缩回执 -->
@@ -380,6 +399,6 @@
   <!-- 轻提示 Toast -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/app.js?v=13"></script>
+  <script type="module" src="/app.js?v=16"></script>
 </body>
 </html>

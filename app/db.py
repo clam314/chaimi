@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 CST = timezone(timedelta(hours=8))
 
 # 改了表结构就加一：服务启动时据此判断要不要先备份、再升级
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 def now_cst_str() -> str:
@@ -148,6 +148,7 @@ CREATE TABLE IF NOT EXISTS users (
     role TEXT NOT NULL DEFAULT 'member',
     password_hash TEXT NOT NULL DEFAULT '',
     webauthn_id TEXT NOT NULL DEFAULT '',
+    voice_mode TEXT NOT NULL DEFAULT 'direct',
     disabled_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -339,6 +340,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("users", "role", "TEXT NOT NULL DEFAULT 'member'"),
     ("users", "password_hash", "TEXT NOT NULL DEFAULT ''"),
     ("users", "webauthn_id", "TEXT NOT NULL DEFAULT ''"),
+    ("users", "voice_mode", "TEXT NOT NULL DEFAULT 'direct'"),
     ("users", "disabled_at", "TEXT NOT NULL DEFAULT ''"),
     ("auth_tokens", "last_seen_at", "TEXT NOT NULL DEFAULT ''"),
     ("invites", "passkey_only", "INTEGER NOT NULL DEFAULT 0"),

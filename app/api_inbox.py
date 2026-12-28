@@ -17,13 +17,24 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.activity import log
-from app.ai import ParsedBillItem, build_extraction_prompt, default_category_name, image_type, normalize_parsed_items
+from app.ai import (
+    AIUnavailableError,
+    ParsedBillItem,
+    audio_type,
+    build_extraction_prompt,
+    build_voice_extraction_prompt,
+    default_category_name,
+    image_type,
+    normalize_parsed_items,
+    parse_voice_with_ai,
+)
 from app.api_common import (
     as_int,
     assistant_names,
     json_body,
     recognizer,
     require_actor,
+    resolve_category_id,
     resolve_user_id,
     serialize_expense,
     yuan,
@@ -31,11 +42,18 @@ from app.api_common import (
 from app.config import Settings
 from app.db import CST, Database, now_cst_str
 from app.ledger import (
+    EXPENSE_SELECT,
     amount_from_body,
+    amounts_from_body,
     assign_refund,
     correct_expense,
+    find_same_day_same_amount,
     follow_merge,
     get_expense,
+    is_family_transfer,
+    make_bill_key,
+    match_merchant_rule,
+    normalize_occurred_at,
     paid_cents,
     payment_of,
     refund_candidates,
@@ -50,6 +68,7 @@ from app.pipeline import (
     family_aliases,
     ingest_parsed_items,
     insert_payment,
+    preview_classify,
     row_item,
     save_progress,
     save_tally,
@@ -57,34 +76,85 @@ from app.pipeline import (
 
 MAX_UPLOAD_FILES = 60
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
-EXTENSIONS = {"image/png": ".png", "image/webp": ".webp", "image/heic": ".heic"}
+EXTENSIONS = {
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+    "audio/flac": ".flac",
+    "audio/amr": ".amr",
+}
 PAGE_SIZE = 30
 
 
 # === 提交 ===
 
 
-def _processed_image_hashes(db: Database, user_id: int) -> set[str]:
+def _processed_file_hashes(db: Database, user_id: int, input_type: str = "images") -> set[str]:
     """
-    同一成员已处理过（或正在排队）的图片哈希，用于拦截重复上传。
-    识别失败、已放弃、或识别出 0 笔的图片不算，允许重新上传再试。
+    同一成员已处理过（或正在排队）的截图或语音哈希，用于拦截重复上传。
+    识别失败、已放弃、或识别出 0 笔的素材不算，允许重新上传再试。
     """
     hashes: set[str] = set()
     with db.session() as conn:
         rows = conn.execute(
-            "SELECT status, parsed_count, files_json FROM inbox_jobs WHERE user_id = ? AND input_type = 'images'",
-            (user_id,),
+            "SELECT status, parsed_count, files_json FROM inbox_jobs WHERE user_id = ? AND input_type = ?",
+            (user_id, input_type),
         ).fetchall()
     for row in rows:
         queued = row["status"] in ("pending", "processing", "waiting_retry")
         for f in json.loads(row["files_json"] or "[]"):
             if "item_count" in f:
                 handled = f["item_count"] > 0
-            else:  # 外部助理接管完成的、或旧版本留下的任务没有逐图计数
+            else:  # 外部助理接管完成的、或旧版本留下的任务没有逐文件计数
                 handled = row["status"] == "done" and row["parsed_count"] > 0
             if f.get("sha256") and (queued or handled):
                 hashes.add(f["sha256"])
     return hashes
+
+
+def _save_upload_bytes(settings: Settings, data: bytes, orig_name: str, mime: str, sha: str | None = None) -> dict[str, str]:
+    month_folder = datetime.now(CST).strftime("%Y-%m")
+    target_dir = settings.uploads_dir / month_folder
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ext = EXTENSIONS.get(mime, ".m4a" if mime.startswith("audio/") else ".jpg")
+    fname = f"{datetime.now(CST).strftime('%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
+    rel_path = f"{month_folder}/{fname}"
+    (settings.uploads_dir / rel_path).write_bytes(data)
+    return {
+        "rel_path": rel_path,
+        "orig_name": orig_name[:100],
+        "sha256": sha or hashlib.sha256(data).hexdigest(),
+        "mime_type": mime,
+    }
+
+
+async def _read_voice_upload(request: Request) -> tuple[Any, bytes, str, str]:
+    if "multipart/form-data" not in request.headers.get("Content-Type", ""):
+        raise HTTPException(status_code=400, detail="请以 multipart/form-data 上传语音文件")
+    form = await request.form()
+    up = form.get("audio")
+    if not isinstance(up, UploadFile):
+        raise HTTPException(status_code=400, detail="缺少语音文件 audio")
+    if (up.size or 0) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="语音文件不能超过 15MB")
+    data = await up.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="语音文件不能超过 15MB")
+    if not data:
+        raise HTTPException(status_code=400, detail="语音文件为空")
+    mime = audio_type(data[:16], up.content_type or "")
+    if not mime:
+        raise HTTPException(status_code=400, detail=f"「{(up.filename or '')[:100]}」不是支持的语音音频格式")
+    return form, data, mime, up.filename or "voice.m4a"
 
 
 async def api_inbox_submit(request: Request) -> JSONResponse:
@@ -96,7 +166,7 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
         recognized_by, assistants = recognizer(conn, settings), assistant_names(conn)
     if recognized_by == "none":
         # 没有任何一方能识别，收下只会永远排队，必须当场说清楚
-        raise HTTPException(status_code=409, detail="还没接入 AI 模型或 AI 助理，不能识别截图和文字，请直接手动记账")
+        raise HTTPException(status_code=409, detail="还没接入 AI 模型或 AI 助理，不能识别截图、语音和文字，请直接手动记账")
 
     ctype = request.headers.get("Content-Type", "")
     saved_files: list[dict[str, str]] = []
@@ -105,76 +175,120 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
     wait_sync = False
     request_id: str | None = None
     target_user_id = actor.user_id
+    is_voice = False
 
     if "multipart/form-data" in ctype:
         form = await request.form()
         raw_text = str(form.get("text") or "").strip()
         wait_sync = str(form.get("sync") or "") in {"1", "true", "yes"}
+        request_id = str(form.get("request_id") or "").strip()[:100] or None
         user_name = str(form.get("user_name") or "").strip()
-        if user_name:
-            with db.session() as conn:
+        upload_items = [up for up in form.getlist("files") if isinstance(up, UploadFile)]
+        audio_items = [up for up in form.getlist("audio") if isinstance(up, UploadFile)]
+        if upload_items and audio_items:
+            raise HTTPException(status_code=400, detail="不能同时上传截图和语音，请分开提交")
+        expected_type = "voice" if audio_items else ("images" if upload_items else "text")
+
+        with db.session() as conn:
+            if user_name:
                 target_user_id = resolve_user_id(conn, actor.user_id, user_name=user_name)
 
-        upload_items = [up for up in form.getlist("files") if isinstance(up, UploadFile)]
-        if len(upload_items) > MAX_UPLOAD_FILES:
-            raise HTTPException(status_code=400, detail=f"一次最多上传 {MAX_UPLOAD_FILES} 张，请分批上传")
-        # 存第一张之前就全部看一遍，不然前面几张存进了磁盘，却没有哪条记录认得它们
-        if any((up.size or 0) > MAX_UPLOAD_BYTES for up in upload_items):
-            raise HTTPException(status_code=413, detail="单张图片不能超过 15MB")
-        types: list[str] = []
-        for up in upload_items:
-            head = await up.read(16)
-            await up.seek(0)
-            types.append(image_type(head, up.content_type or ""))
-            if head and not types[-1]:
-                raise HTTPException(status_code=400, detail=f"「{(up.filename or '')[:100]}」不是图片，这里只收账单截图")
-        month_folder = datetime.now(CST).strftime("%Y-%m")
-        target_dir = settings.uploads_dir / month_folder
-        target_dir.mkdir(parents=True, exist_ok=True)
-
-        existing_hashes = _processed_image_hashes(db, target_user_id)
-
-        for up, mime in zip(upload_items, types):
-            data = await up.read()
+        pending_uploads: list[tuple[bytes, str, str, str]] = []  # (data, orig_name, mime, sha)
+        if audio_items:
+            is_voice = True
+            if len(audio_items) > 1:
+                raise HTTPException(status_code=400, detail="一次只能提交一条语音")
+            up = audio_items[0]
+            if (up.size or 0) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="语音文件不能超过 15MB")
+            data = await up.read(MAX_UPLOAD_BYTES + 1)
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="语音文件不能超过 15MB")
             if not data:
-                continue
-            sha = hashlib.sha256(data).hexdigest()
-            orig_name = up.filename or "image.jpg"
-            if sha in existing_hashes:
+                raise HTTPException(status_code=400, detail="语音文件为空")
+            mime = audio_type(data[:16], up.content_type or "")
+            if not mime:
+                raise HTTPException(status_code=400, detail=f"「{(up.filename or '')[:100]}」不是支持的语音音频格式")
+            pending_uploads.append((data, up.filename or "voice.m4a", mime, hashlib.sha256(data).hexdigest()))
+        else:
+            if len(upload_items) > MAX_UPLOAD_FILES:
+                raise HTTPException(status_code=400, detail=f"一次最多上传 {MAX_UPLOAD_FILES} 张，请分批上传")
+            # 存第一张之前就全部看一遍，不然前面几张存进了磁盘，却没有哪条记录认得它们
+            if any((up.size or 0) > MAX_UPLOAD_BYTES for up in upload_items):
+                raise HTTPException(status_code=413, detail="单张图片不能超过 15MB")
+            for up in upload_items:
+                data = await up.read(MAX_UPLOAD_BYTES + 1)
+                if len(data) > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="单张图片不能超过 15MB")
+                if not data:
+                    continue
+                mime = image_type(data[:16], up.content_type or "")
+                if not mime:
+                    raise HTTPException(status_code=400, detail=f"「{(up.filename or '')[:100]}」不是图片，这里只收账单截图")
+                pending_uploads.append((data, up.filename or "image.jpg", mime, hashlib.sha256(data).hexdigest()))
+
+        existing_hashes = (
+            _processed_file_hashes(db, target_user_id, "voice" if is_voice else "images")
+            if pending_uploads
+            else set()
+        )
+        if request_id:
+            with db.session() as conn:
+                prior = conn.execute(
+                    "SELECT id, user_id, input_type, status, raw_text_input, files_json FROM inbox_jobs WHERE request_id = ?",
+                    (request_id,),
+                ).fetchone()
+            if prior:
+                prior_shas = [f.get("sha256") for f in json.loads(prior["files_json"] or "[]") if f.get("sha256")]
+                upload_shas = [u[3] for u in pending_uploads]
+                same_files = (
+                    prior_shas == upload_shas
+                    or (
+                        bool(prior_shas)
+                        and set(prior_shas) <= set(upload_shas)
+                        and all(s in existing_hashes for s in upload_shas if s not in prior_shas)
+                    )
+                )
+                if (
+                    prior["user_id"] != target_user_id
+                    or prior["input_type"] != expected_type
+                    or prior["raw_text_input"] != raw_text
+                    or not same_files
+                ):
+                    raise HTTPException(status_code=409, detail=f"没有收下：编号 {request_id} 已经用过，换个编号重发")
+                return JSONResponse({"job_id": prior["id"], "status": prior["status"], "message": "这条已经收到过了"})
+
+        seen_shas = set(existing_hashes)
+        for data, orig_name, mime, sha in pending_uploads:
+            if sha in seen_shas:
                 skipped_dup_files.append(orig_name)
                 continue
-            existing_hashes.add(sha)
-
-            fname = f"{datetime.now(CST).strftime('%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{EXTENSIONS.get(mime, '.jpg')}"
-            rel_path = f"{month_folder}/{fname}"
-            (settings.uploads_dir / rel_path).write_bytes(data)
-            saved_files.append(
-                {
-                    "rel_path": rel_path,
-                    "orig_name": orig_name[:100],
-                    "sha256": sha,
-                    "mime_type": mime,
-                }
-            )
+            seen_shas.add(sha)
+            saved_files.append(_save_upload_bytes(settings, data, orig_name, mime, sha))
     else:
         body = await json_body(request)
         raw_text = str(body.get("text") or "").strip()
         wait_sync = bool(body.get("sync", False))
         request_id = str(body.get("request_id") or "").strip()[:100] or None
         with db.session() as conn:
+            target_user_id = resolve_user_id(
+                conn, actor.user_id, body.get("user_id"), body.get("user_name")
+            )
             if request_id:
                 prior = conn.execute(
-                    "SELECT id, status, raw_text_input FROM inbox_jobs WHERE request_id = ?", (request_id,)
+                    "SELECT id, user_id, input_type, status, raw_text_input FROM inbox_jobs WHERE request_id = ?",
+                    (request_id,),
                 ).fetchone()
-                if prior and prior["raw_text_input"] != raw_text:
+                if prior and (
+                    prior["user_id"] != target_user_id
+                    or prior["input_type"] != "text"
+                    or prior["raw_text_input"] != raw_text
+                ):
                     raise HTTPException(status_code=409, detail=f"没有收下：编号 {request_id} 已经用过，换个编号重发")
                 if prior:
                     return JSONResponse(
                         {"job_id": prior["id"], "status": prior["status"], "message": "这句话已经收到过了"}
                     )
-            target_user_id = resolve_user_id(
-                conn, actor.user_id, body.get("user_id"), body.get("user_name")
-            )
 
     if not saved_files and not raw_text:
         if skipped_dup_files:
@@ -182,14 +296,14 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
                 {
                     "job_id": None,
                     "status": "duplicate_file_skipped",
-                    "message": "所选图片之前已上传过，已自动跳过重复文件",
+                    "message": "所选素材之前已上传过，已自动跳过重复文件" if is_voice else "所选图片之前已上传过，已自动跳过重复文件",
                     "skipped_files": skipped_dup_files,
                 }
             )
-        raise HTTPException(status_code=400, detail="请上传至少一张截图或输入记账文字")
+        raise HTTPException(status_code=400, detail="请上传至少一张截图、一条语音或输入记账文字")
 
     now = now_cst_str()
-    input_type = "images" if saved_files else "text"
+    input_type = "voice" if is_voice else ("images" if saved_files else "text")
     with db.session() as conn:
         cur = conn.execute(
             """
@@ -418,14 +532,23 @@ async def api_inbox_pending(request: Request) -> JSONResponse:
     jobs = []
     for r in rows:
         job = _serialize_job(r)
-        job["instructions"] = build_extraction_prompt(
-            reference_time=job["created_at"],
-            categories=categories,
-            family_aliases=aliases,
-            extra_user_text=job["raw_text_input"],
-            has_image=bool(job["files"]),
-            large_transfer_yuan=settings.large_transfer_yuan,
-        )
+        if job["input_type"] == "voice":
+            job["instructions"] = build_voice_extraction_prompt(
+                reference_time=job["created_at"],
+                categories=categories,
+                family_aliases=aliases,
+                extra_user_text=job["raw_text_input"],
+                large_transfer_yuan=settings.large_transfer_yuan,
+            )
+        else:
+            job["instructions"] = build_extraction_prompt(
+                reference_time=job["created_at"],
+                categories=categories,
+                family_aliases=aliases,
+                extra_user_text=job["raw_text_input"],
+                has_image=bool(job["files"]),
+                large_transfer_yuan=settings.large_transfer_yuan,
+            )
         jobs.append(job)
     return JSONResponse({"recognizer": recognized_by, "pending_jobs": jobs})
 
@@ -506,9 +629,12 @@ async def api_inbox_complete(request: Request) -> JSONResponse:
                 continue  # 这张图之前已由服务端识别入账
             groups.setdefault(idx, []).append(raw)
 
+        transcript = str(body.get("transcript") or "").strip()[:500]
         run = dict(EMPTY_SUMMARY)
         inserted_ids: list[int] = []
         for idx, group in sorted(groups.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
+            if job["input_type"] == "voice" and transcript:
+                group = [{**g, "raw_excerpt": g.get("raw_excerpt") or transcript[:240]} for g in group]
             items = normalize_parsed_items(group, job["created_at"], set(names), default_category_name(names))
             part = ingest_parsed_items(conn, settings, job, idx, items)
             inserted_ids += part["inserted_ids"]
@@ -517,8 +643,13 @@ async def api_inbox_complete(request: Request) -> JSONResponse:
             files[i]["done"] = True
             files[i].pop("again", None)
             if None not in groups:  # 有的行没说出自哪张图，就说不准每张图有几行
-                files[i]["item_count"] = len(groups.get(i, []))
-        save_progress(conn, job_id, files, "assistant")
+                kept_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM inbox_rows WHERE inbox_job_id = ? AND file_index = ?", (job_id, i)
+                ).fetchone()[0]
+                files[i]["item_count"] = max(len(groups.get(i, [])), kept_cnt)
+        if job["input_type"] == "voice" and transcript:
+            conn.execute("UPDATE inbox_jobs SET raw_text_input = ? WHERE id = ?", (transcript, job_id))
+        save_progress(conn, job_id, files, "assistant", batch=conn.batch())
         conn.execute("UPDATE inbox_jobs SET status = 'done', error_msg = '' WHERE id = ?", (job_id,))
     return JSONResponse(
         {"job_id": job_id, "status": "done", "provider": "assistant", "inserted_ids": inserted_ids, **run}
@@ -546,9 +677,10 @@ async def api_inbox_recheck(request: Request) -> JSONResponse:
             raise HTTPException(status_code=409, detail="这批还没识别完，等它识别完再试")
         files = json.loads(job["files_json"] or "[]")
         if not 0 <= index < len(files):
-            raise HTTPException(status_code=400, detail="没有这张图")
+            raise HTTPException(status_code=400, detail="没有这份文件" if job["input_type"] == "voice" else "没有这张图")
         if not (settings.uploads_dir / files[index]["rel_path"]).is_file():
-            raise HTTPException(status_code=409, detail="原图已经不在了，没法重新识别")
+            what = "原录音" if job["input_type"] == "voice" else "原图"
+            raise HTTPException(status_code=409, detail=f"{what}已经不在了，没法重新识别")
         files[index].update(done=False, again=True)
         conn.execute(
             "UPDATE inbox_jobs SET status = 'pending', files_json = ?, retry_count = 0, error_msg = '', updated_at = ? WHERE id = ?",
@@ -586,7 +718,11 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
                 item = replace(item, refunded_cents=0)
             category_id, note, _ = classify(conn, item)
             files = json.loads(job["files_json"] or "[]")
-            image = files[row["file_index"]]["rel_path"] if row["file_index"] is not None else ""
+            image = (
+                files[row["file_index"]]["rel_path"]
+                if (job["input_type"] == "images" and row["file_index"] is not None)
+                else ""
+            )
             bill_id, outcome = insert_payment(conn, job, image, item, category_id, note)[0], "recorded"
             what = "把识别时跳过的一行记上了" if bill is None or not bill["purged_at"] else "把清掉的一行重新记上了"
         elif action == "correct":
@@ -612,9 +748,229 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "expense": expense, "batch": batch})
 
 
+async def api_inbox_voice_preview(request: Request) -> JSONResponse:
+    """
+    语音记账「先确认再入账」第一步：当场识别出原话与账单明细返回前端核对，不写库、不存文件。
+    """
+    require_actor(request)
+    db: Database = request.app.state.db
+    settings: Settings = request.app.state.settings
+    if not settings.ai_models:
+        raise HTTPException(status_code=409, detail="还没有配置服务端 AI 识别模型，无法当场预览，请改用直接入账或先配置模型")
+    form, data, mime, _ = await _read_voice_upload(request)
+    extra_text = str(form.get("text") or "").strip()
+    now = now_cst_str()
+    with db.session() as conn:
+        categories = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, name, ai_hint FROM categories WHERE is_active = 1 ORDER BY sort_order ASC"
+            ).fetchall()
+        ]
+        aliases = family_aliases(conn, settings)
+    try:
+        transcript, parsed, provider = await parse_voice_with_ai(
+            settings=settings,
+            reference_time=now,
+            categories=categories,
+            family_aliases=aliases,
+            audio_data=data,
+            mime_type=mime,
+            extra_user_text=extra_text,
+        )
+    except AIUnavailableError as exc:
+        raise HTTPException(status_code=502, detail=f"语音识别暂时没连上：{exc}")
+
+    preview_items: list[dict[str, Any]] = []
+    skipped = 0
+    with db.session() as conn:
+        for item in parsed:
+            if item.tx_type in ("income", "repayment", "refund"):
+                skipped += 1
+                continue
+            if item.tx_type == "transfer" and is_family_transfer(item.merchant, aliases):
+                skipped += 1
+                continue
+            cid, cname, note = preview_classify(conn, item)
+            preview_items.append(
+                {
+                    "amount_yuan": yuan(item.net_cents),
+                    "category_id": cid,
+                    "category_name": cname,
+                    "note": note,
+                    "merchant": item.merchant,
+                    "occurred_at": item.occurred_at,
+                    "has_clock": item.has_clock,
+                }
+            )
+    return JSONResponse(
+        {
+            "transcript": transcript,
+            "provider": provider,
+            "items": preview_items,
+            "skipped_non_expense": skipped,
+        }
+    )
+
+
+async def api_inbox_voice_confirm(request: Request) -> JSONResponse:
+    """
+    语音记账「先确认再入账」第二步：按成员核对后的账单写入账本，同时将原始录音存入 uploads 并关联到识别记录。
+    """
+    actor = require_actor(request)
+    db: Database = request.app.state.db
+    settings: Settings = request.app.state.settings
+    form, data, mime, orig_name = await _read_voice_upload(request)
+    transcript = str(form.get("transcript") or "").strip()[:500]
+    request_id = str(form.get("request_id") or "").strip()[:100] or None
+    try:
+        raw_items = json.loads(str(form.get("items") or "[]"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="items 不是合法的 JSON")
+    if not isinstance(raw_items, list) or not raw_items or not all(isinstance(x, dict) for x in raw_items):
+        raise HTTPException(status_code=400, detail="请至少保留一笔有效支出再入账")
+    if len(raw_items) > 50:
+        raise HTTPException(status_code=400, detail="单条语音最多入账 50 笔")
+
+    now = now_cst_str()
+    sha = hashlib.sha256(data).hexdigest()
+    with db.session() as conn:
+        prepared: list[dict[str, Any]] = []
+        cat_names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
+        for entry in raw_items:
+            amount_cents, refunded_cents = amounts_from_body(entry)
+            cid = resolve_category_id(conn, entry.get("category_id"), entry.get("category_name"))
+            has_clock = bool(entry.get("has_clock"))
+            occ = normalize_occurred_at(entry.get("occurred_at") or now, now[11:])
+            prepared.append(
+                {
+                    "amount_cents": amount_cents,
+                    "refunded_cents": refunded_cents,
+                    "category_id": cid,
+                    "category_name": cat_names.get(cid, ""),
+                    "occurred_at": occ,
+                    "has_clock": has_clock,
+                    "merchant": str(entry.get("merchant") or "").strip()[:100],
+                    "note": str(entry.get("note") or "").strip()[:150],
+                }
+            )
+
+        if request_id:
+            prior = conn.execute(
+                "SELECT id, user_id, input_type, raw_text_input, files_json, result_json FROM inbox_jobs WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if prior:
+                prior_files = json.loads(prior["files_json"] or "[]")
+                prior_sha = prior_files[0].get("sha256") if prior_files else ""
+                exps = [
+                    serialize_expense(r)
+                    for r in conn.execute(
+                        EXPENSE_SELECT + " WHERE e.inbox_job_id = ? AND e.status != 'deleted' ORDER BY e.id",
+                        (prior["id"],),
+                    ).fetchall()
+                ]
+                same_bills = [
+                    (e["amount_cents"], e["category_id"], e["note"], e["merchant"], e["occurred_at"][:10])
+                    for e in exps
+                ] == [
+                    (p["amount_cents"], p["category_id"], p["note"], p["merchant"], p["occurred_at"][:10])
+                    for p in prepared
+                ]
+                if (
+                    prior["user_id"] != actor.user_id
+                    or prior["input_type"] != "voice"
+                    or prior_sha != sha
+                    or not same_bills
+                ):
+                    raise HTTPException(status_code=409, detail=f"没有记：编号 {request_id} 已经用过，请换个编号重试")
+                prev_batch = json.loads(prior["result_json"] or "{}").get("batch")
+                return JSONResponse({"job_id": prior["id"], "expenses": exps, "batch": prev_batch})
+
+    saved = _save_upload_bytes(settings, data, orig_name, mime, sha)
+    saved.update(done=True, item_count=len(prepared))
+    created: list[dict[str, Any]] = []
+    try:
+        with db.session(actor) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO inbox_jobs
+                    (user_id, input_type, files_json, raw_text_input, status, provider_used, parsed_count, request_id, created_at, updated_at)
+                VALUES (?, 'voice', ?, ?, 'done', 'voice_confirmed', ?, ?, ?, ?)
+                """,
+                (actor.user_id, json.dumps([saved], ensure_ascii=False), transcript, len(prepared), request_id, now, now),
+            )
+            job_id = cur.lastrowid
+            eids: list[int] = []
+            for it in prepared:
+                rule = match_merchant_rule(conn, it["merchant"], it["note"], it["amount_cents"] + it["refunded_cents"])
+                if rule and rule["category_id"] == it["category_id"]:
+                    conn.execute("UPDATE merchant_rules SET hit_count = hit_count + 1 WHERE id = ?", (rule["id"],))
+                ecur = conn.execute(
+                    """
+                    INSERT INTO expenses
+                        (user_id, amount_cents, refunded_cents, occurred_at, category_id, merchant, note, raw_excerpt,
+                         source, inbox_job_id, status, needs_review, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ai_voice', ?, 'active', 0, ?, ?)
+                    """,
+                    (
+                        actor.user_id,
+                        it["amount_cents"],
+                        it["refunded_cents"],
+                        it["occurred_at"],
+                        it["category_id"],
+                        it["merchant"],
+                        it["note"],
+                        transcript[:240],
+                        job_id,
+                        now,
+                        now,
+                    ),
+                )
+                eid = ecur.lastrowid
+                eids.append(eid)
+                row_obj = ParsedBillItem(
+                    occurred_at=it["occurred_at"],
+                    amount_cents=it["amount_cents"] + it["refunded_cents"],
+                    tx_type="expense",
+                    merchant=it["merchant"],
+                    note=it["note"],
+                    raw_excerpt=transcript[:240],
+                    category_name=it["category_name"],
+                    confidence="high",
+                    has_clock=it["has_clock"],
+                    refunded_cents=it["refunded_cents"],
+                )
+                bkey = make_bill_key(
+                    actor.user_id, row_obj.occurred_at, row_obj.has_clock, row_obj.amount_cents, row_obj.merchant
+                )
+                conn.execute(
+                    """
+                    INSERT INTO inbox_rows (inbox_job_id, file_index, bill_key, item_json, outcome, expense_id, created_at)
+                    VALUES (?, 0, ?, ?, 'recorded', ?, ?)
+                    """,
+                    (job_id, bkey, json.dumps(row_obj.__dict__, ensure_ascii=False), eid, now),
+                )
+            for eid, it in zip(eids, prepared):
+                dups = find_same_day_same_amount(
+                    conn, actor.user_id, it["amount_cents"] + it["refunded_cents"], it["occurred_at"], eids
+                )
+                ser = serialize_expense(get_expense(conn, eid))
+                ser["possible_duplicates"] = [serialize_expense(d) for d in dups]
+                created.append(ser)
+            batch = conn.batch()
+            save_tally(conn, job_id, batch=batch)
+    except Exception:
+        (settings.uploads_dir / saved["rel_path"]).unlink(missing_ok=True)
+        raise
+    return JSONResponse({"job_id": job_id, "expenses": created, "batch": batch}, status_code=201)
+
+
 ROUTES = [
     Route("/api/v1/inbox", api_inbox_list, methods=["GET"]),
     Route("/api/v1/inbox", api_inbox_submit, methods=["POST"]),
+    Route("/api/v1/inbox/voice-preview", api_inbox_voice_preview, methods=["POST"]),
+    Route("/api/v1/inbox/voice-confirm", api_inbox_voice_confirm, methods=["POST"]),
     Route("/api/v1/inbox/recent", api_inbox_recent, methods=["GET"]),
     Route("/api/v1/inbox/pending", api_inbox_pending, methods=["GET"]),
     Route("/api/v1/inbox/{job_id:int}", api_inbox_detail, methods=["GET"]),

@@ -19,9 +19,9 @@ from app.db import CST, now_cst_str
 if TYPE_CHECKING:
     from app.ai import ParsedBillItem
 
-# 由人主动录入的来源：手填、语音助理、一句话快记、历史导入。
+# 由人主动录入的来源：手填、语音助理、一句话快记、语音记账、历史导入。
 # 之后再传的账单截图若金额相同，很可能是同一笔，需要与这些来源做撞车检测。
-HAND_SOURCES = ("manual", "assistant", "ai_text", "csv_import")
+HAND_SOURCES = ("manual", "assistant", "ai_text", "ai_voice", "csv_import")
 VALID_SOURCES = (*HAND_SOURCES, "ai_image")
 
 # 向个人转账达到此金额需人工确认是否属于家庭支出
@@ -39,7 +39,10 @@ EXPENSE_SELECT = """
         CASE WHEN e.split_of_id IS NOT NULL THEN (
             SELECT SUM(p.amount_cents + p.refunded_cents) FROM expenses p
             WHERE p.split_of_id = e.split_of_id AND p.status != 'deleted'
-        ) END AS order_cents
+        ) END AS order_cents,
+        CASE WHEN e.source = 'ai_voice' AND e.inbox_job_id IS NOT NULL THEN (
+            SELECT json_extract(j.files_json, '$[0].rel_path') FROM inbox_jobs j WHERE j.id = e.inbox_job_id
+        ) END AS audio_path
     FROM expenses e
     JOIN users u ON u.id = e.user_id
     JOIN categories c ON c.id = e.category_id

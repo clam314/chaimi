@@ -44,6 +44,14 @@ export function openBill(exp, isResolving = false, leave = closeModal) {
            </div>`
         : ""
     }
+    ${
+      exp.audio_url
+        ? `<div class="voice-preview-box">
+             <div class="voice-preview-head">原始语音${exp.raw_excerpt ? `：「${escapeHtml(exp.raw_excerpt)}」` : ""}</div>
+             <audio controls preload="metadata" src="${escapeHtml(exp.audio_url)}" class="voice-audio-player"></audio>
+           </div>`
+        : ""
+    }
     <div class="field-pair">
       <div class="field-group">
         <label for="edit-paid">付款金额（元）</label>

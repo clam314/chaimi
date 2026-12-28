@@ -55,6 +55,7 @@ jizhang/
 │   ├── passkey.js              # 浏览器原生 WebAuthn 调用与 Base64URL 编解码封装（零外部依赖）
 │   ├── account.js              # 登录、通行密钥与密码管理，设置页里的个人安全、设备、最近操作和后台入口
 │   ├── app.js                  # 记账页主逻辑（加减法计算器、收件箱上传轮询、待核对裁决、统计钻取）
+│   ├── voice.js                # 记账页语音录制与双模式入账（直接异步进收件箱 / 先预览确认再入账）
 │   ├── bill.js                 # 一笔账单的弹窗：编辑、核对、看原图
 │   ├── records.js              # 识别记录：每一批认出了哪些行、怎么处理的，指明退款，重新识别
 │   ├── tidy.js                 # 流水页的多选整理、回收站
@@ -98,7 +99,7 @@ jizhang/
 
 ## 3. 数据库 Schema 详解 (`app/db.py`)
 
-数据库默认位于 `DATA_DIR/jizhang.db`，共 13 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 7）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
+数据库默认位于 `DATA_DIR/jizhang.db`，共 13 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 8）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
 
 ### 3.1 `users`（家庭成员表）
 | 字段 | 类型 | 说明 |
@@ -109,6 +110,7 @@ jizhang/
 | `role` | `TEXT` | `admin` 管理员 / `member` 成员 |
 | `password_hash` | `TEXT` | 加盐 scrypt 哈希，参数写在开头；空字符串表示没设密码（或关闭密码登录时已清空） |
 | `webauthn_id` | `TEXT` | 随机生成的 16 字节 Base64URL 标识，用作通行密钥 `userHandle`，改名也不变 |
+| `voice_mode` | `TEXT` | 该成员在记账页的语音记账方式：`direct`（默认，直接异步入收件箱）或 `confirm`（先识别预览确认再入账），在管理后台按成员设置 |
 | `disabled_at` | `TEXT` | 停用时间，空字符串表示在用。成员只停用、不删除，历史账单还要引用 |
 | `created_at` | `TEXT` | 创建时间 (`YYYY-MM-DD HH:MM:SS`, UTC+8) |
 
@@ -152,7 +154,7 @@ jizhang/
 | :--- | :--- | :--- |
 | `id` | `INTEGER PK` | 自增任务 ID |
 | `user_id` | `INTEGER FK` | 上传该素材的成员 ID |
-| `input_type` | `TEXT` | `images`（含 1~N 张图片）或 `text`（纯自然语言短句） |
+| `input_type` | `TEXT` | `images`（含 1~N 张图片）、`voice`（单条语音录音）或 `text`（纯自然语言短句） |
 | `files_json` | `TEXT (JSON)` | 数组：`[{rel_path, orig_name, sha256, mime_type, done, item_count, again}]`，其中 `rel_path` 相对于 `DATA_DIR/uploads/`；`done` 表示该图已识别入账，重试时跳过；`again` 表示正等着重新识别 |
 | `raw_text_input` | `TEXT` | 用户输入的文本或传图附带的补充说明 |
 | `status` | `TEXT` | `pending` → `processing` → `done` / `waiting_retry` / `failed` / `discarded`（用户放弃） |
@@ -176,7 +178,7 @@ jizhang/
 | `merchant` | `TEXT` | 商户或收款对象原名 |
 | `note` | `TEXT` | 具体商品或用途备注（统计钻取的核心聚合字段） |
 | `raw_excerpt` | `TEXT` | 截图该行原始文本或导入来源摘要 |
-| `source` | `TEXT` | `manual` / `ai_image` / `ai_text` / `assistant` / `csv_import`（写入与筛选时仍接受旧值 `muse`，按 `assistant` 处理） |
+| `source` | `TEXT` | `manual` / `ai_image` / `ai_text` / `ai_voice` / `assistant` / `csv_import`（写入与筛选时仍接受旧值 `muse`，按 `assistant` 处理） |
 | `inbox_job_id` | `INTEGER FK` | 关联 `inbox_jobs.id` |
 | `image_path` | `TEXT` | 凭证图片相对路径（非空时前端可点击查看原图） |
 | `status` | `TEXT` | **`active`**（正式计入总支出）、**`pending_confirm`**（暂挂起不计入总支出）、**`deleted`**（软删除） |
@@ -358,7 +360,7 @@ jizhang/
 | `GET` | `/members` | 管理员 | 成员（身份、支付昵称、是否设了密码、停用时间、设备数、最近使用）与还没用掉的链接 |
 | `POST` | `/members/invites` | 管理员 | `{name}` 邀请新成员，或 `{user_id}` 给已有成员发链接（发给自己的只能绑通行密钥）。前端拼成 `网址/#invite=<token>`，井号后面的内容不会发给服务器、不进日志 |
 | `DELETE` | `/members/invites/{id}` | 管理员 | 作废一个链接 |
-| `PATCH` | `/members/{id}` | 管理员 | `{name, payment_aliases, role, disabled}`，只传要改的；停用自己或最后一位管理员返回 409 |
+| `PATCH` | `/members/{id}` | 管理员 | `{name, payment_aliases, role, voice_mode, disabled}`，只传要改的；停用自己或最后一位管理员返回 409 |
 | `GET` / `POST` | `/keys` | 管理员 | 查看密钥；生成 `{scope, name, user_id}`，原文只返回这一次 |
 | `PATCH` / `DELETE` | `/keys/{id}` | 管理员 | 改默认记给谁；停用 |
 
@@ -392,7 +394,9 @@ jizhang/
 
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/inbox` | 助理 | 上传图片 (`multipart/form-data` 字段 `files`) 或文本 JSON (`{"text": "..."}`)；传 `sync=1`/`true` 可同步等待解析结果；文本可带 `request_id` 防重提，同一个编号换了文字返回 409；按内容认图片格式，不是图片的返回 400；`recognizer` 为 `none` 时返回 409 |
+| `POST` | `/inbox` | 助理 | 上传图片 (`multipart/form-data` 字段 `files`)、单条语音 (`audio`) 或文本 JSON (`{"text": "..."}`)；传 `sync=1`/`true` 可同步等待解析结果；可带 `request_id` 防重提；按文件头内容认图片和音频格式；`recognizer` 为 `none` 时返回 409 |
+| `POST` | `/inbox/voice-preview` | 成员 | 语音「先确认再入账」第一步：上传 `audio` 当场识别返回 `{transcript, items}` 供预览编辑，不落库、不留文件 |
+| `POST` | `/inbox/voice-confirm` | 成员 | 语音「先确认再入账」第二步：上传 `audio`、`transcript` 与核对后的 `items` 正式入账并留存原始录音，返回 `{job_id, expenses, batch}` |
 | `GET` | `/inbox` | 助理 | 识别记录：交过的每一批，新的在前；`?before=<上一页最后一条的 id>` 往下翻 |
 | `GET` | `/inbox/{job_id}` | 助理 | 这一批认出的每一行：识别出的样子、处理结果 `outcome` / `outcome_text`、对应的账单 `expense`、一单里有哪几类商品 `goods`、拆开后记成了哪几笔 `split_into`、还能怎么处理 `action`；没配上的退款另带候选账单 `candidates` |
 | `POST` | `/inbox/rows/{row_id}/resolve` | 成员 | 处理一行：`{"action": "record"}` 还是记上，`"correct"` 按重新识别的结果改，`"refund"` 加 `expense_id` 指明退的是哪笔，`"split"` 把合在一起记的一单按商品拆开。返回 `{expense, batch}`；这一行已经处理过的返回 409 |

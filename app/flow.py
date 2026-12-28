@@ -56,6 +56,11 @@ def snapshot(conn: sqlite3.Connection, days: int) -> dict[str, Any]:
     }
 
 
+def _flow_source(source: str) -> str:
+    """语音记账和打字一句话在全景图里走同一条「一句话」通道，不挤占窄屏顶部的 5 个入口槽位。"""
+    return "ai_text" if source == "ai_voice" else source
+
+
 def _recorded(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
     """
     记进账本的：总数、各入口、各分类、哪个入口进了哪一类各多少笔（links），以及按先后排好的每一笔 bills：
@@ -83,16 +88,16 @@ def _recorded(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
     per_dot = max(1, -(-len(bills) // MAX_DOTS))
     return {
         "total": total(bills),
-        "sources": [{"key": s, **total([b for b in bills if b["source"] == s])} for s in SOURCES],
+        "sources": [{"key": s, **total([b for b in bills if _flow_source(b["source"]) == s])} for s in SOURCES],
         "categories": categories,
         "links": [
             [SOURCES.index(s), place[c], n]
-            for (s, c), n in Counter((b["source"], b["category_id"]) for b in bills).items()
+            for (s, c), n in Counter((_flow_source(b["source"]), b["category_id"]) for b in bills).items()
         ],
         "from": first.isoformat(),
         "per_dot": per_dot,
         "bills": [
-            [SOURCES.index(b["source"]), place[b["category_id"]], b["amount_cents"] / 100,
+            [SOURCES.index(_flow_source(b["source"])), place[b["category_id"]], b["amount_cents"] / 100,
              (date.fromisoformat(b["day"]) - first).days, b["name"]]
             for b in bills[::per_dot]
         ],
@@ -103,7 +108,8 @@ def _recognized(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
     """识别过多少素材、认出多少行，哪些行没有另记一笔：skipped 是 [入口, 原因, 行数]。"""
     jobs = conn.execute(
         """
-        SELECT COUNT(*) AS jobs, COALESCE(SUM(json_array_length(files_json)), 0) AS images
+        SELECT COUNT(*) AS jobs,
+               COALESCE(SUM(CASE WHEN input_type = 'images' THEN json_array_length(files_json) ELSE 0 END), 0) AS images
         FROM inbox_jobs WHERE status = 'done' AND created_at >= ?
         """,
         (since,),
@@ -212,7 +218,7 @@ def _cursor(conn: sqlite3.Connection) -> str:
 
 
 def _images(job: sqlite3.Row) -> int:
-    return len(json.loads(job["files_json"] or "[]"))
+    return len(json.loads(job["files_json"] or "[]")) if job["input_type"] == "images" else 0
 
 
 def _said(job: sqlite3.Row) -> str:

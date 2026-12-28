@@ -169,10 +169,9 @@ async def api_meta(request: Request) -> JSONResponse:
         me: dict[str, Any] = {"kind": actor.kind, "user_id": actor.user_id, "user_name": actor.user_name}
         passkey_cnt = 0
         if actor.kind == "user":
-            has_password = bool(
-                settings.password_login_enabled and get_member(conn, actor.user_id)["password_hash"] != ""
-            )
-            me.update(role=actor.role, has_password=has_password)
+            member = get_member(conn, actor.user_id)
+            has_password = bool(settings.password_login_enabled and member["password_hash"] != "")
+            me.update(role=actor.role, has_password=has_password, voice_mode=member["voice_mode"])
             passkey_cnt = count_passkeys(conn, actor.user_id)
         assistants, recognized_by = assistant_names(conn), recognizer(conn, settings)
         users = []
@@ -1247,7 +1246,7 @@ async def api_serve_upload(request: Request) -> Response:
     rel = request.path_params["rel_path"]
     target = (settings.uploads_dir / rel).resolve()
     if not target.is_relative_to(settings.uploads_dir.resolve()) or not target.is_file():
-        raise HTTPException(status_code=404, detail="图片不存在")
+        raise HTTPException(status_code=404, detail="文件不存在")
     # 图入库后不再改动，自己的浏览器可以留一天；private 是不许中间的 CDN 留，见 SafetyHeaders
     return FileResponse(target, headers={"Cache-Control": "private, max-age=86400"})
 
@@ -1303,7 +1302,8 @@ class SafetyHeaders:
     """
 
     HEADERS = {
-        "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; media-src 'self' blob:; "
         "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "same-origin",
