@@ -74,7 +74,7 @@
 
 ### 1. 手机端：随手记、顺手核对
 
-在 iPhone Safari 打开网址点「添加到主屏幕」，平时就像原生 App 一样独立全屏运行。普通家庭成员底部只有个人「我的」页（改密码、看设备、撤回误操作），不展示任何系统设置。
+在 iPhone Safari 打开网址点「添加到主屏幕」，平时就像原生 App 一样独立全屏运行。支持绑定 **通行密钥（Passkey）** 刷脸或指纹免密登录（在后台也可一键关闭密码登录）。普通家庭成员底部只有个人「我的」页（通行密钥/密码、看设备、撤回误操作），不展示任何系统设置。
 
 <table>
   <tr>
@@ -134,10 +134,10 @@ docker compose up -d --build
 docker compose logs jizhang   # 找到日志里的 8 位「首次设置口令」
 ```
 
-打开 `http://服务器IP:8000`，填上日志里的**首次设置口令**、你的名字和密码创建管理员（口令随即作废）。接着进 `/admin` 的「成员与设备」点「邀请成员」，把一次性链接发给家里人设密码即可。
+打开 `http://服务器IP:8000`（若已套好 HTTPS 域名，打开 `https://你的域名` 可直接绑定通行密钥而无需设密码），填上日志里的**首次设置口令**和你的名字完成初始化（口令随即作废）。接着进 `/admin#members` 的「成员与设备」点「邀请成员」，把一次性链接发给家里人即可；所有人都绑好通行密钥后，可在该页点 **「关闭密码登录」** 切换为纯通行密钥模式。
 
 > [!IMPORTANT]
-> **绑域名放公网请一定要套 HTTPS**（保护登录密码传输，iOS Safari「添加到主屏幕」获得全屏体验也要求 HTTPS）。
+> **放公网或使用通行密钥（Passkey）请务必套 HTTPS 域名**（浏览器要求通行密钥必须运行在受信任的 HTTPS 域名下，支持非 443 自定义端口；iOS Safari「添加到主屏幕」全屏体验同样要求 HTTPS）。
 > 用 **Caddy** 两行就够：
 > ```caddyfile
 > jz.example.com {
@@ -152,7 +152,7 @@ docker compose logs jizhang   # 找到日志里的 8 位「首次设置口令」
 
 ```bash
 uv venv .venv
-uv pip install starlette uvicorn httpx pydantic python-multipart python-dotenv
+uv pip install starlette uvicorn httpx pydantic python-multipart python-dotenv cryptography
 cp .env.example .env
 .venv/bin/python -m app.main
 ```
@@ -185,9 +185,13 @@ git pull && docker compose up -d --build
 </details>
 
 <details>
-<summary><strong>忘了管理员密码 / 网页打不开时怎么在命令行恢复</strong></summary>
+<summary><strong>丢了通行密钥 / 忘了管理员密码 / 网页打不开时怎么在命令行恢复</strong></summary>
 
-- **重置管理员密码**：
+- **生成一次性通行密钥绑定链接（不开启密码登录，换域名也能在此更新绑定域名）**：
+  ```bash
+  docker compose exec jizhang python -m app.manage login-link
+  ```
+- **重置管理员密码（若之前关闭了密码登录，会自动重新开启）**：
   ```bash
   docker compose exec jizhang python -m app.manage reset-password
   ```

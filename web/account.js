@@ -1,9 +1,10 @@
-// 登录页，以及设置页里和自己账号有关的部分：密码、设备、最近操作。成员、密钥、备份在管理后台，见 admin.js。
+// 登录页，以及设置页里和自己账号有关的部分：通行密钥、密码（仅开启密码登录时显示）、设备、最近操作。成员、密钥、备份在管理后台，见 admin.js。
 
 import {
   $,
   api,
   closeModal,
+  copyText,
   escapeHtml,
   forgetLegacyToken,
   guarded,
@@ -22,82 +23,252 @@ import {
   expandActivity,
   ledgerChanged,
   onEach,
+  passkeyRows,
   passwordInput,
   post,
   signOut,
 } from "./parts.js";
+import {
+  browserSupportsPasskey,
+  createPasskeyCredential,
+  getPasskeyAssertion,
+  isWeChatBrowser,
+} from "./passkey.js";
 
-/* ================= 登录页：登录 / 首次设置 / 打开设密码链接 ================= */
+/* ================= 登录页：登录 / 首次设置 / 打开一次性链接 ================= */
 
 const NEW_PASSWORD_HINT = "设一个密码，至少 8 位";
 let authMode = "login"; // login | setup | invite
 let inviteToken = "";
-let needsSetup = false;
+let activePasswordLogin = true;
+let authStatus = { needs_setup: false, password_login: true, has_passkeys: false, webauthn: { available: false, reason: "" } };
 
-function renderAuth(mode, { sub, name = "", error = "" }) {
+const canUsePasskeyHere = (webauthn) => Boolean(webauthn?.available) && browserSupportsPasskey() && !isWeChatBrowser();
+
+function passkeyUnavailableReason(webauthn, forInvite = false) {
+  if (isWeChatBrowser()) {
+    return forInvite
+      ? "微信内置浏览器无法创建系统通行密钥。请点右上角「…」，选择在 Safari 或系统浏览器中打开（当前链接未消耗，切换后依然有效）。"
+      : "微信内置浏览器无法调用系统通行密钥。请点右上角「…」，选择在 Safari 或系统浏览器中打开。";
+  }
+  if (!browserSupportsPasskey()) {
+    return "当前浏览器或网址不支持通行密钥，请通过受信任的 HTTPS 域名并用 Safari、Chrome 或 Edge 打开。";
+  }
+  return webauthn?.reason || "当前访问地址不支持通行密钥，请改用 HTTPS 域名访问。";
+}
+
+function finishSignInRedirect(welcomeKind = "") {
+  forgetLegacyToken();
+  if (welcomeKind && !isStandalone()) sessionStorage.setItem("jz_welcome", welcomeKind);
+  const next = new URLSearchParams(location.search).get("next");
+  location.replace(next === "admin" ? "/admin" : "/");
+}
+
+function renderAuth(mode, { sub, name = "", error = "", passwordLogin = authStatus.password_login, webauthn = authStatus.webauthn }) {
   authMode = mode;
+  const pwOn = Boolean(passwordLogin);
+  activePasswordLogin = pwOn;
+  const pkReady = canUsePasskeyHere(webauthn);
+  const showPasskeyLogin = mode === "login" && (!pwOn || (pkReady && authStatus.has_passkeys));
+  const showPasswordInputs = pwOn;
+  const blockedWithoutPassword = !pwOn && !pkReady;
+
   $("app-shell").classList.add("hidden");
   $("auth-screen").classList.remove("hidden");
   $("auth-mode-badge").textContent = {
     login: "CHAIMI · 账本登录",
     setup: "CHAIMI · 首次初始化",
-    invite: "CHAIMI · 成员加入",
+    invite: "CHAIMI · 成员绑定",
   }[mode];
   $("auth-sub").textContent = sub;
-  $("auth-code").classList.toggle("hidden", mode !== "setup");
-  $("auth-code").required = mode === "setup";
+
+  // 微信内点开链接或未走 HTTPS 域名、且已关闭密码登录时，直接给出明确指引
+  $("auth-wechat-tip").classList.toggle("hidden", !blockedWithoutPassword);
+  $("auth-wechat-tip").textContent = blockedWithoutPassword ? passkeyUnavailableReason(webauthn, mode === "invite") : "";
+
+  // 登录页顶部的「使用通行密钥登录」主按钮
+  $("auth-passkey-box").classList.toggle("hidden", !showPasskeyLogin || blockedWithoutPassword);
+  $("auth-passkey-btn").innerHTML = `${UI_ICONS.passkey}<span>使用通行密钥登录</span>`;
+  $("auth-passkey-btn").disabled = false;
+  $("auth-divider").classList.toggle("hidden", !(showPasskeyLogin && showPasswordInputs));
+
+  // 首次设置口令
+  $("auth-code").classList.toggle("hidden", mode !== "setup" || blockedWithoutPassword);
+  $("auth-code").required = mode === "setup" && !blockedWithoutPassword;
+
+  // 名字输入框：仅通行密钥的日常登录不需要填名字，由系统钥匙串自动识别身份
+  const needName = !(mode === "login" && !pwOn) && !blockedWithoutPassword;
+  const wasInviteName = $("auth-name").readOnly;
+  $("auth-name").classList.toggle("hidden", !needName);
+  $("auth-name").required = needName;
   $("auth-name").readOnly = mode === "invite";
   if (name) $("auth-name").value = name;
+  else if (mode !== "invite" && wasInviteName) $("auth-name").value = "";
+
+  // 密码输入框：关闭密码登录时彻底隐藏、不参与校验；切换模式时清空并收起明文显示
+  $("auth-password-box").classList.toggle("hidden", !showPasswordInputs);
+  $("auth-password").required = showPasswordInputs;
+  $("auth-password").value = "";
+  $("auth-password").type = "password";
+  const revealBtn = $("auth-password-box").querySelector(".reveal-btn");
+  if (revealBtn) revealBtn.textContent = "显示";
   $("auth-password").autocomplete = mode === "login" ? "current-password" : "new-password";
   $("auth-password").placeholder = mode === "login" ? "密码" : NEW_PASSWORD_HINT;
-  $("auth-submit-btn").textContent = { login: "登录", setup: "完成设置", invite: "设好密码，进入账本" }[mode];
+
+  // 主提交按钮：关闭密码登录时，login 页只留上面的通行密钥按钮；setup / invite 页提交即绑定通行密钥
+  const showSubmit = (pwOn || mode !== "login") && !blockedWithoutPassword;
+  $("auth-submit-btn").classList.toggle("hidden", !showSubmit);
   $("auth-submit-btn").disabled = false;
+  $("auth-submit-btn").textContent = pwOn
+    ? { login: "登录", setup: "完成设置", invite: "设好密码，进入账本" }[mode]
+    : { login: "使用通行密钥登录", setup: "创建通行密钥，完成设置", invite: "绑定通行密钥，进入账本" }[mode];
+
+  // 兼容模式下，首次设置和邀请页也允许不设密码、直接绑定通行密钥
+  const showAltPasskey = pwOn && pkReady && (mode === "setup" || mode === "invite");
+  $("auth-passkey-alt-btn").classList.toggle("hidden", !showAltPasskey);
+  $("auth-passkey-alt-btn").disabled = false;
+
   $("auth-error").textContent = error;
   $("auth-help").textContent = {
-    login: "没有密码或忘了密码，请管理员发个链接给你",
+    login: pwOn
+      ? "没有登录凭证或忘了密码，请管理员发个链接给你"
+      : "新设备登录可用已绑定的手机扫码，或请管理员发一条绑定链接",
     setup: "口令在服务器的启动日志里（docker compose logs 可以看到），每次启动都会换",
-    invite: "以后换手机或重新登录，都用这个名字和密码",
+    invite: pwOn ? "以后换手机或重新登录，都用这次设好的方式" : "私钥保存在你设备的系统钥匙串里，服务器只保存公钥",
   }[mode];
-  $("auth-switch-btn").classList.toggle("hidden", mode === "invite" || !needsSetup);
-  $("auth-switch-btn").textContent = mode === "setup" ? "已经有密码了，直接登录" : "首次设置管理员";
+
+  const canSwitchSetup = mode !== "invite" && Boolean(authStatus.needs_setup);
+  $("auth-switch-btn").classList.toggle("hidden", !canSwitchSetup);
+  $("auth-switch-btn").textContent =
+    mode === "setup" ? (pwOn ? "已经有凭证了，直接登录" : "已绑通行密钥，直接登录") : "首次设置管理员";
 }
 
-const renderLogin = (error = "") => renderAuth("login", { sub: "用名字和密码登录，之后本机长期免登录", error });
-const renderSetup = () => renderAuth("setup", { sub: "还没有管理员，先来设置一位" });
+const renderLogin = (error = "") =>
+  renderAuth("login", {
+    sub: authStatus.password_login
+      ? authStatus.has_passkeys && canUsePasskeyHere(authStatus.webauthn)
+        ? "支持通行密钥一键登录，或用名字和密码登录"
+        : "用名字和密码登录，之后本机长期免登录"
+      : "点下方按钮，用面容、指纹或设备锁屏验证登录",
+    error,
+  });
+
+const renderSetup = (error = "") =>
+  renderAuth("setup", {
+    sub: authStatus.password_login ? "还没有管理员，先来设置一位" : "还没有管理员，输入口令和名字绑定通行密钥",
+    error,
+  });
 
 async function showSignIn(error = "") {
   closeModal();
-  const status = await fetch("/api/v1/auth/status").then((r) => r.json()).catch(() => ({}));
-  needsSetup = Boolean(status.needs_setup);
-  if (needsSetup && !error) renderSetup();
+  const status = await fetch("/api/v1/auth/status").then((r) => r.json()).catch(() => null);
+  if (status && typeof status.needs_setup === "boolean") authStatus = status;
+  if (authStatus.needs_setup && !error) renderSetup();
   else renderLogin(error);
 }
 
 document.addEventListener("signed-out", () => showSignIn());
 $("auth-switch-btn").onclick = () => (authMode === "setup" ? renderLogin() : renderSetup());
 
-/** 地址里带着设密码链接时显示设密码页。返回是否已接管页面。 */
+/** 地址里带着一次性邀请/绑定链接时接管页面。返回是否已接管。 */
 export async function openInviteLink() {
   inviteToken = new URLSearchParams(location.hash.slice(1)).get("invite") || "";
   if (!inviteToken) return false;
   try {
-    const invite = await post("/auth/invite", { token: inviteToken });
-    const sub = invite.is_new ? `欢迎，${invite.name}。设好密码就能一起记账` : `${invite.name}，请设置你的密码`;
-    renderAuth("invite", { sub, name: invite.name });
+    const [status, invite] = await Promise.all([
+      fetch("/api/v1/auth/status").then((r) => r.json()).catch(() => null),
+      post("/auth/invite", { token: inviteToken }),
+    ]);
+    if (status && typeof status.needs_setup === "boolean") authStatus = status;
+    const pwOn = Boolean(invite.password_login);
+    authStatus.password_login = pwOn;
+    const sub = pwOn
+      ? invite.is_new
+        ? `欢迎，${invite.name}。设好登录凭证就能一起记账`
+        : `${invite.name}，请设置新的登录凭证`
+      : invite.is_new
+        ? `欢迎，${invite.name}。绑定通行密钥就能一起记账`
+        : `${invite.name}，请为当前设备绑定通行密钥`;
+    renderAuth("invite", { sub, name: invite.name, passwordLogin: pwOn, webauthn: invite.webauthn });
+    return true;
   } catch (err) {
+    inviteToken = "";
+    history.replaceState(null, "", location.pathname + location.search);
+    const metaResp = await fetch("/api/v1/meta").catch(() => null);
+    if (metaResp?.ok) {
+      showToast(err.message || "这个链接已经失效");
+      return false;
+    }
     await showSignIn(err.message);
+    return true;
   }
-  return true;
 }
-// 账本已经开着时，在同一个标签页里粘贴链接只会改变 # 后面的部分，页面不会自己重新打开
 window.addEventListener("hashchange", () => location.reload());
+
+async function runUnauthPasskeyRegister() {
+  if (authMode === "setup") {
+    if (!$("auth-code").value.trim()) throw new Error("请先填写首次设置口令");
+    if (!$("auth-name").value.trim()) throw new Error("请先填写你的名字");
+  }
+  const payload =
+    authMode === "invite"
+      ? { token: inviteToken }
+      : { code: $("auth-code").value, name: $("auth-name").value };
+  const { options } = await post("/auth/passkey/register/begin", payload);
+  const credential = await createPasskeyCredential(options);
+  await post("/auth/passkey/register/finish", {
+    mode: authMode,
+    token: authMode === "invite" ? inviteToken : "",
+    credential,
+    home_screen: isStandalone(),
+  });
+  finishSignInRedirect("passkey");
+}
+
+async function runPasskeyLogin() {
+  $("auth-passkey-btn").disabled = true;
+  $("auth-error").textContent = "";
+  try {
+    const { options } = await post("/auth/passkey/login/begin");
+    const credential = await getPasskeyAssertion(options);
+    await post("/auth/passkey/login/finish", { credential, home_screen: isStandalone() });
+    finishSignInRedirect();
+  } catch (err) {
+    $("auth-passkey-btn").disabled = false;
+    $("auth-error").textContent = err.message;
+  }
+}
+
+$("auth-passkey-btn").onclick = runPasskeyLogin;
+
+$("auth-passkey-alt-btn").onclick = async () => {
+  $("auth-passkey-alt-btn").disabled = true;
+  $("auth-submit-btn").disabled = true;
+  $("auth-error").textContent = "";
+  try {
+    await runUnauthPasskeyRegister();
+  } catch (err) {
+    $("auth-passkey-alt-btn").disabled = false;
+    $("auth-submit-btn").disabled = false;
+    $("auth-error").textContent = err.message;
+  }
+};
 
 $("auth-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("auth-submit-btn").disabled = true;
+  $("auth-passkey-alt-btn").disabled = true;
   $("auth-error").textContent = "";
-  const path = { login: "/auth/login", setup: "/auth/setup", invite: "/auth/invite/accept" }[authMode];
   try {
+    if (!activePasswordLogin) {
+      if (authMode === "login") {
+        await runPasskeyLogin();
+      } else {
+        await runUnauthPasskeyRegister();
+      }
+      return;
+    }
+    const path = { login: "/auth/login", setup: "/auth/setup", invite: "/auth/invite/accept" }[authMode];
     await post(path, {
       code: $("auth-code").value,
       token: inviteToken,
@@ -105,32 +276,35 @@ $("auth-form").addEventListener("submit", async (e) => {
       password: $("auth-password").value,
       home_screen: isStandalone(),
     });
-    forgetLegacyToken();
-    if (authMode !== "login" && !isStandalone()) sessionStorage.setItem("jz_welcome", "1");
-    // 真正跳转一次，浏览器才会提示把密码存起来；同时去掉地址里的一次性链接
-    const next = new URLSearchParams(location.search).get("next");
-    location.replace(next === "admin" ? "/admin" : "/"); // 从管理后台过来登录的，登录后送回去
+    finishSignInRedirect(authMode !== "login" ? "password" : "");
   } catch (err) {
     $("auth-submit-btn").disabled = false;
+    $("auth-passkey-alt-btn").disabled = false;
     $("auth-error").textContent = err.message;
   }
 });
 
 $("sign-out-btn").onclick = guarded(signOut);
 
-/** 刚在浏览器里设好密码：提醒放到主屏幕，并说明那边要再登录一次。 */
+/** 刚在浏览器里设好凭证：提醒放到主屏幕，并说明那边第一次打开怎么登。 */
 function showHomeScreenTip() {
-  if (!sessionStorage.getItem("jz_welcome")) return false;
+  const kind = sessionStorage.getItem("jz_welcome");
+  if (!kind) return false;
   sessionStorage.removeItem("jz_welcome");
   if (!/iPhone|iPad|Android/.test(navigator.userAgent)) return false;
-  const inWeChat = /MicroMessenger/.test(navigator.userAgent);
+  const inWeChat = isWeChatBrowser();
+  const byPasskey = kind === "passkey" || !state.auth?.password_login;
   openModal(`
-    <h3>密码设好了</h3>
+    <h3>${byPasskey ? "通行密钥绑好了" : "密码设好了"}</h3>
     <p class="sheet-text">建议把账本放到手机主屏幕，用起来和 App 一样：</p>
     <ol class="sheet-steps">
       ${inWeChat ? "<li>点右上角「…」，选择用浏览器打开（iPhone 请用 Safari）</li>" : ""}
       <li>点浏览器的「分享」按钮，选「添加到主屏幕」</li>
-      <li>从主屏幕打开，再用名字和密码登录一次。主屏幕图标和浏览器各记各的登录状态，只有第一次需要</li>
+      <li>${
+        byPasskey
+          ? "从主屏幕打开，点一下「使用通行密钥登录」刷脸或指纹即可。主屏幕图标和浏览器各记各的登录状态，只有第一次需要点一下"
+          : "从主屏幕打开，再登录一次。主屏幕图标和浏览器各记各的登录状态，只有第一次需要"
+      }</li>
     </ol>
     <button type="button" id="tip-ok-btn" class="btn-primary full-width">知道了</button>
   `);
@@ -138,20 +312,117 @@ function showHomeScreenTip() {
   return true;
 }
 
-/** 打开账本后的提醒：旧版升级上来还没设密码的，每天提醒一次，不挡着记账。 */
+/** 打开账本后的提醒：已关闭密码登录但还没绑通行密钥时提醒绑定；兼容模式下旧设备没设任何凭证的每天提醒一次。 */
 export function showStartupTips() {
-  if (showHomeScreenTip() || state.actor.has_password) return;
+  if (showHomeScreenTip()) return;
+  const pwOn = Boolean(state.auth?.password_login);
+  const pkCount = state.auth?.passkey_count || 0;
+  if (!pwOn) {
+    if (pkCount > 0) return;
+    if (localStorage.getItem("jz_passkey_reminded_on") === todayStr()) return;
+    localStorage.setItem("jz_passkey_reminded_on", todayStr());
+    guarded(openPasskeysSheet)();
+    return;
+  }
+  if (state.actor.has_password || pkCount > 0) return;
   if (localStorage.getItem("jz_password_reminded_on") === todayStr()) return;
   localStorage.setItem("jz_password_reminded_on", todayStr());
   openPasswordSheet();
 }
 
+/* ================= 通行密钥与密码弹窗 ================= */
+
+async function openPasskeysSheet() {
+  const { passkeys } = await api("/api/v1/passkeys");
+  if (state.auth) state.auth.passkey_count = passkeys.length;
+  const pwOn = Boolean(state.auth?.password_login);
+  const canAddHere = canUsePasskeyHere(state.auth?.webauthn);
+
+  openModal(
+    `
+    <h3>通行密钥</h3>
+    <p class="sheet-text">${
+      !pwOn && !passkeys.length
+        ? "账本已关闭密码登录，请尽快绑定通行密钥，否则退出或换手机后无法自行登录。"
+        : "私钥保存在设备的系统钥匙串里，免输名字和密码，刷脸或按指纹即可登录。"
+    }</p>
+    ${passkeyRows(passkeys) || `<p class="hint-text mb-8">还没有绑定通行密钥。</p>`}
+    ${
+      canAddHere
+        ? ""
+        : `<div class="auth-notice mt-12">${escapeHtml(passkeyUnavailableReason(state.auth?.webauthn))}</div>`
+    }
+    <div class="btn-row mt-12">
+      ${canAddHere ? `<button type="button" id="pk-add-btn" class="btn-primary" style="flex:1;">在本机添加通行密钥</button>` : ""}
+      <button type="button" id="pk-link-btn" class="btn-outline" ${canAddHere ? "" : 'style="flex:1;"'}>给其他设备生成链接</button>
+    </div>
+    `,
+    { name: "my-passkeys" }
+  );
+
+  if (canAddHere) {
+    $("pk-add-btn").onclick = guarded(async () => {
+      const btn = $("pk-add-btn");
+      btn.disabled = true;
+      btn.textContent = "请验证设备…";
+      try {
+        const { options } = await post("/passkeys/register/begin");
+        const credential = await createPasskeyCredential(options);
+        await post("/passkeys/register/finish", { credential, home_screen: isStandalone() });
+        showToast("通行密钥已绑定");
+        await openPasskeysSheet();
+        await refreshCards();
+      } finally {
+        if ($("pk-add-btn")) {
+          $("pk-add-btn").disabled = false;
+          $("pk-add-btn").textContent = "在本机添加通行密钥";
+        }
+      }
+    });
+  }
+
+  $("pk-link-btn").onclick = guarded(async () => {
+    const { token, name } = await post("/passkeys/link");
+    const url = `${location.origin}/#invite=${token}`;
+    openModal(`
+      <h3>给「${escapeHtml(name)}」的其他设备绑定</h3>
+      <p class="sheet-text">在另一台电脑或手机的系统浏览器里打开这条一次性链接（24 小时内有效），即可为那台设备加绑一把通行密钥，不影响当前手机。</p>
+      <div class="copy-box">${escapeHtml(url)}</div>
+      <div class="btn-row">
+        <button type="button" id="self-link-copy-btn" class="btn-primary" style="flex:1;">复制链接</button>
+        ${navigator.share ? `<button type="button" id="self-link-share-btn" class="btn-outline">发送…</button>` : ""}
+        <button type="button" id="self-link-back-btn" class="btn-outline">返回</button>
+      </div>
+    `);
+    $("self-link-copy-btn").onclick = guarded(async () => {
+      showToast((await copyText(url)) ? "链接已复制" : "复制不了，请选中后手动复制");
+    });
+    if (navigator.share) {
+      $("self-link-share-btn").onclick = () => navigator.share({ title: "柴米记账 · 绑定新设备", url }).catch(() => {});
+    }
+    $("self-link-back-btn").onclick = guarded(openPasskeysSheet);
+  });
+
+  onEach("delete-passkey", async (id) => {
+    const isLast = passkeys.length <= 1 && (!pwOn || !state.actor.has_password);
+    const ask = isLast
+      ? "这是你当前唯一的登录凭证，删除后退出将无法自行登录（需管理员重发链接）。确定删除吗？"
+      : "删除这把通行密钥？删掉后对应的设备钥匙串不能再用它登录。";
+    if (!window.confirm(ask)) return;
+    await api(`/api/v1/passkeys/${id}`, { method: "DELETE" });
+    showToast("已删除这把通行密钥");
+    await openPasskeysSheet();
+    await refreshCards();
+  });
+}
+
 function openPasswordSheet() {
+  if (!state.auth?.password_login) return;
   const { user_name: name, has_password: hasPassword } = state.actor;
   openModal(`
     <h3>${hasPassword ? "修改密码" : `给「${escapeHtml(name)}」设个密码`}</h3>
     <p class="sheet-text">${
-      hasPassword ? "改好后，其他登录着的设备都会退出。" : "家庭口令已经停用，以后换手机或重新登录，都用名字和密码。"
+      hasPassword ? "改好后，其他登录着的设备都会退出。" : "设好后换手机或重新登录，可用名字和密码登录。"
     }</p>
     <form id="password-form">
       <input type="text" name="username" autocomplete="username" value="${escapeHtml(name)}" class="sr-only" readonly tabindex="-1" />
@@ -191,7 +462,7 @@ function openPasswordSheet() {
       showToast(res.signed_out_devices ? `密码已保存，另外 ${res.signed_out_devices} 台设备已退出` : "密码已保存");
       await refreshCards();
     } catch (err) {
-      if (!$("pw-error")) return showToast(err.message); // 弹窗已经被关掉了
+      if (!$("pw-error")) return showToast(err.message);
       $("pw-error").textContent = err.message;
       $("pw-save-btn").disabled = false;
     }
@@ -222,18 +493,46 @@ function renderRows(box, rows) {
 export async function renderAccountCards() {
   const me = state.actor;
   const isAdmin = me.role === "admin";
+  const pwOn = Boolean(state.auth?.password_login);
+  const pkCount = state.auth?.passkey_count || 0;
+  const webauthnOk = canUsePasskeyHere(state.auth?.webauthn);
   $("current-actor-role").textContent = isAdmin ? "管理员" : "成员";
 
   const { devices } = await api("/api/v1/devices");
-  const rows = [
-    me.has_password
-      ? { title: "修改密码", hint: "改好后其他设备都会退出", icon: UI_ICONS.lock, open: openPasswordSheet }
-      : { title: "设置密码", hint: "还没有设，换手机后会登不上", icon: UI_ICONS.lock, alert: true, open: openPasswordSheet },
+  const rows = [];
+
+  if (!pwOn || pkCount > 0 || webauthnOk) {
+    rows.push({
+      title: "通行密钥",
+      hint: pkCount
+        ? `已绑定 ${pkCount} 把，刷脸或指纹免密登录`
+        : !pwOn
+          ? "还没有绑定，退出或换设备后会登不上"
+          : "绑定后免输名字和密码，刷脸或指纹直接登录",
+      icon: UI_ICONS.passkey,
+      alert: !pwOn && pkCount === 0,
+      open: openPasskeysSheet,
+    });
+  }
+
+  // 关闭密码登录时，彻底不展示任何密码设置/修改入口
+  if (pwOn) {
+    rows.push(
+      me.has_password
+        ? { title: "修改密码", hint: "改好后其他设备都会退出", icon: UI_ICONS.lock, open: openPasswordSheet }
+        : pkCount > 0
+          ? { title: "设置备用密码", hint: "已绑通行密钥，可不设", icon: UI_ICONS.lock, open: openPasswordSheet }
+          : { title: "设置密码", hint: "还没有设，换手机后会登不上", icon: UI_ICONS.lock, alert: true, open: openPasswordSheet }
+    );
+  }
+
+  rows.push(
     { title: "登录设备", hint: `登录着 ${devices.length} 台`, icon: UI_ICONS.devices, open: openDevicesSheet },
-    { title: "最近操作", hint: "谁改了什么，改错了可以恢复", icon: UI_ICONS.history, open: () => openActivitySheet(false) },
-  ];
+    { title: "最近操作", hint: "谁改了什么，改错了可以恢复", icon: UI_ICONS.history, open: () => openActivitySheet(false) }
+  );
+
   if (isAdmin) {
-    const backup = await api("/api/v1/backups").catch((err) => ({ error: err.message })); // 读不到也不能让整页空着
+    const backup = await api("/api/v1/backups").catch((err) => ({ error: err.message }));
     const [problem] = adminProblems(backup, state.ai);
     rows.push(
       {

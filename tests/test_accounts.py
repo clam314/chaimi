@@ -5,13 +5,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
+import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,15 +23,18 @@ from typing import Any
 from unittest.mock import patch
 
 import httpx
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 from starlette.exceptions import HTTPException
 from starlette.routing import Route
 from test_business_rules import PASSWORD, at, bill, env, run_tests
 
-from app import backup, manage
+from app import admin_prefs, backup, manage, restore
 from app.auth import check_new_password, client_source, describe_device, hash_token
 from app.backup import BackupError, BackupKeeper, open_database
 from app.config import Settings
 from app.db import CST, Database
+from app.webauthn import b64u_decode, b64u_encode
 
 BOB = "another-pass-9"  # Env.join() 设的密码
 WEB = Path(__file__).resolve().parent.parent / "web"
@@ -46,7 +53,8 @@ async def names(e: Any) -> dict[str, int]:
 
 async def test_first_setup_needs_the_code_and_happens_only_once():
     async with env() as e:
-        assert await e.req("GET", "/auth/status", 200, headers={}) == {"needs_setup": False}
+        status = await e.req("GET", "/auth/status", 200, headers={})
+        assert not status["needs_setup"] and status["password_login"] is True and status["has_passkeys"] is False
         with e.db.session() as c:
             c.execute("UPDATE users SET password_hash = '', role = 'member'")
         assert (await e.req("GET", "/auth/status", headers={}))["needs_setup"], "没有能登录的管理员时才开放"
@@ -226,10 +234,13 @@ ASSISTANT_MAY = {
 PUBLIC = {
     "GET /health", "GET /auth/status", "POST /auth/setup", "POST /auth/login", "POST /auth/logout",
     "POST /auth/invite", "POST /auth/invite/accept",
+    "POST /auth/passkey/register/begin", "POST /auth/passkey/register/finish",
+    "POST /auth/passkey/login/begin", "POST /auth/passkey/login/finish",
 }
 ADMIN_ONLY = {
     "GET /admin/stats",
     "GET /preferences", "PUT /preferences",
+    "PUT /auth/policy",
     "POST /storage/cleanup",
     "GET /flow", "GET /flow/news",
     "GET /members", "POST /members/invites", "DELETE /members/invites/1", "PATCH /members/1",
@@ -647,6 +658,443 @@ def test_every_admin_button_does_something():
         mod_block = re.search(rf"^export const {export_name} = \{{\n(.*?)^\}};", mod_src, re.S | re.M).group(1)
         mod_defined = set(re.findall(r'^  (?:async )?"?([\w-]+)"?[(:]', mod_block, re.M))
         assert mod_used == mod_defined, f"{mod_name} 没有对应的动作：{mod_used - mod_defined}；多余：{mod_defined - mod_used}"
+
+
+# === 通行密钥（Passkey）与关闭密码登录开关 ===
+
+
+def _cbor_encode(val: Any) -> bytes:
+    """测试软验证器用的最小 CBOR 编码器，严格生成 WebAuthn 规范的二进制结构。"""
+    def head(major: int, n: int) -> bytes:
+        tag = major << 5
+        if n < 24:
+            return bytes([tag | n])
+        if n < 256:
+            return bytes([tag | 24, n])
+        if n < 65536:
+            return bytes([tag | 25]) + n.to_bytes(2, "big")
+        return bytes([tag | 26]) + n.to_bytes(4, "big")
+
+    if isinstance(val, bool):
+        return bytes([0xF5 if val else 0xF4])
+    if isinstance(val, int):
+        return head(0, val) if val >= 0 else head(1, -1 - val)
+    if isinstance(val, bytes):
+        return head(2, len(val)) + val
+    if isinstance(val, str):
+        raw = val.encode("utf-8")
+        return head(3, len(raw)) + raw
+    if isinstance(val, list):
+        return head(4, len(val)) + b"".join(_cbor_encode(x) for x in val)
+    if isinstance(val, dict):
+        return head(5, len(val)) + b"".join(_cbor_encode(k) + _cbor_encode(v) for k, v in val.items())
+    raise TypeError(f"unsupported cbor type: {type(val)}")
+
+
+class SoftPasskey:
+    """模拟一台手机或电脑里的硬件/钥匙串通行密钥（P-256 ECDSA）。"""
+
+    def __init__(
+        self,
+        *,
+        aaguid: str = "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",  # iCloud 钥匙串
+        synced: bool = True,
+        with_extensions: bool = False,
+    ) -> None:
+        self.priv = ec.generate_private_key(ec.SECP256R1())
+        nums = self.priv.public_key().public_numbers()
+        self.x = nums.x.to_bytes(32, "big")
+        self.y = nums.y.to_bytes(32, "big")
+        self.cred_id = secrets.token_bytes(24)
+        self.aaguid = uuid.UUID(aaguid).bytes
+        self.synced = synced
+        self.with_extensions = with_extensions
+        self.sign_count = 0
+        self.user_handle = b""
+
+    def create(self, options: dict[str, Any], origin: str, *, rp_id: str | None = None, flags: int | None = None) -> dict[str, Any]:
+        self.user_handle = b64u_decode(options["user"]["id"])
+        rp = rp_id or options["rp"]["id"]
+        if flags is None:
+            # UP(0x01) | UV(0x04) | AT(0x40)，云同步时加 BE(0x08)|BS(0x10)，带扩展时加 ED(0x80)
+            flags = 0x01 | 0x04 | 0x40 | (0x18 if self.synced else 0) | (0x80 if self.with_extensions else 0)
+        cose_key = {1: 2, 3: -7, -1: 1, -2: self.x, -3: self.y}
+        ext_bytes = _cbor_encode({"credProps": {"rk": True}}) if (flags & 0x80) else b""
+        count = 0 if self.synced else 1
+        self.sign_count = count
+        auth_data = (
+            hashlib.sha256(rp.encode("utf-8")).digest()
+            + bytes([flags])
+            + count.to_bytes(4, "big")
+            + self.aaguid
+            + len(self.cred_id).to_bytes(2, "big")
+            + self.cred_id
+            + _cbor_encode(cose_key)
+            + ext_bytes
+        )
+        att_obj = _cbor_encode({"fmt": "none", "attStmt": {}, "authData": auth_data})
+        client_data = json.dumps(
+            {"type": "webauthn.create", "challenge": options["challenge"], "origin": origin, "crossOrigin": False}
+        ).encode("utf-8")
+        cid = b64u_encode(self.cred_id)
+        return {
+            "id": cid,
+            "rawId": cid,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": b64u_encode(client_data),
+                "attestationObject": b64u_encode(att_obj),
+                "transports": ["internal", "hybrid"] if self.synced else ["internal"],
+            },
+        }
+
+    def assert_login(
+        self,
+        options: dict[str, Any],
+        origin: str,
+        *,
+        rp_id: str | None = None,
+        flags: int | None = None,
+        sign_count: int | None = None,
+    ) -> dict[str, Any]:
+        rp = rp_id or options["rpId"]
+        if flags is None:
+            flags = 0x01 | 0x04 | (0x18 if self.synced else 0)
+        if sign_count is None:
+            if not self.synced:
+                self.sign_count += 1
+            count = self.sign_count
+        else:
+            count = sign_count
+        auth_data = hashlib.sha256(rp.encode("utf-8")).digest() + bytes([flags]) + count.to_bytes(4, "big")
+        client_data = json.dumps(
+            {"type": "webauthn.get", "challenge": options["challenge"], "origin": origin, "crossOrigin": False}
+        ).encode("utf-8")
+        sig = self.priv.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+        cid = b64u_encode(self.cred_id)
+        return {
+            "id": cid,
+            "rawId": cid,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": b64u_encode(client_data),
+                "authenticatorData": b64u_encode(auth_data),
+                "signature": b64u_encode(sig),
+                "userHandle": b64u_encode(self.user_handle) if self.user_handle else "",
+            },
+        }
+
+
+def _https_headers(origin: str = "https://jz.example.com:8443", extra: dict[str, str] | None = None) -> dict[str, str]:
+    """模拟反代在非 443 端口（如 :8443）上转发的请求，甚至 Nginx Host 漏掉端口号也能靠 Origin 正常校验。"""
+    return {
+        "Host": "jz.example.com",
+        "X-Forwarded-Proto": "https",
+        "Origin": origin,
+        **(extra or {}),
+    }
+
+
+async def test_pure_passkey_lifecycle_on_custom_port():
+    """从零开始不设一个密码：非 443 端口 HTTPS 首次设置、邀请家人、免用户名登录、给第二台电脑发链接加绑密钥。"""
+    from app.main import create_app
+
+    origin = "https://jz.example.com:8443"
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Settings(
+            data_dir=Path(tmp),
+            setup_code="SETUP246",
+            family_members=[],
+            assistant_api_token="",
+            ai_models=[],
+            password_login_enabled=False,
+        )
+        cfg.ensure_dirs()
+        app = create_app(cfg)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000") as client:
+            hdrs = _https_headers(origin)
+            st = (await client.get("/api/v1/auth/status", headers=hdrs)).json()
+            assert st["needs_setup"] and not st["password_login"] and st["webauthn"]["available"]
+            assert st["webauthn"]["rp_id"] == "jz.example.com"
+
+            # 关闭密码登录时，所有密码接口一律拒绝
+            assert (
+                await client.post("/api/v1/auth/setup", headers=hdrs, json={"code": "SETUP246", "name": "Alice", "password": PASSWORD})
+            ).status_code == 403
+            assert (
+                await client.post("/api/v1/auth/login", headers=hdrs, json={"name": "Alice", "password": PASSWORD})
+            ).status_code == 403
+
+            # 首次设置：口令错则 403，对了拿到 challenge，刷脸（带 Safari credProps 扩展）成为管理员
+            assert (
+                await client.post("/api/v1/auth/passkey/register/begin", headers=hdrs, json={"code": "WRONG", "name": "Alice"})
+            ).status_code == 403
+            alice_iphone = SoftPasskey(with_extensions=True)
+            begin = await client.post("/api/v1/auth/passkey/register/begin", headers=hdrs, json={"code": "setup246", "name": "Alice"})
+            assert begin.status_code == 200
+            cred = alice_iphone.create(begin.json()["options"], origin)
+            fin = await client.post("/api/v1/auth/passkey/register/finish", headers=hdrs, json={"mode": "setup", "credential": cred})
+            assert fin.status_code == 200 and fin.json()["user"] == {"id": 1, "name": "Alice", "role": "admin"}
+            alice_hdr = _https_headers(origin, bearer(fin.cookies["jz_token"]))
+            client.cookies.clear()
+
+            # 第一次注册后域名自动固化到 preferences.json，换别的域名访问会被拦下
+            assert cfg.effective_rp_id == "jz.example.com"
+            other_domain = _https_headers("https://other.example.com", {"Host": "other.example.com"})
+            assert not (await client.get("/api/v1/auth/status", headers=other_domain)).json()["webauthn"]["available"]
+
+            # 管理员邀请家人：打开链接预览不消耗，绑定通行密钥后入账本
+            inv = (await client.post("/api/v1/members/invites", headers=alice_hdr, json={"name": "小波"})).json()
+            assert (await client.post("/api/v1/auth/invite/accept", headers=hdrs, json={"token": inv["token"], "password": BOB})).status_code == 403
+            preview = (await client.post("/api/v1/auth/invite", headers=hdrs, json={"token": inv["token"]})).json()
+            assert preview["name"] == "小波" and not preview["password_login"]
+            bob_phone = SoftPasskey()
+            b_begin = (await client.post("/api/v1/auth/passkey/register/begin", headers=hdrs, json={"token": inv["token"]})).json()
+            b_fin = await client.post(
+                "/api/v1/auth/passkey/register/finish",
+                headers=hdrs,
+                json={"mode": "invite", "token": inv["token"], "credential": bob_phone.create(b_begin["options"], origin)},
+            )
+            assert b_fin.status_code == 200 and b_fin.json()["user"]["name"] == "小波"
+            bob_hdr = _https_headers(origin, bearer(b_fin.cookies["jz_token"]))
+            client.cookies.clear()
+            # 一次性链接已核销，不能再用第二次
+            assert (await client.post("/api/v1/auth/passkey/register/begin", headers=hdrs, json={"token": inv["token"]})).status_code == 410
+
+            # 日常免用户名、免密码登录：后端按 credential_id 自动识别是谁
+            for key, expected_name in ((alice_iphone, "Alice"), (bob_phone, "小波")):
+                l_begin = (await client.post("/api/v1/auth/passkey/login/begin", headers=hdrs)).json()
+                l_fin = await client.post(
+                    "/api/v1/auth/passkey/login/finish",
+                    headers=hdrs,
+                    json={"credential": key.assert_login(l_begin["options"], origin)},
+                )
+                assert l_fin.status_code == 200 and l_fin.json()["user"]["name"] == expected_name
+                client.cookies.clear()
+
+            # 给自己的另一台电脑（如没蓝牙的 Windows 台式机）生成绑定链接加绑第 2 把密钥，原手机会话与原密钥都保留
+            self_link = (await client.post("/api/v1/passkeys/link", headers=bob_hdr)).json()
+            bob_pc = SoftPasskey(aaguid="08987058-cadc-4b81-b6e1-30de50dcbe96", synced=False)  # Windows Hello
+            pc_begin = (await client.post("/api/v1/auth/passkey/register/begin", headers=hdrs, json={"token": self_link["token"]})).json()
+            pc_fin = await client.post(
+                "/api/v1/auth/passkey/register/finish",
+                headers=hdrs,
+                json={"mode": "invite", "credential": bob_pc.create(pc_begin["options"], origin)},
+            )
+            assert pc_fin.status_code == 200
+            client.cookies.clear()
+            assert (await client.get("/api/v1/meta", headers=bob_hdr)).status_code == 200, "加绑新电脑不会把原手机踢下线"
+            pks = (await client.get("/api/v1/passkeys", headers=bob_hdr)).json()["passkeys"]
+            assert {p["label"] for p in pks} == {"iCloud 钥匙串", "Windows Hello"}
+
+
+async def test_switching_off_password_login_and_admin_lockout_guards():
+    """后台动态开关密码登录：没绑密钥或裸 IP 下不准关；关闭后可清空旧密码，且禁止删掉管理员最后一把密钥。"""
+    origin = "https://jz.example.com:8443"
+    async with env() as e:
+        admin_https = _https_headers(origin, e.hdr)
+
+        # 1. 管理员还没绑通行密钥时，不能关闭密码登录
+        r = await e.req("PUT", "/auth/policy", 409, headers=admin_https, json={"password_login_enabled": False})
+        assert "绑定" in r["error"]
+
+        # 2. 用局域网裸 IP 访问时，即使想绑密钥或关密码也会被友好拦下
+        lan_hdr = {**e.hdr, "Host": "192.168.1.50:8000", "Origin": "http://192.168.1.50:8000"}
+        assert (await e.req("POST", "/passkeys/register/begin", 400, headers=lan_hdr))["error"].startswith("当前通过 IP")
+
+        # 3. 管理员绑好通行密钥，重复绑定同一把会被拒绝
+        alice_pk = SoftPasskey()
+        opts = (await e.req("POST", "/passkeys/register/begin", 200, headers=admin_https))["options"]
+        cred = alice_pk.create(opts, origin)
+        added = await e.req("POST", "/passkeys/register/finish", 201, headers=admin_https, json={"credential": cred})
+        pk_id = added["passkey"]["id"]
+
+        opts2 = (await e.req("POST", "/passkeys/register/begin", 200, headers=admin_https))["options"]
+        assert alice_pk.create(opts2, origin)["id"] in [x["id"] for x in opts2["excludeCredentials"]]
+        await e.req("POST", "/passkeys/register/finish", 409, headers=admin_https, json={"credential": alice_pk.create(opts2, origin)})
+
+        # 4. 关闭密码登录并清除旧密码
+        res = await e.req(
+            "PUT", "/auth/policy", 200, headers=admin_https,
+            json={"password_login_enabled": False, "clear_passwords": True},
+        )
+        assert not res["password_login"] and res["cleared_passwords"] == 1
+        meta = await e.req("GET", "/meta", 200, headers=admin_https)
+        assert not meta["actor"]["has_password"] and not meta["auth"]["password_login"] and meta["auth"]["passkey_count"] == 1
+        members = await e.req("GET", "/members", 200, headers=admin_https)
+        assert not members["auth"]["password_login"] and all(not m["has_password"] for m in members["members"])
+
+        # 密码登录与改密接口全部封死
+        await e.req("POST", "/auth/login", 403, headers=_https_headers(origin), json={"name": "Alice", "password": PASSWORD})
+        await e.req("POST", "/auth/password", 403, headers=admin_https, json={"new_password": "new-password-9"})
+
+        # 5. 防锁死：唯一管理员不能删掉自己最后一把通行密钥，也不能把没绑通行密钥的成员立为唯一管理员
+        await e.req("DELETE", f"/passkeys/{pk_id}", 409, headers=admin_https)
+        bob_id = next(m["id"] for m in members["members"] if m["name"] == "小波")
+        await e.req("PATCH", f"/members/{bob_id}", 200, headers=admin_https, json={"role": "admin"})
+        await e.req("PATCH", f"/members/{meta['actor']['user_id']}", 409, headers=admin_https, json={"role": "member"})
+
+        # 6. 恢复旧账本备份不会冲掉已绑定的通行密钥和登录开关
+        await e.req("POST", "/backups", 201, headers=admin_https)
+        snap = (await e.req("GET", "/backups", 200, headers=admin_https))["files"][0]["name"]
+        await e.manual(25, at(0, "11:00"), note="备份后的午饭")
+        restore.restore(e.db, e.cfg, snap, e.app.state.db and manage.Actor("user", "Alice", 1, 1, "Alice", "admin"))
+        assert (await e.req("GET", "/passkeys", 200, headers=admin_https))["passkeys"][0]["id"] == pk_id
+        assert not e.cfg.password_login_enabled
+
+
+async def test_webauthn_security_checks_and_csrf_guard():
+    """防重放、防错域名、防缺少面容/指纹验证标志、防硬件密钥克隆计数回退，以及拦截跨站 Cookie 写请求。"""
+    origin = "https://jz.example.com"
+    async with env() as e:
+        admin_https = _https_headers(origin, e.hdr)
+        hw_key = SoftPasskey(synced=False)
+        opts = (await e.req("POST", "/passkeys/register/begin", 200, headers=admin_https))["options"]
+
+        # 缺 UV（未刷脸/按指纹，只有 UP=0x01）在注册时拒绝
+        no_uv = hw_key.create(opts, origin, flags=0x01 | 0x40)
+        await e.req("POST", "/passkeys/register/finish", 400, headers=admin_https, json={"credential": no_uv})
+
+        # 挑战是一次性的，上面失败后同一个 challenge 重放必须失败
+        await e.req("POST", "/passkeys/register/finish", 400, headers=admin_https, json={"credential": hw_key.create(opts, origin)})
+
+        # 正常绑定硬件密钥（初始 sign_count = 1）
+        opts2 = (await e.req("POST", "/passkeys/register/begin", 200, headers=admin_https))["options"]
+        await e.req("POST", "/passkeys/register/finish", 201, headers=admin_https, json={"credential": hw_key.create(opts2, origin)})
+
+        # 正常登录一次（sign_count 升到 2）
+        pub_https = _https_headers(origin)
+        l1 = (await e.req("POST", "/auth/passkey/login/begin", 200, headers=pub_https))["options"]
+        good_assertion = hw_key.assert_login(l1, origin, sign_count=2)
+        r = await e.client.post("/api/v1/auth/passkey/login/finish", headers=pub_https, json={"credential": good_assertion})
+        assert r.status_code == 200
+        cookie_val = r.cookies["jz_token"]
+        e.client.cookies.clear()
+
+        # 重放刚才通过的签名 -> 挑战已销毁，拒绝
+        assert (
+            await e.client.post("/api/v1/auth/passkey/login/finish", headers=pub_https, json={"credential": good_assertion})
+        ).status_code == 403
+
+        # 硬件密钥 sign_count 停在 2 或倒退到 1（疑似克隆） -> 拒绝
+        l2 = (await e.req("POST", "/auth/passkey/login/begin", 200, headers=pub_https))["options"]
+        cloned = hw_key.assert_login(l2, origin, sign_count=2)
+        assert (
+            await e.client.post("/api/v1/auth/passkey/login/finish", headers=pub_https, json={"credential": cloned})
+        ).status_code == 403
+
+        # 伪造错的 rpIdHash -> 拒绝
+        l3 = (await e.req("POST", "/auth/passkey/login/begin", 200, headers=pub_https))["options"]
+        wrong_rp = hw_key.assert_login(l3, origin, rp_id="evil.example.com", sign_count=3)
+        assert (
+            await e.client.post("/api/v1/auth/passkey/login/finish", headers=pub_https, json={"credential": wrong_rp})
+        ).status_code == 403
+
+        # 外站带着浏览器 Cookie 发起跨站写请求（Sec-Fetch-Site: cross-site） -> 403 拦截
+        csrf = await e.client.post(
+            "/api/v1/expenses",
+            headers={"Cookie": f"jz_token={cookie_val}", "Sec-Fetch-Site": "cross-site"},
+            json={"amount_yuan": 99, "category_name": "日常吃喝"},
+        )
+        assert csrf.status_code == 403 and "跨站" in csrf.json()["error"]
+
+
+async def test_cli_login_link_and_reset_password_reopens_password_mode():
+    """服务器命令行：login-link 生成新域名通行密钥链接（不打开密码）；reset-password 重设密码时自动恢复密码登录。"""
+    origin = "https://jz.example.com"
+    async with env() as e:
+        admin_https = _https_headers(origin, e.hdr)
+        pk = SoftPasskey()
+        opts = (await e.req("POST", "/passkeys/register/begin", 200, headers=admin_https))["options"]
+        await e.req("POST", "/passkeys/register/finish", 201, headers=admin_https, json={"credential": pk.create(opts, origin)})
+        await e.req("PUT", "/auth/policy", 200, headers=admin_https, json={"password_login_enabled": False, "clear_passwords": True})
+
+        # 1. login-link：模拟换到新域名（即使管理员粘贴了完整网址 https://new.example.com:8443/ 也能自动提纯域名），
+        #    且运行中的 e.app 不重启就能立刻从磁盘感知到新域名
+        printed: list[str] = []
+        inputs = iter(["1", "https://new.example.com:8443/", "y"])
+        with patch.object(manage, "get_settings", return_value=Settings(data_dir=e.cfg.data_dir)), patch(
+            "builtins.input", side_effect=lambda _p="": next(inputs)
+        ), patch("builtins.print", side_effect=lambda *a: printed.append(" ".join(map(str, a)))):
+            assert manage.login_link() == 0
+
+        match = re.search(r"#invite=([\w-]+)", "\n".join(printed))
+        assert match
+        new_hdr = _https_headers("https://new.example.com:8443", {"Host": "new.example.com"})
+        new_pk = SoftPasskey()
+        # 注意：这里没有手动调 load_saved，也没有重启 e.app，直接发请求即可热加载生效
+        b_res = await e.req("POST", "/auth/passkey/register/begin", 200, headers=new_hdr, json={"token": match.group(1)})
+        assert not e.cfg.password_login_enabled and e.cfg.effective_rp_id == "new.example.com"
+        f_res = await e.client.post(
+            "/api/v1/auth/passkey/register/finish",
+            headers=new_hdr,
+            json={"mode": "invite", "credential": new_pk.create(b_res["options"], "https://new.example.com:8443")},
+        )
+        assert f_res.status_code == 200
+        e.client.cookies.clear()
+
+        # 2. reset-password：不重启容器重设密码，运行中的服务立刻自动恢复开启 password_login_enabled
+        pw_answers = iter(["emergency-pass-1", "emergency-pass-1"])
+        with patch.object(manage, "get_settings", return_value=Settings(data_dir=e.cfg.data_dir)), patch(
+            "builtins.input", return_value="1"
+        ), patch.object(manage, "getpass", side_effect=lambda _p: next(pw_answers)), patch("builtins.print"):
+            assert manage.reset_password() == 0
+
+        await e.sign_in("login", name="Alice", password="emergency-pass-1")
+        assert e.cfg.password_login_enabled is True
+
+
+async def test_proxy_referer_fallback_untrusted_forwarded_headers_and_cbor_variants():
+    """反代漏配 X-Forwarded-Proto 时靠同域 Referer 识别 HTTPS；公网直连不信伪造转发头；兼容不定长与带标签 CBOR。"""
+    from app.webauthn import cbor_decode_from, inspect_origin
+
+    # 1. 不定长 map (0xBF..0xFF)、不定长 array (0x9F..0xFF) 与语义标签 (major 6: 0xC1) 解码
+    indef = bytes([0xBF, 0x61]) + b"a" + bytes([0x9F, 0xC1, 0x1A, 0x00, 0x00, 0x00, 0x01, 0xFF, 0xFF])
+    decoded, end = cbor_decode_from(indef, 0)
+    assert decoded == {"a": [1]} and end == len(indef)
+
+    # 2. 公网 IP 直连时伪造 X-Forwarded-Proto / X-Forwarded-Host 不被采信
+    cfg = Settings()
+    fake_public_req = type(
+        "FakeReq",
+        (),
+        {
+            "client": type("C", (), {"host": "8.8.8.8"})(),
+            "url": type("U", (), {"scheme": "http", "netloc": "8.8.8.8:8000"})(),
+            "headers": {"Host": "8.8.8.8:8000", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "jz.example.com"},
+        },
+    )()
+    assert not inspect_origin(fake_public_req, cfg).available  # type: ignore[arg-type]
+
+    # 3. 内网 Nginx 反代漏配 X-Forwarded-Proto 且吃掉 :8443 端口时，同源 GET 凭 Referer 仍能识别 HTTPS 域名
+    async with env() as e:
+        st = await e.req(
+            "GET",
+            "/auth/status",
+            200,
+            headers={"Host": "jz.example.com", "Referer": "https://jz.example.com:8443/"},
+        )
+        assert st["webauthn"]["available"] and st["webauthn"]["rp_id"] == "jz.example.com"
+
+        # 4. 本机 localhost 试绑通行密钥后删空全部密钥（仍开着密码登录时），自动解除 localhost 域名锁定，迁移到正式域名直接可用
+        local_hdr = {**e.hdr, "Host": "localhost:8000", "Origin": "http://localhost:8000"}
+        local_pk = SoftPasskey()
+        l_opts = (await e.req("POST", "/passkeys/register/begin", 200, headers=local_hdr))["options"]
+        added = await e.req(
+            "POST", "/passkeys/register/finish", 201, headers=local_hdr,
+            json={"credential": local_pk.create(l_opts, "http://localhost:8000")},
+        )
+        assert e.cfg.effective_rp_id == "localhost"
+        await e.req("DELETE", f"/passkeys/{added['passkey']['id']}", 200, headers=local_hdr)
+        assert e.cfg.effective_rp_id == "", "删空测试密钥后自动解除旧域名锁定"
+        prod_hdr = _https_headers("https://jz.example.com:8443", e.hdr)
+        p_opts = (await e.req("POST", "/passkeys/register/begin", 200, headers=prod_hdr))["options"]
+        assert p_opts["rp"]["id"] == "jz.example.com"
+
+        # 5. 畸形请求体发到 finish 接口一律返回 400 / 403，绝不触发 500
+        for bad in ({}, {"credential": None}, {"credential": {"type": "public-key", "response": {"clientDataJSON": "!!!"}}}):
+            assert (await e.client.post("/api/v1/auth/passkey/register/finish", json=bad)).status_code == 400
+            assert (await e.client.post("/api/v1/auth/passkey/login/finish", json=bad)).status_code == 403
 
 
 if __name__ == "__main__":

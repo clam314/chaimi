@@ -28,6 +28,7 @@ from starlette.requests import Request
 from app.config import Settings
 from app.db import CST, Database, now_cst_str
 from app.ledger import is_generic_merchant
+from app.webauthn import StoredPasskey, VerifiedRegistration, b64u_decode, b64u_encode
 
 COOKIE_NAME = "jz_token"
 SESSION_DAYS = 400
@@ -221,13 +222,24 @@ def get_member(conn: sqlite3.Connection, user_id: int) -> sqlite3.Row:
     return row
 
 
-def create_member(conn: sqlite3.Connection, name: str) -> int:
+def create_member(conn: sqlite3.Connection, name: str, webauthn_handle: bytes = b"") -> int:
     if find_member(conn, name):
         raise HTTPException(status_code=409, detail=f"已经有叫「{name}」的成员了")
+    handle = b64u_encode(webauthn_handle or secrets.token_bytes(16))
     return conn.execute(
-        "INSERT INTO users (name, payment_aliases, created_at) VALUES (?, ?, ?)",
-        (name, json.dumps([name], ensure_ascii=False), now_cst_str()),
+        "INSERT INTO users (name, payment_aliases, webauthn_id, created_at) VALUES (?, ?, ?, ?)",
+        (name, json.dumps([name], ensure_ascii=False), handle, now_cst_str()),
     ).lastrowid
+
+
+def member_webauthn_handle(conn: sqlite3.Connection, user_id: int) -> bytes:
+    """每个成员固定不变的随机二进制标识，放进设备钥匙串的 userHandle，改名也不会变。"""
+    row = get_member(conn, user_id)
+    if row["webauthn_id"]:
+        return b64u_decode(row["webauthn_id"])
+    raw = secrets.token_bytes(16)
+    conn.execute("UPDATE users SET webauthn_id = ? WHERE id = ?", (b64u_encode(raw), user_id))
+    return raw
 
 
 def clean_aliases(raw: Any) -> list[str]:
@@ -280,13 +292,130 @@ def set_password(conn: sqlite3.Connection, user_id: int, password_hash: str, kee
     return revoke_sessions(conn, user_id, keep=keep_session) if had_password else 0
 
 
-def has_admin(conn: sqlite3.Connection, except_user_id: int = 0) -> bool:
-    """有没有能用密码登录的管理员。没有时才开放首次设置。"""
+def has_admin(conn: sqlite3.Connection, except_user_id: int = 0, *, password_login_enabled: bool = True) -> bool:
+    """有没有能登录的管理员（通行密钥始终有效；密码仅在开启密码登录时算数）。没有时才开放首次设置。"""
     row = conn.execute(
-        "SELECT 1 FROM users WHERE role = 'admin' AND password_hash != '' AND disabled_at = '' AND id != ?",
-        (except_user_id,),
+        """
+        SELECT 1 FROM users u
+        WHERE u.role = 'admin' AND u.disabled_at = '' AND u.id != ?
+          AND (
+              (? AND u.password_hash != '')
+              OR EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id = u.id)
+          )
+        """,
+        (except_user_id, 1 if password_login_enabled else 0),
     ).fetchone()
     return row is not None
+
+
+def clear_all_passwords(conn: sqlite3.Connection) -> int:
+    return conn.execute("UPDATE users SET password_hash = '' WHERE password_hash != ''").rowcount
+
+
+# === 通行密钥（Passkey） ===
+
+
+def count_passkeys(conn: sqlite3.Connection, user_id: int | None = None) -> int:
+    if user_id is None:
+        return conn.execute(
+            "SELECT COUNT(*) FROM passkeys p JOIN users u ON u.id = p.user_id WHERE u.disabled_at = ''"
+        ).fetchone()[0]
+    return conn.execute("SELECT COUNT(*) FROM passkeys WHERE user_id = ?", (user_id,)).fetchone()[0]
+
+
+def user_credential_ids(conn: sqlite3.Connection, user_id: int) -> list[str]:
+    rows = conn.execute("SELECT credential_id FROM passkeys WHERE user_id = ? ORDER BY id", (user_id,)).fetchall()
+    return [r["credential_id"] for r in rows]
+
+
+def add_passkey(conn: sqlite3.Connection, user_id: int, reg: VerifiedRegistration) -> dict[str, Any]:
+    if conn.execute("SELECT 1 FROM passkeys WHERE credential_id = ?", (reg.credential_id,)).fetchone():
+        raise HTTPException(status_code=409, detail="这把通行密钥已经绑定过了")
+    now = now_cst_str()
+    cur = conn.execute(
+        """
+        INSERT INTO passkeys (user_id, credential_id, public_key, alg, sign_count, transports, label, backed_up, last_used_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            user_id,
+            reg.credential_id,
+            reg.public_key,
+            reg.alg,
+            reg.sign_count,
+            json.dumps(reg.transports, ensure_ascii=False),
+            reg.label[:60],
+            1 if reg.backed_up else 0,
+            now,
+            now,
+        ),
+    )
+    return {
+        "id": cur.lastrowid,
+        "user_id": user_id,
+        "label": reg.label[:60],
+        "backed_up": reg.backed_up,
+        "last_used_at": now,
+        "created_at": now,
+    }
+
+
+def list_passkeys(conn: sqlite3.Connection, user_id: int | None = None) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT p.id, p.user_id, p.label, p.backed_up, p.last_used_at, p.created_at, u.name AS user_name
+        FROM passkeys p JOIN users u ON u.id = p.user_id
+        WHERE ? IS NULL OR p.user_id = ?
+        ORDER BY MAX(p.last_used_at, p.created_at) DESC, p.id DESC
+        """,
+        (user_id, user_id),
+    ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "user_id": r["user_id"],
+            "user_name": r["user_name"],
+            "label": r["label"] or "通行密钥",
+            "backed_up": bool(r["backed_up"]),
+            "last_used_at": r["last_used_at"],
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+
+
+def find_stored_passkey(conn: sqlite3.Connection, credential_id: str) -> tuple[StoredPasskey, sqlite3.Row] | None:
+    row = conn.execute("SELECT * FROM passkeys WHERE credential_id = ?", (credential_id,)).fetchone()
+    if not row:
+        return None
+    member = conn.execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+    if not member:
+        return None
+    handle = b64u_decode(member["webauthn_id"]) if member["webauthn_id"] else b""
+    stored = StoredPasskey(
+        id=row["id"],
+        user_id=row["user_id"],
+        credential_id=row["credential_id"],
+        public_key=bytes(row["public_key"]),
+        alg=row["alg"],
+        sign_count=row["sign_count"],
+        user_handle=handle,
+    )
+    return stored, member
+
+
+def touch_passkey(conn: sqlite3.Connection, passkey_id: int, new_sign_count: int) -> None:
+    conn.execute(
+        "UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?",
+        (new_sign_count, now_cst_str(), passkey_id),
+    )
+
+
+def revoke_passkeys(conn: sqlite3.Connection, user_id: int, only_id: int = 0) -> int:
+    return conn.execute(
+        "DELETE FROM passkeys WHERE user_id = ? AND (? = 0 OR id = ?)",
+        (user_id, only_id, only_id),
+    ).rowcount
 
 
 # === 设备 ===
@@ -386,6 +515,24 @@ def accept_invite(conn: sqlite3.Connection, raw: Any, password_hash: str) -> sql
     user_id = invite["user_id"] or create_member(conn, invite["name"])
     set_password(conn, user_id, password_hash)
     return get_member(conn, user_id)
+
+
+def accept_invite_passkey(
+    conn: sqlite3.Connection, raw: Any, reg: VerifiedRegistration, new_user_handle: bytes = b""
+) -> tuple[sqlite3.Row, dict[str, Any], bool]:
+    """用一次性链接绑定通行密钥并作废链接。给已有成员加绑新设备时，不影响原有的通行密钥和在线手机。"""
+    invite = get_invite(conn, raw)
+    conn.execute("DELETE FROM invites WHERE token_hash = ?", (invite["token_hash"],))
+    is_new = invite["user_id"] is None
+    if is_new:
+        user_id = create_member(conn, invite["name"], webauthn_handle=new_user_handle)
+    else:
+        user_id = invite["user_id"]
+        member = get_member(conn, user_id)
+        if not member["webauthn_id"] and new_user_handle:
+            conn.execute("UPDATE users SET webauthn_id = ? WHERE id = ?", (b64u_encode(new_user_handle), user_id))
+    pk = add_passkey(conn, user_id, reg)
+    return get_member(conn, user_id), pk, is_new
 
 
 # === 访问密钥（AI 助理、NAS 定时下载备份） ===

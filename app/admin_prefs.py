@@ -55,6 +55,15 @@ def _switch(val: Any) -> bool:
     return val
 
 
+def _rp_id(val: Any) -> str:
+    if not isinstance(val, str):
+        raise ValueError("域名格式不对")
+    host = val.strip().lower()
+    if host and (any(c.isspace() or c in "/:@" for c in host) or len(host) > 253):
+        raise ValueError("域名不能包含协议、端口或路径")
+    return host
+
+
 # 类别 -> {名称: (Settings 里的字段, 怎么检查)}。检查不通过时抛出 ValueError 或 HTTPException
 _FIELDS: dict[str, dict[str, tuple[str, Callable[[Any], Any]]]] = {
     "backup": {
@@ -69,6 +78,10 @@ _FIELDS: dict[str, dict[str, tuple[str, Callable[[Any], Any]]]] = {
         "review_expire_hours": ("review_expire_hours", _one_of("存疑自动转正时长请选择预设项", VALID_EXPIRE_HOURS)),
         "couple_aliases": ("couple_aliases", clean_aliases),
     },
+    "auth": {
+        "password_login_enabled": ("password_login_enabled", _switch),
+        "rp_id": ("saved_rp_id", _rp_id),
+    },
 }
 
 
@@ -78,6 +91,14 @@ def _section(settings: Settings, name: str) -> dict[str, Any]:
 
 def describe(settings: Settings) -> dict[str, Any]:
     return {name: _section(settings, name) for name in _FIELDS}
+
+
+def _disk_stamp(settings: Settings) -> tuple[int, int, int] | None:
+    try:
+        st = settings.prefs_path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _read_disk(settings: Settings) -> dict[str, Any]:
@@ -92,7 +113,8 @@ def _read_disk(settings: Settings) -> dict[str, Any]:
 
 
 def load_saved(settings: Settings) -> None:
-    """启动时读取 data/preferences.json。哪一项不对就只忽略那一项，不能因此起不来。"""
+    """启动时（或命令行改过文件后）读取 data/preferences.json。哪一项不对就只忽略那一项，不能因此起不来。"""
+    settings.prefs_stamp = _disk_stamp(settings)
     saved = _read_disk(settings)
     for name, fields in _FIELDS.items():
         section = saved.get(name)
@@ -106,6 +128,16 @@ def load_saved(settings: Settings) -> None:
                 logger.warning("preferences.json 里的 %s.%s 不对，已忽略：%s", name, key, getattr(exc, "detail", exc))
 
 
+def refresh_if_changed(settings: Settings) -> None:
+    """在容器外跑 app.manage 改过 preferences.json 时，运行中的服务无需重启即可感知最新配置。"""
+    stamp = _disk_stamp(settings)
+    if stamp != settings.prefs_stamp:
+        if stamp is None:
+            settings.prefs_stamp = None
+        else:
+            load_saved(settings)
+
+
 def _save(settings: Settings, name: str, body: dict[str, Any]) -> None:
     """body 里没提的保持不变。先写文件再生效：没写成的话，页面上看到的和重启后用的不能是两样。"""
     changed = {key: check(body[key]) for key, (_, check) in _FIELDS[name].items() if key in body}
@@ -117,6 +149,7 @@ def _save(settings: Settings, name: str, body: dict[str, Any]) -> None:
     partial = path.with_suffix(".partial")
     partial.write_text(json.dumps(saved, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(partial, path)
+    settings.prefs_stamp = _disk_stamp(settings)
     for key, val in changed.items():
         setattr(settings, _FIELDS[name][key][0], val)
 
@@ -137,3 +170,17 @@ def save_rule_prefs(settings: Settings, body: dict[str, Any]) -> str:
         f"更新记账规则参数：个人转账 ≥¥{settings.large_transfer_yuan} 核对，统计大额 ≥¥{settings.major_expense_yuan}，"
         f"存疑{f' {hours} 小时自动消标' if hours else '不自动消标'}"
     )
+
+
+def save_auth_prefs(settings: Settings, body: dict[str, Any]) -> None:
+    _save(settings, "auth", body)
+
+
+def lock_rp_id(settings: Settings, rp_id: str) -> None:
+    """第一次绑定通行密钥时把当前域名固化进 preferences.json，防止后续被伪造的请求头带偏。"""
+    if settings.effective_rp_id or not rp_id:
+        return
+    try:
+        _save(settings, "auth", {"rp_id": rp_id})
+    except OSError as exc:
+        logger.warning("保存通行密钥绑定域名 %s 失败：%s", rp_id, exc)

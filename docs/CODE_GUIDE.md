@@ -8,7 +8,7 @@
 
 ```text
 jizhang/
-├── pyproject.toml              # Python 依赖声明 (Starlette, Uvicorn, HTTPX, Pydantic, python-multipart, python-dotenv)
+├── pyproject.toml              # Python 依赖声明 (Starlette, Uvicorn, HTTPX, Pydantic, python-multipart, python-dotenv, cryptography)
 ├── .env.example                # 环境变量配置模板（不含任何真实密钥与个人信息）
 ├── Dockerfile                  # 单容器镜像构建文件 (Python 3.13 slim，前后端一体托管)
 ├── docker-compose.yml          # Docker Compose 启动编排，持久化挂载 ./data
@@ -19,7 +19,8 @@ jizhang/
 ├── app/                        # 后端核心包
 │   ├── config.py               # 环境变量读取与路径初始化 (Settings 数据类)
 │   ├── db.py                   # SQLite WAL 连接管理、建表 DDL、旧库升级、记录账单改动的触发器、默认分类与熟店规则
-│   ├── auth.py                 # 账号规则与存储：密码、登录限次、设备会话、设密码链接、访问密钥；识别请求是谁发的 (Actor)
+│   ├── auth.py                 # 账号规则与存储：通行密钥、密码、登录限次、设备会话、邀请/绑定链接、访问密钥；识别请求是谁发的 (Actor)
+│   ├── webauthn.py             # WebAuthn (Passkey) 协议层：来源与域名校验、一次性挑战管理、CBOR/COSE 公钥解析与签名验证
 │   ├── ai.py                   # 模型调用层：Gemini / OpenAI 兼容两种协议、按配置顺序切换 + 历史重分类批处理 + 测试连接
 │   ├── ai_settings.py          # 管理后台里保存的模型配置 (data/ai.json)，保存后立即生效
 │   ├── admin_prefs.py          # 管理后台里保存的判定参数和备份计划 (data/preferences.json)，保存后立即生效
@@ -39,7 +40,7 @@ jizhang/
 │   ├── api_admin.py            # 管理后台接口：支出统计、运转全景、判定参数、AI 模型、下载 Skill、备份与恢复、导入账单
 │   ├── api_inbox.py            # 收件箱与识别记录接口：提交、重试、助理代识别、逐行处理、重新识别
 │   ├── api_tidy.py             # 整理账单的接口：漏记提示、批量改分类和删除、合并分类
-│   ├── manage.py               # 服务器命令行：重设密码
+│   ├── manage.py               # 服务器命令行：生成通行密钥绑定链接 (login-link) 与重设密码 (reset-password)
 │   └── main.py                 # Starlette ASGI 应用工厂、其余 /api/v1/* 路由处理器与静态 Web 资源挂载
 ├── web/                        # 前端（原生 ES Modules，无打包构建步骤）：手机记账页 index.html 与管理后台 admin.html
 │   ├── index.html              # 记账页骨架（登录页 + 记账/流水/统计/设置 4 个 Tab 页 + 通用底部弹窗）
@@ -47,8 +48,9 @@ jizhang/
 │   ├── icons.js                # 定制线性 SVG 矢量图标库与 10 大分类专属柔和色彩映射
 │   ├── compress.js             # 浏览器端 Canvas 图片等比压缩模块（大图压至 <=1600px JPEG，长截图切片）
 │   ├── core.js                 # 两个页面共用的底层：接口请求、轻提示、弹窗、下载与复制
-│   ├── parts.js                # 两个页面共用的界面片段：时间说法、密码框、设备列表、操作记录、服务器状况
-│   ├── account.js              # 登录与设密码，设置页里的密码、设备、最近操作和后台入口
+│   ├── parts.js                # 两个页面共用的界面片段：时间说法、密码框、通行密钥与设备列表、操作记录、服务器状况
+│   ├── passkey.js              # 浏览器原生 WebAuthn 调用与 Base64URL 编解码封装（零外部依赖）
+│   ├── account.js              # 登录、通行密钥与密码管理，设置页里的个人安全、设备、最近操作和后台入口
 │   ├── app.js                  # 记账页主逻辑（加减法计算器、收件箱上传轮询、待核对裁决、统计钻取）
 │   ├── bill.js                 # 一笔账单的弹窗：编辑、核对、看原图
 │   ├── records.js              # 识别记录：每一批认出了哪些行、怎么处理的，指明退款，重新识别
@@ -93,20 +95,22 @@ jizhang/
 
 ## 3. 数据库 Schema 详解 (`app/db.py`)
 
-数据库默认位于 `DATA_DIR/jizhang.db`，共 12 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 4）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
+数据库默认位于 `DATA_DIR/jizhang.db`，共 13 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 6）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
 
 ### 3.1 `users`（家庭成员表）
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `id` | `INTEGER PK` | 自增主键 |
-| `name` | `TEXT UNIQUE` | 成员名字，也是登录名（邀请时填写；导入 CSV 时也可以新建；`FAMILY_MEMBERS` 只在一个成员都没有时使用） |
+| `name` | `TEXT UNIQUE` | 成员名字，也是密码模式下的登录名 |
 | `payment_aliases` | `TEXT (JSON)` | 该成员在微信/支付宝中的昵称数组，用于过滤家庭内部转账 |
 | `role` | `TEXT` | `admin` 管理员 / `member` 成员 |
-| `password_hash` | `TEXT` | 加盐 scrypt 哈希，参数写在开头；空字符串表示还没设密码，登录不了 |
+| `password_hash` | `TEXT` | 加盐 scrypt 哈希，参数写在开头；空字符串表示没设密码（或关闭密码登录时已清空） |
+| `webauthn_id` | `TEXT` | 随机生成的 16 字节 Base64URL 标识，用作通行密钥 `userHandle`，改名也不变 |
 | `disabled_at` | `TEXT` | 停用时间，空字符串表示在用。成员只停用、不删除，历史账单还要引用 |
 | `created_at` | `TEXT` | 创建时间 (`YYYY-MM-DD HH:MM:SS`, UTC+8) |
 
-### 3.2 `auth_tokens`（设备登录会话表）
+### 3.2 `auth_tokens`（设备登录会话表）与 `passkeys`（通行密钥表）
+`auth_tokens` 存已登录设备的会话哈希（默认 400 天有效）；`passkeys` 一对多存放成员绑定的 WebAuthn 公钥凭证（`id`, `user_id`, `credential_id`, `public_key` DER SPKI, `alg`, `sign_count`, `transports`, `label`, `backed_up`, `last_used_at`, `created_at`），不进 `_LEDGER_TABLES`，恢复账本备份时不会冲掉当前密钥。
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
 | `token_hash` | `TEXT PK` | 原始会话 Token (`jz_u_...`) 的 SHA-256 哈希（数据库不存明文 Token） |
@@ -327,13 +331,23 @@ jizhang/
 
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/auth/status` | 公开 | `{needs_setup}`：还没有设好密码的管理员时为真 |
-| `POST` | `/auth/setup` | 公开 | 首次设置管理员：`{code, name, password}`，`code` 是启动日志里的口令；已有管理员时返回 409 |
-| `POST` | `/auth/login` | 公开 | `{name, password}`，凭证通过 HttpOnly Cookie 下发，不在响应里；输错太多返回 429 |
+| `GET` | `/auth/status` | 公开 | `{needs_setup, password_login, has_passkeys, webauthn}`：决定显示首次设置、通行密钥还是密码登录 |
+| `POST` | `/auth/setup` | 公开 | 密码首次设置管理员：`{code, name, password}`（关闭密码登录时返回 403） |
+| `POST` | `/auth/login` | 公开 | `{name, password}`，凭证通过 HttpOnly Cookie 下发（关闭密码登录时返回 403） |
 | `POST` | `/auth/logout` | 公开 | 退出本机 |
-| `POST` | `/auth/invite` | 公开 | `{token}`：看这个设密码链接是给谁的，不会用掉它；失效返回 410 |
-| `POST` | `/auth/invite/accept` | 公开 | `{token, password}`：设好密码并登录 |
-| `POST` | `/auth/password` | 成员 | `{current_password, new_password}`；第一次设密码不用填旧的。返回退出了几台设备 |
+| `POST` | `/auth/invite` | 公开 | `{token}`：预览一次性链接给谁用，只看不消耗；失效返回 410 |
+| `POST` | `/auth/invite/accept` | 公开 | `{token, password}`：设好密码并登录（关闭密码登录时返回 403） |
+| `POST` | `/auth/passkey/register/begin` | 公开 | 凭首次设置 `{code, name}` 或一次性链接 `{token}` 领取 WebAuthn 注册挑战 |
+| `POST` | `/auth/passkey/register/finish` | 公开 | 校验公钥签名完成管理员初始化或成员绑定，自动固化 `rp_id` 并下发 Cookie |
+| `POST` | `/auth/passkey/login/begin` | 公开 | 领取免用户名 WebAuthn 登录挑战 |
+| `POST` | `/auth/passkey/login/finish` | 公开 | 校验通行密钥签名并下发登录 Cookie |
+| `PUT` | `/auth/policy` | 管理员 | `{password_login_enabled, clear_passwords}`：开关密码登录（关闭前校验管理员已绑有通行密钥） |
+| `GET` | `/passkeys` | 成员 | 自己绑定的通行密钥列表；管理员加 `?all=1` 看全家的 |
+| `POST` | `/passkeys/register/begin` | 成员 | 已登录成员给当前设备加绑通行密钥（第一步） |
+| `POST` | `/passkeys/register/finish` | 成员 | 已登录成员完成当前设备通行密钥绑定（第二步） |
+| `POST` | `/passkeys/link` | 成员 | 给自己的另一台设备生成一条 24 小时一次性绑定链接 |
+| `DELETE` | `/passkeys/{id}` | 成员 | 删除一把通行密钥；管理员可删除任何人的，但禁止删掉最后一位能登录的管理员凭证 |
+| `POST` | `/auth/password` | 成员 | `{current_password, new_password}`；关闭密码登录时返回 403 |
 | `GET` | `/devices` | 成员 | 自己的登录设备；管理员加 `?all=1` 看全家的 |
 | `DELETE` | `/devices/{id}` | 成员 | 让一台设备下线；管理员可以操作任何人的 |
 | `GET` | `/members` | 管理员 | 成员（身份、支付昵称、是否设了密码、停用时间、设备数、最近使用）与还没用掉的链接 |

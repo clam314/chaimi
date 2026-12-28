@@ -10,6 +10,7 @@ if (!$("auth-screen") && !$("admin-shell") && !sessionStorage.getItem("jz_reload
 
 export const state = {
   actor: null, // 我是谁：{ user_id, user_name, role, has_password }
+  auth: null, // 登录方式与通行密钥状态：{ password_login, passkey_count, rp_id, webauthn }
   users: [],
   categories: [],
   ai: null, // 谁来识别截图和一句话：见 /meta 的 ai.recognizer

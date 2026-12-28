@@ -15,7 +15,8 @@ RUN pip install --no-cache-dir \
     "httpx>=0.27.0" \
     "pydantic>=2.7.0" \
     "python-multipart>=0.0.9" \
-    "python-dotenv>=1.0.0"
+    "python-dotenv>=1.0.0" \
+    "cryptography>=42.0.0"
 
 COPY app ./app
 COPY web ./web

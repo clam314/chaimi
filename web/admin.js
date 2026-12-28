@@ -34,12 +34,14 @@ import {
   expandActivity,
   lastUsed,
   offerUndo,
+  passkeyRows,
   passwordInput,
   post,
   signOut,
   when,
   yuan,
 } from "./parts.js";
+import { browserSupportsPasskey, createPasskeyCredential, isWeChatBrowser } from "./passkey.js";
 
 const BACKUPS_SHOWN = 8;
 
@@ -47,6 +49,8 @@ Object.assign(state, {
   members: [],
   invites: [],
   devices: [],
+  passkeys: [],
+  memberAuth: null,
   keys: [],
   models: null, // { slots: { main, fallback }, problems, saved, env_available }
   modelTests: {}, // main / fallback -> 最近一次“测试连接”的结果
@@ -73,10 +77,11 @@ async function loadState() {
     storage: null,
   });
   const get = (path) => api(`/api/v1${path}`);
-  const [meta, people, { devices }, { keys }, models, backup, review, inbox, activity] = await Promise.all([
+  const [meta, people, { devices }, { passkeys }, { keys }, models, backup, review, inbox, activity] = await Promise.all([
     get("/meta"),
     get("/members"),
     get("/devices?all=1"),
+    get("/passkeys?all=1"),
     get("/keys"),
     get("/ai"),
     get("/backups").catch(noBackupInfo), // 磁盘出了问题时，正要靠这个页面看到原因
@@ -86,12 +91,15 @@ async function loadState() {
   ]);
   Object.assign(state, {
     actor: meta.actor,
+    auth: meta.auth,
     users: meta.users,
     categories: meta.categories,
     ai: meta.ai,
     members: people.members,
     invites: people.invites,
+    memberAuth: people.auth,
     devices,
+    passkeys,
     keys,
     models,
     backup,
@@ -306,23 +314,64 @@ function memberLine(m) {
     const platform = d.device.split(" · ")[0];
     if (!latest.has(platform)) latest.set(platform, `${escapeHtml(platform)} ${deviceSeen(d)}`);
   }
-  const hint = [...latest.values()].join("，") || (m.has_password ? "没有登录着的设备" : "还没设密码，登录不了");
+  const pwOn = Boolean(state.memberAuth?.password_login);
+  const canSignIn = m.passkey_count > 0 || (pwOn && m.has_password);
+  const fallbackHint = canSignIn
+    ? "没有登录着的设备"
+    : pwOn
+      ? "还没设密码或通行密钥，登录不了"
+      : "还没绑通行密钥，登录不了";
+  const hint = [...latest.values()].join("，") || fallbackHint;
   return row(memberTitle(m), hint, `<a class="btn-mini" href="#members">管理</a>`);
 }
 
 /* ================= 成员与设备 ================= */
 
 const devicesOf = (m) => state.devices.filter((d) => d.user_id === m.id);
+const passkeysOf = (m) => state.passkeys.filter((p) => p.user_id === m.id);
 const memberById = (id) => state.members.find((m) => m.id === Number(id));
 const isMe = (m) => m.id === state.actor.user_id;
 const memberTitle = (m) =>
   `${escapeHtml(m.name)}${m.role === "admin" ? ` ${tag("管理员")}` : ""}${isMe(m) ? ` ${tag("你")}` : ""}`;
+const canBindPasskeyHere = () =>
+  Boolean(state.memberAuth?.webauthn?.available) && browserSupportsPasskey() && !isWeChatBrowser();
+
+function renderAuthPolicyCard() {
+  const auth = state.memberAuth || { password_login: true, rp_id: "", webauthn: { available: false, reason: "" } };
+  const pwOn = Boolean(auth.password_login);
+  const rpNote = auth.rp_id ? `绑定域名：${escapeHtml(auth.rp_id)} · ` : "";
+  if (!pwOn) {
+    return card(
+      `登录方式：仅通行密钥 ${tag("密码登录已关闭")}`,
+      `${rpNote}已隐藏全部密码入口并停用密码登录接口；新成员或新设备通过一次性链接绑定通行密钥`,
+      "",
+      button("开启密码登录", "toggle-password-login", "", "btn-outline")
+    );
+  }
+  const hint = auth.webauthn?.available
+    ? `${rpNote}当前同时支持通行密钥与密码；绑定通行密钥后可关闭密码登录，彻底关闭公网试密码入口`
+    : `当前仅使用密码（${escapeHtml(auth.webauthn?.reason || "需配好 HTTPS 域名才能用通行密钥")}）`;
+  return card(
+    "登录方式：通行密钥与密码",
+    hint,
+    "",
+    auth.webauthn?.available ? button("关闭密码登录", "toggle-password-login", "", "btn-outline") : ""
+  );
+}
 
 function renderMembers() {
   const active = state.members.filter((m) => !m.disabled_at);
   const disabled = state.members.filter((m) => m.disabled_at);
+  const pwOn = Boolean(state.memberAuth?.password_login);
+  const canBindHere = canBindPasskeyHere();
   const memberCard = (m) => {
     const devs = devicesOf(m);
+    const pks = passkeysOf(m);
+    const sendLabel = !pwOn
+      ? "发绑定链接"
+      : m.has_password || m.passkey_count
+        ? "重置 / 绑新设备"
+        : "发登录链接";
     return `
     <section class="section-card">
       <div class="member-head">
@@ -333,19 +382,29 @@ function renderMembers() {
         </div>
         <div class="btn-row">
           ${button("编辑", "edit-member", m.id)}
-          ${isMe(m) ? "" : button(m.has_password ? "重置密码" : "发设密码链接", "send-link", m.id)}
+          ${isMe(m) && canBindHere ? button("绑本机密钥", "bind-my-passkey") : ""}
+          ${button(isMe(m) ? "新设备链接" : sendLabel, "send-link", m.id)}
           ${isMe(m) ? "" : button("停用", "disable-member", m.id, "btn-mini danger")}
         </div>
       </div>
+      ${pks.length ? `<div class="member-devices-box">${passkeyRows(pks)}</div>` : ""}
+      ${devs.length ? `<div class="member-devices-box">${deviceRows(devs)}</div>` : ""}
       ${
-        devs.length
-          ? `<div class="member-devices-box">${deviceRows(devs)}</div>`
-          : `<p class="hint-text member-empty">${m.has_password ? "没有登录着的设备" : "还没设密码，登录不了"}</p>`
+        !pks.length && !devs.length
+          ? `<p class="hint-text member-empty">${
+              !pwOn
+                ? "还没绑通行密钥，也没有登录着的设备"
+                : m.has_password
+                  ? "没有登录着的设备"
+                  : "还没设密码或通行密钥，登录不了"
+            }</p>`
+          : ""
       }
     </section>`;
   };
   return [
-    pageHead("成员与设备", "不认识的设备，或者手机丢了，点「下线」", button("邀请成员", "invite", "", "btn-primary")),
+    pageHead("成员与设备", "不认识的设备点「下线」，丢失设备的通行密钥点「删除」", button("邀请成员", "invite", "", "btn-primary")),
+    renderAuthPolicyCard(),
     sideBySide(...active.map(memberCard)),
     sideBySide(
       state.invites.length
@@ -356,7 +415,7 @@ function renderMembers() {
               .map((i) =>
                 row(
                   `给「${escapeHtml(i.name)}」的`,
-                  `${i.user_id ? "设密码" : "新成员"}，${when(i.expires_at)} 前有效`,
+                  `${i.user_id ? (pwOn ? "绑密钥 / 设密码" : "绑定通行密钥") : "新成员"}，${when(i.expires_at)} 前有效`,
                   button("撤回", "cancel-invite", i.id, "btn-mini danger")
                 )
               )
@@ -377,21 +436,29 @@ function renderMembers() {
 }
 
 function openInvite() {
+  const pwOn = Boolean(state.memberAuth?.password_login);
   const body = `
     <div class="field-group">
       <label for="invite-name">新成员的名字</label>
-      <input id="invite-name" type="text" maxlength="20" placeholder="登录时要用，记账时也显示它" autocomplete="off" required />
+      <input id="invite-name" type="text" maxlength="20" placeholder="${pwOn ? "登录时要用，记账时也显示它" : "记账时显示的名字"}" autocomplete="off" required />
     </div>`;
   openForm({ title: "邀请成员", body, submit: "生成链接" }, async () => {
     showLink(await post("/members/invites", { name: $("invite-name").value }));
   });
 }
 
-function showLink({ token, name }) {
+function showLink({ token, name }, { forSelf = false } = {}) {
   const url = `${location.origin}/#invite=${token}`;
+  const pwOn = Boolean(state.memberAuth?.password_login);
+  const title = forSelf ? "给你的其他设备绑定" : `把链接发给「${escapeHtml(name)}」`;
+  const desc = forSelf
+    ? "在另一台电脑或手机的系统浏览器里打开这条一次性链接（24 小时内有效），即可为那台设备加绑通行密钥，不影响当前设备。"
+    : pwOn
+      ? "对方打开后可绑定通行密钥或设密码。24 小时内有效，只能用一次；谁拿到链接谁就能绑定，请单独发给本人。"
+      : "对方用系统浏览器（如 Safari、Chrome）打开后即可绑定通行密钥。24 小时内有效，只能用一次，请单独发给本人。";
   openModal(`
-    <h3>把链接发给「${escapeHtml(name)}」</h3>
-    <p class="sheet-text">对方打开后自己设密码。24 小时内有效，只能用一次；谁拿到链接谁就能设，请单独发给本人。</p>
+    <h3>${title}</h3>
+    <p class="sheet-text">${desc}</p>
     <div class="copy-box">${escapeHtml(url)}</div>
     <div class="btn-row">
       <button type="button" id="link-copy-btn" class="btn-primary grow">复制链接</button>
@@ -401,7 +468,11 @@ function showLink({ token, name }) {
   `);
   $("link-copy-btn").onclick = copier(url, "链接已复制");
   if (navigator.share) {
-    const text = `${name}，打开链接设个密码就能一起记账`;
+    const text = forSelf
+      ? "打开链接为这台设备绑定柴米记账通行密钥"
+      : pwOn
+        ? `${name}，打开链接设好登录方式就能一起记账`
+        : `${name}，用浏览器打开链接绑定通行密钥就能一起记账`;
     $("link-send-btn").onclick = () => navigator.share({ title: "柴米记账", text, url }).catch(() => {}); // 取消了发送不用提示
   }
   return refresh();
@@ -411,11 +482,12 @@ const copier = (text, done) =>
   guarded(async () => showToast((await copyText(text)) ? done : "复制不了，请选中后手动复制"));
 
 function openMemberForm(m) {
+  const pwOn = Boolean(state.memberAuth?.password_login);
   const body = `
     <div class="field-group">
       <label for="member-name">名字</label>
       <input id="member-name" type="text" maxlength="20" value="${escapeHtml(m.name)}" autocomplete="off" required />
-      <p class="hint-text">改了以后登录要用新名字。以前的账跟着改，助理里写着旧名字的也还认得</p>
+      <p class="hint-text">${pwOn ? "改了以后密码登录要用新名字。以前的账跟着改，助理里写着旧名字的也还认得" : "以前的账会跟着改，通行密钥不受影响，助理里写着旧名字的也还认得"}</p>
     </div>
     <div class="field-group">
       <label for="member-aliases">微信、支付宝里的昵称</label>
@@ -1370,7 +1442,8 @@ const ACTIONS = {
 
   invite: openInvite,
   "edit-member": (id) => openMemberForm(memberById(id)),
-  "send-link": async (id) => showLink(await post("/members/invites", { user_id: Number(id) })),
+  "send-link": async (id) =>
+    showLink(await post("/members/invites", { user_id: Number(id) }), { forSelf: Number(id) === state.actor.user_id }),
   async "cancel-invite"(id) {
     await del(`/members/invites/${id}`);
     showToast("链接已作废");
@@ -1392,8 +1465,75 @@ const ACTIONS = {
   },
   async "enable-member"(id) {
     await patch(`/members/${id}`, { disabled: false });
-    showToast(memberById(id).has_password ? "已恢复，用原来的密码就能登录" : "已恢复，发个链接让 TA 设密码");
+    const m = memberById(id);
+    const pwOn = Boolean(state.memberAuth?.password_login);
+    const canSignIn = m.passkey_count > 0 || (pwOn && m.has_password);
+    showToast(
+      canSignIn
+        ? "已恢复，用原有的凭证就能登录"
+        : pwOn
+          ? "已恢复，发个链接让 TA 设置登录凭证"
+          : "已恢复，发个绑定链接让 TA 绑定通行密钥"
+    );
     await refresh();
+  },
+  "bind-my-passkey": (_, btn) =>
+    whileBusy(btn, "请验证设备…", async () => {
+      const { options } = await post("/passkeys/register/begin");
+      const credential = await createPasskeyCredential(options);
+      await post("/passkeys/register/finish", { credential, home_screen: isStandalone() });
+      showToast("通行密钥已绑定");
+      await refresh();
+    }),
+  async "delete-passkey"(id) {
+    const pk = state.passkeys.find((p) => p.id === Number(id));
+    if (!pk) return;
+    const ownerPks = state.passkeys.filter((p) => p.user_id === pk.user_id);
+    const mine = pk.user_id === state.actor.user_id;
+    const warn =
+      mine && ownerPks.length <= 1 && !state.memberAuth?.password_login
+        ? "这是你唯一的通行密钥，删掉后退出将无法登录。确定删除吗？"
+        : `删除「${pk.user_name}」的通行密钥（${pk.label}）？`;
+    if (!window.confirm(warn)) return;
+    await del(`/passkeys/${id}`);
+    showToast("已删除这把通行密钥");
+    await refresh();
+  },
+  async "toggle-password-login"() {
+    const pwOn = Boolean(state.memberAuth?.password_login);
+    if (!pwOn) {
+      if (!window.confirm("重新开启密码登录？开启后登录页和个人设置会恢复显示密码功能。")) return;
+      await api("/api/v1/auth/policy", { method: "PUT", json: { password_login_enabled: true } });
+      showToast("已开启密码登录");
+      await refresh();
+      return;
+    }
+    const me = memberById(state.actor.user_id);
+    if (!me?.passkey_count) {
+      showToast("请先点你卡片上的「绑本机密钥」绑定至少一把通行密钥，再关闭密码登录");
+      return;
+    }
+    const unbound = state.members.filter((m) => !m.disabled_at && !m.passkey_count).map((m) => m.name);
+    const body = `
+      <p class="sheet-text">关闭后，登录页与个人设置将彻底隐藏密码功能，服务端同时停用密码登录和改密接口，只允许通过通行密钥登录。</p>
+      ${
+        unbound.length
+          ? `<div class="auth-notice">「${escapeHtml(unbound.join("、"))}」还没有绑定通行密钥：已登录的手机不会掉线并会提示补绑，未登录设备需由你发绑定链接。</div>`
+          : ""
+      }
+      <label class="check-line mb-8">
+        <input id="clear-old-passwords" type="checkbox" ${unbound.length ? "" : "checked"} />
+        <span>同时清除数据库里已保存的旧密码（以后若重新开启密码登录，需重发链接设密码）</span>
+      </label>`;
+    openForm({ title: "关闭密码登录", body, submit: "确认关闭密码登录" }, async () => {
+      await api("/api/v1/auth/policy", {
+        method: "PUT",
+        json: { password_login_enabled: false, clear_passwords: $("clear-old-passwords").checked },
+      });
+      closeModal();
+      showToast("已关闭密码登录，现在仅使用通行密钥");
+      await refresh();
+    });
   },
   async kick(id) {
     await del(`/devices/${id}`);
@@ -1616,7 +1756,9 @@ document.addEventListener("visibilitychange", () => {
 
 async function boot() {
   try {
-    state.actor = (await api("/api/v1/meta")).actor;
+    const meta = await api("/api/v1/meta");
+    state.actor = meta.actor;
+    state.auth = meta.auth;
     if (state.actor.role !== "admin") {
       $("admin-nav").classList.add("hidden");
       $("admin-me").textContent = state.actor.user_name;

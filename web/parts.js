@@ -80,8 +80,21 @@ document.addEventListener("click", (e) => {
 
 export async function signOut() {
   const { user_name: name, has_password: hasPassword, role } = state.actor;
-  const wayBack = role === "admin" ? "要用服务器启动日志里的首次设置口令才能再登录" : "要等管理员发链接才能再登录";
-  const ask = hasPassword ? "退出后，再打开需要输入名字和密码。" : `「${name}」还没有设密码，退出后${wayBack}。`;
+  const pwOn = state.auth ? Boolean(state.auth.password_login) : true;
+  const hasPasskey = (state.auth?.passkey_count || 0) > 0;
+  const wayBack = role === "admin" ? "要用服务器启动日志里的首次设置口令（或命令行生成链接）才能再登录" : "要等管理员发链接才能再登录";
+  let ask;
+  if (!pwOn) {
+    ask = hasPasskey ? "退出后，再打开用通行密钥即可登录。" : `「${name}」还没有绑定通行密钥，退出后${wayBack}。`;
+  } else if (hasPasskey && hasPassword) {
+    ask = "退出后，再打开可用通行密钥或密码登录。";
+  } else if (hasPasskey) {
+    ask = "退出后，再打开用通行密钥即可登录。";
+  } else if (hasPassword) {
+    ask = "退出后，再打开需要输入名字和密码。";
+  } else {
+    ask = `「${name}」还没有设密码或绑定通行密钥，退出后${wayBack}。`;
+  }
   if (!window.confirm(ask)) return;
   await post("/auth/logout");
   forgetLegacyToken();
@@ -119,6 +132,20 @@ export function describeAi({ recognizer, models, assistant }) {
 /* ================= 设备列表、操作记录 ================= */
 
 // 按钮只标明要做什么（data-do）和对象（data-id），具体怎么做由各自的页面决定
+
+export const passkeyRows = (passkeys) =>
+  passkeys
+    .map(
+      (p) => `
+      <div class="rule-row">
+        <div class="row-main">
+          <strong>${escapeHtml(p.label)}</strong>${p.backed_up ? ` <span class="mini-tag">云同步</span>` : ""}
+          <div class="hint-text">${p.last_used_at ? lastUsed(p.last_used_at) : `${when(p.created_at)} 绑定`}</div>
+        </div>
+        <button type="button" class="btn-mini danger" data-do="delete-passkey" data-id="${p.id}">删除</button>
+      </div>`
+    )
+    .join("");
 
 export const deviceRows = (devices) =>
   devices

@@ -158,6 +158,59 @@ button, input, select, textarea {
   font-size: 17px;
 }
 .auth-card .password-wrap { margin-bottom: 4px; }
+.auth-notice {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-line);
+  color: var(--warn-ink);
+  font-size: 13px;
+  line-height: 1.52;
+  text-align: left;
+}
+.auth-passkey-box { margin-bottom: 6px; }
+.auth-passkey-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.auth-passkey-btn svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0 14px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line-strong);
+}
+.check-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  font-size: 13.5px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+.check-line input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
 .auth-footer {
   margin-top: 16px;
   padding-top: 14px;

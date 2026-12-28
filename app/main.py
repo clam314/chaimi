@@ -35,7 +35,8 @@ from app.api_common import (
     serialize_expense,
     yuan,
 )
-from app.auth import LoginThrottle, get_member, has_admin, sync_env_assistant
+from app.auth import COOKIE_NAME, LoginThrottle, count_passkeys, get_member, has_admin, sync_env_assistant
+from app.webauthn import ChallengeStore, inspect_origin
 from app.backup import BackupError, BackupKeeper, open_database
 from app.config import Settings, get_settings
 from app.db import CST, Database, now_cst_str
@@ -153,9 +154,13 @@ async def api_meta(request: Request) -> JSONResponse:
 
     with db.session() as conn:
         me: dict[str, Any] = {"kind": actor.kind, "user_id": actor.user_id, "user_name": actor.user_name}
+        passkey_cnt = 0
         if actor.kind == "user":
-            has_password = get_member(conn, actor.user_id)["password_hash"] != ""
+            has_password = bool(
+                settings.password_login_enabled and get_member(conn, actor.user_id)["password_hash"] != ""
+            )
             me.update(role=actor.role, has_password=has_password)
+            passkey_cnt = count_passkeys(conn, actor.user_id)
         assistants, recognized_by = assistant_names(conn), recognizer(conn, settings)
         users = []
         for u in conn.execute("SELECT id, name, payment_aliases, disabled_at FROM users ORDER BY id ASC").fetchall():
@@ -206,6 +211,12 @@ async def api_meta(request: Request) -> JSONResponse:
                 "models": [{"role": m.role, "model": m.model, "host": m.host} for m in settings.ai_models],
                 "problems": settings.ai_problems,
                 "assistant": {"enabled": bool(assistants), "name": "、".join(assistants)},
+            },
+            "auth": {
+                "password_login": settings.password_login_enabled,
+                "passkey_count": passkey_cnt,
+                "rp_id": settings.effective_rp_id,
+                "webauthn": inspect_origin(request, settings).as_dict(),
             },
         }
     )
@@ -1262,6 +1273,22 @@ class SafetyHeaders:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            app_obj = scope.get("app")
+            if app_obj is not None and hasattr(app_obj.state, "settings"):
+                admin_prefs.refresh_if_changed(app_obj.state.settings)
+            if scope["method"] not in ("GET", "HEAD", "OPTIONS"):
+                hdrs = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", ())}
+                # 凭浏览器 Cookie 发起的写请求，拒绝来自外站的跨站调用（外部助理走 Authorization 头，不受影响）
+                if (
+                    hdrs.get("sec-fetch-site") == "cross-site"
+                    and not hdrs.get("authorization")
+                    and f"{COOKIE_NAME}=" in hdrs.get("cookie", "")
+                ):
+                    resp = JSONResponse({"error": "拒绝跨站请求"}, status_code=403, headers=self.HEADERS)
+                    await resp(scope, receive, send)
+                    return
+
         async def send_with_headers(message: Any) -> None:
             if message["type"] == "http.response.start":
                 MutableHeaders(scope=message).update(self.HEADERS)
@@ -1281,9 +1308,10 @@ def create_app(settings: Settings | None = None) -> Starlette:
         logger.warning("配置提醒：%s", warning)
     with db.session() as conn:
         sync_env_assistant(conn, cfg)
-        needs_setup = not has_admin(conn)
+        needs_setup = not has_admin(conn, password_login_enabled=cfg.password_login_enabled)
     if needs_setup:
-        logger.warning("还没有设好密码的管理员。请打开网页，用这个首次设置口令来设置：%s（每次启动都会换）", cfg.setup_code)
+        way = "设好密码" if cfg.password_login_enabled else "绑好通行密钥"
+        logger.warning("还没有%s的管理员。请打开网页，用这个首次设置口令来设置：%s（每次启动都会换）", way, cfg.setup_code)
 
     @asynccontextmanager
     async def lifespan(app: Starlette):
@@ -1357,6 +1385,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
     app.state.processor = processor
     app.state.backups = backups
     app.state.login_throttle = LoginThrottle()
+    app.state.challenges = ChallengeStore()
     return app
 
 

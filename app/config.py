@@ -160,6 +160,17 @@ class Settings:
     large_transfer_yuan: int = 200
     major_expense_yuan: int = 300
     review_expire_hours: int = 72
+    password_login_enabled: bool = field(
+        default_factory=lambda: _env("PASSWORD_LOGIN_ENABLED", "true").lower() not in ("0", "false", "no", "off")
+    )
+    env_rp_id: str = field(default_factory=lambda: _env("WEBAUTHN_RP_ID").lower())
+    webauthn_origin: str = field(default_factory=lambda: _env("WEBAUTHN_ORIGIN").rstrip("/"))
+    saved_rp_id: str = ""
+    prefs_stamp: tuple[int, int, int] | None = None
+
+    @property
+    def effective_rp_id(self) -> str:
+        return self.env_rp_id or self.saved_rp_id
 
     @property
     def large_transfer_cents(self) -> int:

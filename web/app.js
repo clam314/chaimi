@@ -58,9 +58,13 @@ function newRequestId(prefix) {
 
 /* ================= 主界面初始化 ================= */
 
+let lastMetaSyncAt = 0;
+
 async function refreshMeta() {
   const meta = await api("/api/v1/meta");
+  lastMetaSyncAt = Date.now();
   state.actor = meta.actor;
+  state.auth = meta.auth;
   state.users = meta.users;
   state.categories = meta.categories;
   state.ai = meta.ai;
@@ -75,6 +79,7 @@ async function refreshMeta() {
   updateBadgeCount(meta.counts.review_queue_count + meta.counts.waiting_inbox_count);
   const uname = state.actor.user_name || "-";
   const isAdmin = state.actor.role === "admin";
+  const pwOn = Boolean(state.auth?.password_login);
   $("current-actor-name").textContent = uname;
   if ($("current-actor-avatar")) {
     $("current-actor-avatar").textContent = ([...uname][0] || "-").toUpperCase();
@@ -85,7 +90,11 @@ async function refreshMeta() {
   $("stats-admin-link").classList.toggle("hidden", !isAdmin);
   $("tab-settings-label").textContent = isAdmin ? "设置" : "我的";
   $("settings-page-title").textContent = isAdmin ? "账号与管理" : "我的账号";
-  $("settings-page-subtitle").textContent = isAdmin ? "个人安全与管理后台快捷入口" : "密码安全、登录设备与操作记录";
+  $("settings-page-subtitle").textContent = isAdmin
+    ? "个人安全与管理后台快捷入口"
+    : pwOn
+      ? "通行密钥、密码、登录设备与操作记录"
+      : "通行密钥、登录设备与操作记录";
   return meta;
 }
 
@@ -307,8 +316,19 @@ $("date-quick-btn").addEventListener("click", () => {
   }
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible" || !manualDateSetOn) return;
-  if (manualDateSetOn !== todayStr() || Date.now() - manualDateUsedAt > BACKDATE_KEEP_MS) resetManualDate();
+  if (document.visibilityState !== "visible") return;
+  if (manualDateSetOn && (manualDateSetOn !== todayStr() || Date.now() - manualDateUsedAt > BACKDATE_KEEP_MS)) {
+    resetManualDate();
+  }
+  // 主屏幕 WebApp 常驻后台不重载：切回前台超过 30 秒同步一次登录策略，若后台刚关了密码登录可及时收起密码入口并提醒补绑密钥
+  if (state.actor && Date.now() - lastMetaSyncAt > 30000) {
+    refreshMeta()
+      .then(() => {
+        if (document.querySelector("#tab-settings.active")) renderAccountCards();
+        if (!document.querySelector("#modal-backdrop:not(.hidden)")) showStartupTips();
+      })
+      .catch(() => {});
+  }
 });
 
 /* ================= Tab 切换 ================= */

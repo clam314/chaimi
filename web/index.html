@@ -12,10 +12,10 @@
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/png" href="/icon-192.png" />
   <title>柴米 · 家里小账本</title>
-  <link rel="stylesheet" href="/styles.css?v=11" />
+  <link rel="stylesheet" href="/styles.css?v=12" />
 </head>
 <body>
-  <!-- 登录 / 首次设置 / 打开设密码链接，三种情况共用，见 account.js -->
+  <!-- 登录 / 首次设置 / 打开一次性链接，密码与通行密钥模式共用，见 account.js -->
   <div id="auth-screen" class="auth-screen hidden">
     <form id="auth-form" class="auth-card">
       <div class="auth-brand-mark">
@@ -29,13 +29,19 @@
       <div id="auth-mode-badge" class="auth-eyebrow">CHAIMI LEDGER</div>
       <h1>柴米 · 家里小账本</h1>
       <p id="auth-sub" class="auth-sub"></p>
+      <div id="auth-wechat-tip" class="auth-notice hidden"></div>
+      <div id="auth-passkey-box" class="auth-passkey-box hidden">
+        <button id="auth-passkey-btn" type="button" class="btn-primary full-width auth-passkey-btn">使用通行密钥登录</button>
+      </div>
+      <div id="auth-divider" class="auth-divider hidden"><span>或用名字和密码</span></div>
       <input id="auth-code" class="auth-input hidden" type="text" placeholder="首次设置口令" aria-label="首次设置口令" autocomplete="off" autocapitalize="characters" spellcheck="false" />
       <input id="auth-name" class="auth-input" name="username" type="text" placeholder="名字" aria-label="名字" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="20" required />
-      <div class="password-wrap">
+      <div id="auth-password-box" class="password-wrap">
         <input id="auth-password" class="auth-input" name="password" type="password" placeholder="密码" aria-label="密码" autocomplete="current-password" required />
         <button type="button" class="reveal-btn">显示</button>
       </div>
       <button id="auth-submit-btn" type="submit" class="btn-primary full-width">登录</button>
+      <button id="auth-passkey-alt-btn" type="button" class="btn-outline full-width mt-8 hidden">不设密码，直接绑定通行密钥</button>
       <div id="auth-error" class="form-error" role="alert"></div>
       <div class="auth-footer">
         <p id="auth-help" class="hint-text"></p>
@@ -374,6 +380,6 @@
   <!-- 轻提示 Toast -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/app.js?v=11"></script>
+  <script type="module" src="/app.js?v=12"></script>
 </body>
 </html>

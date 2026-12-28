@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -13,7 +15,7 @@ if TYPE_CHECKING:
 CST = timezone(timedelta(hours=8))
 
 # 改了表结构就加一：服务启动时据此判断要不要先备份、再升级
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def now_cst_str() -> str:
@@ -145,6 +147,7 @@ CREATE TABLE IF NOT EXISTS users (
     payment_aliases TEXT NOT NULL DEFAULT '[]',
     role TEXT NOT NULL DEFAULT 'member',
     password_hash TEXT NOT NULL DEFAULT '',
+    webauthn_id TEXT NOT NULL DEFAULT '',
     disabled_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -155,6 +158,21 @@ CREATE TABLE IF NOT EXISTS auth_tokens (
     device_label TEXT NOT NULL DEFAULT '',
     last_seen_at TEXT NOT NULL DEFAULT '',
     expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+-- 成员绑定的通行密钥（Passkey / WebAuthn），一人可绑多把（如手机钥匙串 + 电脑 Windows Hello），只存公钥与凭证编号
+CREATE TABLE IF NOT EXISTS passkeys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    credential_id TEXT NOT NULL UNIQUE,
+    public_key BLOB NOT NULL,
+    alg INTEGER NOT NULL DEFAULT -7,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    transports TEXT NOT NULL DEFAULT '[]',
+    label TEXT NOT NULL DEFAULT '',
+    backed_up INTEGER NOT NULL DEFAULT 0,
+    last_used_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
 
@@ -302,6 +320,7 @@ CREATE INDEX IF NOT EXISTS idx_expenses_status_review ON expenses(status, needs_
 CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_inbox_rows_job ON inbox_rows(inbox_job_id);
 CREATE INDEX IF NOT EXISTS idx_inbox_rows_bill_key ON inbox_rows(bill_key);
+CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
 """
 
 # 旧库升级：缺列则补列。索引依赖新列，必须在补列之后再建。
@@ -318,6 +337,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("expenses", "split_of_id", "INTEGER REFERENCES expenses(id) ON DELETE SET NULL"),
     ("users", "role", "TEXT NOT NULL DEFAULT 'member'"),
     ("users", "password_hash", "TEXT NOT NULL DEFAULT ''"),
+    ("users", "webauthn_id", "TEXT NOT NULL DEFAULT ''"),
     ("users", "disabled_at", "TEXT NOT NULL DEFAULT ''"),
     ("auth_tokens", "last_seen_at", "TEXT NOT NULL DEFAULT ''"),
 ]
@@ -436,6 +456,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # 旧版没有管理员，由 .env 里排第一位的成员（最早建的那个）接任
         conn.execute("UPDATE users SET role = 'admin' WHERE id = (SELECT MIN(id) FROM users)")
 
+    for row in conn.execute("SELECT id FROM users WHERE webauthn_id = ''").fetchall():
+        handle = base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
+        conn.execute("UPDATE users SET webauthn_id = ? WHERE id = ?", (handle, row["id"]))
+
     if ("expenses", "refunded_cents") in added:
         _backfill_inbox_rows(conn)
 
@@ -541,9 +565,10 @@ class Database:
             # .env 里的成员只在账本还没有任何成员时使用；之后加人走邀请，改 .env 不会再多出一个人
             if not conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
                 for name in dict.fromkeys(member_names):
+                    handle = base64.urlsafe_b64encode(secrets.token_bytes(16)).rstrip(b"=").decode("ascii")
                     conn.execute(
-                        "INSERT INTO users (name, payment_aliases, created_at) VALUES (?, ?, ?)",
-                        (name, json.dumps(sorted({name, *couple_aliases}), ensure_ascii=False), now),
+                        "INSERT INTO users (name, payment_aliases, webauthn_id, created_at) VALUES (?, ?, ?, ?)",
+                        (name, json.dumps(sorted({name, *couple_aliases}), ensure_ascii=False), handle, now),
                     )
 
             # Seed categories if empty
