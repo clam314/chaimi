@@ -1,0 +1,19 @@
+# 白名单：默认什么都不带进镜像，只放行运行要用的。账本、截图、.env 放在哪儿都进不去
+*
+!app
+!web
+!scripts
+!pyproject.toml
+
+# 万一有私人文件误放进上面几个目录，也挡住
+**/.env*
+**/data
+**/*.db
+**/*.db-*
+**/*.csv
+**/*.xlsx
+**/*.zip
+**/IMG_*
+**/__pycache__
+**/*.pyc
+**/.DS_Store

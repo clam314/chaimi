@@ -124,7 +124,30 @@
 
 ## 🚀 跑起来
 
-### 方式一：Docker Compose（VPS 或家里 NAS）
+### 方式一：用现成的 Docker 镜像（VPS 或家里 NAS）
+
+镜像在 `ghcr.io/clam314/chaimi`，x86 和 ARM 都能用，里面只有程序，不带任何账本数据。新建一个文件夹，放一个 `docker-compose.yml`：
+
+```yaml
+services:
+  jizhang:
+    image: ghcr.io/clam314/chaimi:latest
+    container_name: jizhang
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/srv/jizhang/data   # 账本、截图和备份都在这里
+```
+
+```bash
+docker compose up -d
+docker compose logs jizhang   # 找到日志里的 8 位「首次设置口令」
+```
+
+以后更新：`docker compose pull && docker compose up -d`。
+
+### 方式二：下载源码自己构建
 
 ```bash
 git clone https://github.com/clam314/chaimi.git
@@ -134,7 +157,7 @@ docker compose up -d --build
 docker compose logs jizhang   # 找到日志里的 8 位「首次设置口令」
 ```
 
-打开 `http://服务器IP:8000`（若已套好 HTTPS 域名，打开 `https://你的域名` 可直接绑定通行密钥而无需设密码），填上日志里的**首次设置口令**和你的名字完成初始化（口令随即作废）。接着进 `/admin#members` 的「成员与设备」点「邀请成员」，把一次性链接发给家里人即可；所有人都绑好通行密钥后，可在该页点 **「关闭密码登录」** 切换为纯通行密钥模式。
+两种方式起来之后都一样：打开 `http://服务器IP:8000`（若已套好 HTTPS 域名，打开 `https://你的域名` 可直接绑定通行密钥而无需设密码），填上日志里的**首次设置口令**和你的名字完成初始化（口令随即作废）。接着进 `/admin#members` 的「成员与设备」点「邀请成员」，把一次性链接发给家里人即可；所有人都绑好通行密钥后，可在该页点 **「关闭密码登录」** 切换为纯通行密钥模式。
 
 > [!IMPORTANT]
 > **放公网或使用通行密钥（Passkey）请务必套 HTTPS 域名**（浏览器要求通行密钥必须运行在受信任的 HTTPS 域名下，支持非 443 自定义端口；iOS Safari「添加到主屏幕」全屏体验同样要求 HTTPS）。
@@ -155,7 +178,7 @@ docker compose logs jizhang   # 找到日志里的 8 位「首次设置口令」
 > }
 > ```
 
-### 方式二：本地 Python 直接跑
+### 方式三：本地 Python 直接跑
 
 需要 Python 3.11+（前端为原生 ES Modules，零 Node 打包步骤、零外部 CDN）：
 

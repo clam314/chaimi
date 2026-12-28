@@ -22,7 +22,7 @@ COPY app ./app
 COPY web ./web
 COPY scripts ./scripts
 
-RUN python scripts/generate_icons.py && mkdir -p /srv/jizhang/data
+RUN mkdir -p /srv/jizhang/data
 
 EXPOSE 8000
 
