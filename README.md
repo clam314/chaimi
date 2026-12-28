@@ -200,6 +200,10 @@ cp .env.example .env
   ```bash
   curl -fOJ -H "Authorization: Bearer 备份密钥" https://jz.example.com/api/v1/admin/backup
   ```
+- **能 SSH 到服务器的，走 SSH 更省心**：不用生成密钥，也不经过公网接口，内容和上面一样（只要账本就在 `backup` 后面加 `--db-only`；`-T` 不能少）：
+  ```bash
+  ssh 服务器 "cd chaimi && docker compose exec -T jizhang python -m app.manage backup" > chaimi.zip
+  ```
 - **在线比对恢复**：改错几笔账直接在「操作记录」单条撤回就行；真要整库回退到某天，在 `/admin#backup` 点那份快照的「恢复…」，页面会先列出**恢复后哪些账会少、会变、会回来**，确认后在线热替换，不用停服务，也不会冲掉现在的密码、登录设备和密钥。
 - **把以前别的软件的账导进来**：从钱迹、微信、支付宝或其他记账软件导出 CSV，拖进 `/admin#import` 选好分类和成员对应关系即可预览导入（重导不会翻倍，导错可在操作记录整批撤回）；也可在命令行运行 `.venv/bin/python scripts/import_qianji.py 账单.csv`。
 

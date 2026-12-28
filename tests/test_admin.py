@@ -10,6 +10,8 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 import zipfile
 from contextlib import asynccontextmanager
@@ -462,6 +464,63 @@ async def test_reminder_knows_when_a_copy_left_the_server():
         assert by_key and (await e.req("GET", "/backups"))["copied_at"] == "2020-01-01 00:00:00"
         await e.client.get("/api/v1/admin/backup", headers=e.hdr)
         assert (await e.req("GET", "/backups"))["copied_at"] > "2026"
+
+
+async def test_backup_command_needs_no_network_port():
+    """隔着 SSH 取备份：标准输出里只有压缩包；取坏了、没取成，退出码都不能是 0。"""
+    root = Path(__file__).resolve().parent.parent
+
+    def take(data_dir: Path, *more: str, out: Any = subprocess.PIPE) -> subprocess.CompletedProcess[bytes]:
+        there = {**os.environ, "DATA_DIR": str(data_dir), "PYTHONDONTWRITEBYTECODE": "1"}
+        command = [sys.executable, "-m", "app.manage", "backup", *more]
+        return subprocess.run(command, cwd=root, env=there, stdout=out, stderr=subprocess.PIPE)
+
+    async with env() as e:
+        await e.req("POST", "/expenses", 201, json=COFFEE)
+        image = os.urandom(300_000)
+        (e.cfg.uploads_dir / "2026-12").mkdir(parents=True)
+        (e.cfg.uploads_dir / "2026-12" / "a.jpg").write_bytes(image)
+        assert (await e.req("GET", "/backups"))["copied_at"] == ""
+
+        got = await asyncio.to_thread(take, e.cfg.data_dir)
+        assert got.returncode == 0 and "打包完成" in got.stderr.decode()
+        with zipfile.ZipFile(io.BytesIO(got.stdout)) as z, tempfile.TemporaryDirectory() as tmp:
+            assert z.testzip() is None and z.read("uploads/2026-12/a.jpg") == image
+            with sqlite3.connect(z.extract("jizhang.db", tmp)) as c:
+                assert c.execute("SELECT amount_cents FROM expenses").fetchall() == [(900,)]
+        assert (await e.req("GET", "/backups"))["copied_at"], "后台要知道备份已经存到别处，不再提醒"
+
+        got = await asyncio.to_thread(take, e.cfg.data_dir, "--db-only")
+        assert got.returncode == 0 and zipfile.ZipFile(io.BytesIO(got.stdout)).namelist() == ["jizhang.db"]
+        assert (await asyncio.to_thread(take, e.cfg.data_dir, "--images")).returncode == 2
+
+        # 对方中途断开
+        reader, writer = os.pipe()
+        os.close(reader)
+        got = await asyncio.to_thread(take, e.cfg.data_dir, out=writer)
+        os.close(writer)
+        assert got.returncode == 1 and "不完整" in got.stderr.decode() and "Traceback" not in got.stderr.decode()
+
+        nowhere = e.cfg.data_dir / "nowhere"
+        got = await asyncio.to_thread(take, nowhere)
+        assert got.returncode == 1 and got.stdout == b"" and not (nowhere / "jizhang.db").exists(), "没有账本就说没有，不能建个空的交差"
+
+
+async def test_bills_and_screenshots_are_never_kept_by_a_cdn():
+    """Cloudflare 默认按扩展名缓存图片，不标 private 的话，别人不登录也能打开看过的截图。"""
+    async with env() as e:
+        e.cfg.uploads_dir.mkdir(parents=True, exist_ok=True)
+        (e.cfg.uploads_dir / "a.jpg").write_bytes(b"\xff\xd8\xff")
+        for path, status, who in (
+            ("/uploads/a.jpg", 200, e.hdr), ("/uploads/none.jpg", 404, e.hdr), ("/uploads/a.jpg", 401, {}),
+            ("/meta", 200, e.hdr), ("/export/csv", 200, e.hdr), ("/admin/backup", 200, e.hdr), ("/nothing", 404, {}),
+        ):
+            e.client.cookies.clear()
+            r = await e.client.get(f"/api/v1{path}", headers=who)
+            assert r.status_code == status, (path, r.status_code)
+            assert "private" in r.headers["cache-control"], path
+        for path in ("/", "/admin", "/app.js"):  # 网页文件不含账目，仍是每次确认有没有新版
+            assert (await e.client.get(path)).headers["cache-control"] == "no-cache", path
 
 
 # === 概览 ===

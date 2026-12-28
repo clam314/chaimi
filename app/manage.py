@@ -3,11 +3,16 @@
 
     python -m app.manage login-link        生成一条一次性链接，供重绑通行密钥（不开启密码登录，换域名也能用）
     python -m app.manage reset-password    重设任意一位成员的密码（若之前关闭了密码登录，会自动重新开启）
+    python -m app.manage backup            把当前的账本和全部截图打包，写到标准输出，要接着存成文件：> chaimi.zip
+    python -m app.manage backup --db-only  同上，只要账本
 
 Docker 部署时在前面加上：docker compose exec jizhang
+取备份要多加一个 -T，否则压缩包会坏：docker compose exec -T jizhang python -m app.manage backup > chaimi.zip
 """
 from __future__ import annotations
 
+import os
+import sqlite3
 import sys
 from getpass import getpass
 from typing import Any
@@ -25,8 +30,9 @@ from app.auth import (
     revoke_sessions,
     set_password,
 )
-from app.backup import open_database
+from app.backup import DOWNLOADED, BackupError, BackupKeeper, open_database
 from app.config import Settings, get_settings, host_only, is_passkey_domain
+from app.db import Database
 
 
 def _choose_member(db: Any, prompt: str) -> Any | None:
@@ -137,15 +143,57 @@ def reset_password() -> int:
     return 0
 
 
-COMMANDS = {"login-link": login_link, "reset-password": reset_password}
+def backup(with_images: bool = True) -> int:
+    """
+    打包写到标准输出，隔着 SSH 就能取走，不用为备份开公网接口。标准输出里只能有压缩包，说明都走标准错误。
+
+    服务照常运行。这里不用 open_database()：取一份备份，不能顺手把账本升级了。
+    """
+
+    def say(text: str) -> None:
+        print(text, file=sys.stderr)
+
+    if sys.stdout.isatty():
+        say("输出的是压缩包，要存成文件：在命令后面加上 > chaimi.zip（用 docker compose exec 时再加 -T）")
+        return 2
+    cfg = get_settings()
+    if not cfg.db_path.is_file():
+        say(f"没找到账本 {cfg.db_path}，没有备份。")
+        return 1
+    db, size = Database(cfg.db_path), 0
+    try:
+        for part in BackupKeeper(db, cfg).stream_zip(with_images):
+            sys.stdout.buffer.write(part)
+            size += len(part)
+        sys.stdout.buffer.flush()
+        with db.session(Actor("system", "服务器命令行")) as conn:
+            log(conn, "account", DOWNLOADED)  # 后台据此知道备份已经存到别处
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # 免得退出时再报一次错
+        say("连接断了，这份备份不完整，请重新取。")
+        return 1
+    except (BackupError, OSError, sqlite3.Error) as exc:
+        say(f"没有备份成，这份压缩包不能用：{exc}")
+        return 1
+    say(f"打包完成，{size / 1e6:.1f} MB。")
+    return 0
+
+
+COMMANDS = {
+    ("login-link",): login_link,
+    ("reset-password",): reset_password,
+    ("backup",): backup,
+    ("backup", "--db-only"): lambda: backup(with_images=False),
+}
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
-        print(__doc__)
+    command = COMMANDS.get(tuple(sys.argv[1:]))
+    if command is None:
+        print(__doc__, file=sys.stderr)
         sys.exit(2)
     try:
-        sys.exit(COMMANDS[sys.argv[1]]())
+        sys.exit(command())
     except (KeyboardInterrupt, EOFError):
         print("\n已取消，什么都没改。")
         sys.exit(1)

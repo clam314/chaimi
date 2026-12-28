@@ -43,7 +43,7 @@ jizhang/
 │   ├── api_admin.py            # 管理后台接口：支出统计、运转全景、判定参数、AI 模型、下载 Skill、备份与恢复、导入账单
 │   ├── api_inbox.py            # 收件箱与识别记录接口：提交、重试、助理代识别、逐行处理、重新识别
 │   ├── api_tidy.py             # 整理账单的接口：漏记提示、批量改分类和删除、合并分类
-│   ├── manage.py               # 服务器命令行：生成通行密钥绑定链接 (login-link) 与重设密码 (reset-password)
+│   ├── manage.py               # 服务器命令行：生成通行密钥绑定链接 (login-link)、重设密码 (reset-password)、打包备份到标准输出 (backup)
 │   └── main.py                 # Starlette ASGI 应用工厂、其余 /api/v1/* 路由处理器与静态 Web 资源挂载
 ├── web/                        # 前端（原生 ES Modules，无打包构建步骤）：手机记账页 index.html 与管理后台 admin.html
 │   ├── index.html              # 记账页骨架（登录页 + 记账/流水/统计/设置 4 个 Tab 页 + 通用底部弹窗）

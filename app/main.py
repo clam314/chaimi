@@ -1248,7 +1248,8 @@ async def api_serve_upload(request: Request) -> Response:
     target = (settings.uploads_dir / rel).resolve()
     if not target.is_relative_to(settings.uploads_dir.resolve()) or not target.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
-    return FileResponse(target)
+    # 图入库后不再改动，自己的浏览器可以留一天；private 是不许中间的 CDN 留，见 SafetyHeaders
+    return FileResponse(target, headers={"Cache-Control": "private, max-age=86400"})
 
 
 async def http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
@@ -1292,6 +1293,9 @@ class SafetyHeaders:
     """
     第二道保险：万一哪里漏了转义，混进页面的脚本也执行不了，只有自家的脚本文件能跑。
     样式有不少直接写在标签上，所以放行；data: 和 blob: 是样式里的小图标和压缩截图要用的。
+
+    接口返回的都是家里的账，一律标上 private：Cloudflare 这类 CDN 默认按扩展名缓存图片，
+    不标的话，看过的账单截图会在它那里留一份，别人拿到网址不登录也能打开。
     """
 
     HEADERS = {
@@ -1323,7 +1327,10 @@ class SafetyHeaders:
 
         async def send_with_headers(message: Any) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).update(self.HEADERS)
+                headers = MutableHeaders(scope=message)
+                headers.update(self.HEADERS)
+                if scope["path"].startswith("/api/"):
+                    headers.setdefault("Cache-Control", "private, no-cache")
             await send(message)
 
         await self.app(scope, receive, send_with_headers if scope["type"] == "http" else send)
