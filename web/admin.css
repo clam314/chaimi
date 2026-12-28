@@ -350,6 +350,12 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   padding: 2px 14px;
 }
 .member-devices-box .rule-row { padding: 9px 0; }
+.member-box-title {
+  margin: 14px 2px 6px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+.member-head + .member-box-title { margin-top: 0; }
 .member-empty {
   margin: 0;
   padding: 10px 12px;

@@ -16,7 +16,7 @@ from typing import Any, Callable
 from starlette.exceptions import HTTPException
 
 from app.auth import clean_aliases
-from app.config import Settings
+from app.config import Settings, is_passkey_domain
 
 logger = logging.getLogger("jizhang.prefs")
 
@@ -59,8 +59,8 @@ def _rp_id(val: Any) -> str:
     if not isinstance(val, str):
         raise ValueError("域名格式不对")
     host = val.strip().lower()
-    if host and (any(c.isspace() or c in "/:@" for c in host) or len(host) > 253):
-        raise ValueError("域名不能包含协议、端口或路径")
+    if host and not is_passkey_domain(host):
+        raise ValueError("要填正式域名（如 jz.example.com），IP 和内网短主机名用不了通行密钥")
     return host
 
 

@@ -180,8 +180,7 @@ export async function openInviteLink() {
       post("/auth/invite", { token: inviteToken }),
     ]);
     if (status && typeof status.needs_setup === "boolean") authStatus = status;
-    const pwOn = Boolean(invite.password_login);
-    authStatus.password_login = pwOn;
+    const pwOn = Boolean(invite.password_login); // 给自己另一台设备的链接只能绑通行密钥，这里就是 false
     const sub = pwOn
       ? invite.is_new
         ? `欢迎，${invite.name}。设好登录凭证就能一起记账`
@@ -337,6 +336,8 @@ async function openPasskeysSheet() {
   if (state.auth) state.auth.passkey_count = passkeys.length;
   const pwOn = Boolean(state.auth?.password_login);
   const canAddHere = canUsePasskeyHere(state.auth?.webauthn);
+  // 链接用的就是当前地址：这个地址本身用不了通行密钥的话，发到别的设备上也绑不了
+  const canLink = Boolean(state.auth?.webauthn?.available);
 
   openModal(
     `
@@ -352,10 +353,14 @@ async function openPasskeysSheet() {
         ? ""
         : `<div class="auth-notice mt-12">${escapeHtml(passkeyUnavailableReason(state.auth?.webauthn))}</div>`
     }
-    <div class="btn-row mt-12">
+    ${
+      canLink
+        ? `<div class="btn-row mt-12">
       ${canAddHere ? `<button type="button" id="pk-add-btn" class="btn-primary" style="flex:1;">在本机添加通行密钥</button>` : ""}
       <button type="button" id="pk-link-btn" class="btn-outline" ${canAddHere ? "" : 'style="flex:1;"'}>给其他设备生成链接</button>
-    </div>
+    </div>`
+        : ""
+    }
     `,
     { name: "my-passkeys" }
   );
@@ -381,7 +386,7 @@ async function openPasskeysSheet() {
     });
   }
 
-  $("pk-link-btn").onclick = guarded(async () => {
+  if (canLink) $("pk-link-btn").onclick = guarded(async () => {
     const { token, name } = await post("/passkeys/link");
     const url = `${location.origin}/#invite=${token}`;
     openModal(`

@@ -95,7 +95,7 @@ jizhang/
 
 ## 3. 数据库 Schema 详解 (`app/db.py`)
 
-数据库默认位于 `DATA_DIR/jizhang.db`，共 13 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 6）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
+数据库默认位于 `DATA_DIR/jizhang.db`，共 13 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 7）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
 
 ### 3.1 `users`（家庭成员表）
 | 字段 | 类型 | 说明 |
@@ -188,8 +188,8 @@ jizhang/
 | `status_before_delete` | `TEXT` | 软删除前的状态，恢复时还原 |
 | `purged_at` | `TEXT` | 从回收站里清掉的时间，空 = 没清。清掉的不再列出、不能恢复，但这一行要留着参与去重，不能 `DELETE` |
 
-### 3.7 `invites`（设密码链接）
-只存哈希，用过即删，同一个人只留最新一条。`user_id` 为空表示邀请新成员（`name` 是给他起的名字），设好密码后才建成员；不为空表示给已有成员设密码或重置。`expires_at` 为 24 小时后。
+### 3.7 `invites`（一次性链接）
+只存哈希，用过即删，同一个人只留最新一条。`user_id` 为空表示邀请新成员（`name` 是给他起的名字），设好密码或绑好通行密钥后才建成员；不为空表示给已有成员绑定通行密钥、设密码或重置。`passkey_only = 1` 是发给自己另一台设备的，**只能绑通行密钥**：改自己的密码必须先输旧密码，不能靠给自己发链接绕过去。`expires_at` 为 24 小时后。
 
 ### 3.8 `access_keys`（给程序用的密钥）
 | 字段 | 类型 | 说明 |
@@ -294,7 +294,9 @@ jizhang/
 - **放行**：每个接口开头调用 `require_actor(request)` 或 `require_admin(request)`。不写参数就只许真人操作，要对助理开放必须写明 `require_actor(request, "assistant")`，所以新接口默认对程序是关着的。
 - **记录**：写库用 `with db.session(actor) as conn:`。账单改动由数据库触发器记下前后内容（`EXPENSE_TRACKED` 里的字段变了才算），会话结束时统一写上操作者并归为一个 `batch`；分类、规则、账号类操作另外调用 `activity.log()` 写一句话。这种会话一开始就占住写锁，**里面不要等网络、不要算密码哈希、不要再开另一个会写库的会话**。
 - **恢复** `activity.undo()`：核对这批账单现在的样子和当时改完的样子完全一致，才还原到改动前；有一笔对不上就整批拒绝。连带改动（`also`）不影响总额，后来又被改过的留着不动。要能马上撤销的接口，用 `conn.batch()` 取到这次操作的编号一起返回。
-- **登录限次** `LoginThrottle`：先记一次失败再验证，通过后清零；来源由 `client_source()` 判断，只有直连方是内网地址（反向代理、Docker 网关）时才采信 `X-Forwarded-For` 最右边一项。
+- **登录限次** `LoginThrottle`：先记一次失败再验证，通过后清零；来源由 `client_source()` 判断，只有直连方是内网地址（反向代理、Docker 网关）时才采信 `X-Forwarded-For` 最右边一项。只管密码和首次设置口令；通行密钥登录不走它，签名没法靠猜，家里有人输错密码也不该连累别人。
+- **通行密钥** `app/webauthn.py`：`inspect_origin()` 判断当前地址能不能用，用不了要说清原因（IP、没有 HTTPS、反向代理没传 `Host`、换了域名）。挑战存在内存里，5 分钟过期、取出即删，每个来源最多留 30 个，免得外人不停地领，把家人正在用的挤掉。
+- **绑定的域名** `rp_id`：第一次绑定时锁定，存在 `preferences.json`，`.env` 的 `WEBAUTHN_RP_ID` 优先。**库里的通行密钥都要属于现在这个域名**，`has_admin()` 和关闭密码登录前的检查都靠这一点；所以 `login-link` 换域名时会清空旧的，删光通行密钥（停用的成员不算）且开着密码登录时自动解锁。
 - **scrypt 每次约 0.1 秒、16 MB**，一律通过 `in_password_thread()` 在单独的线程里算，不能占住事件循环。
 
 ### 4.8 备份与恢复 (`app/backup.py` + `app/restore.py`)
@@ -336,7 +338,7 @@ jizhang/
 | `POST` | `/auth/login` | 公开 | `{name, password}`，凭证通过 HttpOnly Cookie 下发（关闭密码登录时返回 403） |
 | `POST` | `/auth/logout` | 公开 | 退出本机 |
 | `POST` | `/auth/invite` | 公开 | `{token}`：预览一次性链接给谁用，只看不消耗；失效返回 410 |
-| `POST` | `/auth/invite/accept` | 公开 | `{token, password}`：设好密码并登录（关闭密码登录时返回 403） |
+| `POST` | `/auth/invite/accept` | 公开 | `{token, password}`：设好密码并登录（关闭密码登录时，或链接是发给自己绑设备的，返回 403） |
 | `POST` | `/auth/passkey/register/begin` | 公开 | 凭首次设置 `{code, name}` 或一次性链接 `{token}` 领取 WebAuthn 注册挑战 |
 | `POST` | `/auth/passkey/register/finish` | 公开 | 校验公钥签名完成管理员初始化或成员绑定，自动固化 `rp_id` 并下发 Cookie |
 | `POST` | `/auth/passkey/login/begin` | 公开 | 领取免用户名 WebAuthn 登录挑战 |
@@ -345,13 +347,13 @@ jizhang/
 | `GET` | `/passkeys` | 成员 | 自己绑定的通行密钥列表；管理员加 `?all=1` 看全家的 |
 | `POST` | `/passkeys/register/begin` | 成员 | 已登录成员给当前设备加绑通行密钥（第一步） |
 | `POST` | `/passkeys/register/finish` | 成员 | 已登录成员完成当前设备通行密钥绑定（第二步） |
-| `POST` | `/passkeys/link` | 成员 | 给自己的另一台设备生成一条 24 小时一次性绑定链接 |
+| `POST` | `/passkeys/link` | 成员 | 给自己的另一台设备生成一条 24 小时一次性绑定链接，只能绑通行密钥；当前地址用不了通行密钥时返回 400 |
 | `DELETE` | `/passkeys/{id}` | 成员 | 删除一把通行密钥；管理员可删除任何人的，但禁止删掉最后一位能登录的管理员凭证 |
 | `POST` | `/auth/password` | 成员 | `{current_password, new_password}`；关闭密码登录时返回 403 |
 | `GET` | `/devices` | 成员 | 自己的登录设备；管理员加 `?all=1` 看全家的 |
 | `DELETE` | `/devices/{id}` | 成员 | 让一台设备下线；管理员可以操作任何人的 |
 | `GET` | `/members` | 管理员 | 成员（身份、支付昵称、是否设了密码、停用时间、设备数、最近使用）与还没用掉的链接 |
-| `POST` | `/members/invites` | 管理员 | `{name}` 邀请新成员，或 `{user_id}` 给已有成员发链接。前端拼成 `网址/#invite=<token>`，井号后面的内容不会发给服务器、不进日志 |
+| `POST` | `/members/invites` | 管理员 | `{name}` 邀请新成员，或 `{user_id}` 给已有成员发链接（发给自己的只能绑通行密钥）。前端拼成 `网址/#invite=<token>`，井号后面的内容不会发给服务器、不进日志 |
 | `DELETE` | `/members/invites/{id}` | 管理员 | 作废一个链接 |
 | `PATCH` | `/members/{id}` | 管理员 | `{name, payment_aliases, role, disabled}`，只传要改的；停用自己或最后一位管理员返回 409 |
 | `GET` / `POST` | `/keys` | 管理员 | 查看密钥；生成 `{scope, name, user_id}`，原文只返回这一次 |

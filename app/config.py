@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import secrets
@@ -55,6 +56,26 @@ def _is_web_address(url: str) -> bool:
         return parts.scheme in ("http", "https") and bool(parts.hostname) and parts.port != 0 and not re.search(r"\s", url)
     except ValueError:  # 端口不是数字之类
         return False
+
+
+def host_only(text: str) -> str:
+    """从网址、域名加端口或纯域名里取出域名。填的人多半是从地址栏整个复制过来的。取不出来返回空字符串。"""
+    text = text.strip()
+    try:
+        return (urlsplit(text if "://" in text else f"//{text}").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def is_passkey_domain(host: str) -> bool:
+    """浏览器只允许在正式域名或 localhost 上使用通行密钥，IP 和内网短主机名都不行。"""
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return False
+    except ValueError:
+        return "." in host.strip(".") and len(host) <= 253 and not re.search(r"[\s/:@]", host)
 
 
 def make_model(
@@ -163,7 +184,7 @@ class Settings:
     password_login_enabled: bool = field(
         default_factory=lambda: _env("PASSWORD_LOGIN_ENABLED", "true").lower() not in ("0", "false", "no", "off")
     )
-    env_rp_id: str = field(default_factory=lambda: _env("WEBAUTHN_RP_ID").lower())
+    env_rp_id: str = field(default_factory=lambda: host_only(_env("WEBAUTHN_RP_ID")))
     webauthn_origin: str = field(default_factory=lambda: _env("WEBAUTHN_ORIGIN").rstrip("/"))
     saved_rp_id: str = ""
     prefs_stamp: tuple[int, int, int] | None = None
@@ -192,7 +213,23 @@ class Settings:
         if self.assistant_api_token and not self.usable_assistant_token:
             warnings.append("ASSISTANT_API_TOKEN 仍是公开的示例值，已忽略，请改在管理后台里生成密钥")
         if _env("FAMILY_PAIR_CODE"):
-            warnings.append("FAMILY_PAIR_CODE 已作废，可以从 .env 里删掉：现在每人用自己的名字和密码登录")
+            warnings.append("FAMILY_PAIR_CODE 已作废，可以从 .env 里删掉：现在每人用自己的账号登录")
+        return warnings + self._passkey_warnings()
+
+    def _passkey_warnings(self) -> list[str]:
+        """填错了通行密钥就整个用不了，网页上又看不出是哪里填错，所以启动时说清楚。"""
+        warnings, rp_id, origin = [], self.env_rp_id, self.webauthn_origin
+        if rp_id and not is_passkey_domain(rp_id):
+            warnings.append("WEBAUTHN_RP_ID 要填域名（如 jz.example.com），IP 和内网短主机名用不了通行密钥")
+        if origin:
+            host = host_only(origin)
+            secure = host == "localhost" or origin.lower().startswith("https://")
+            if not _is_web_address(origin) or not secure or not is_passkey_domain(host) or urlsplit(origin).path:
+                warnings.append("WEBAUTHN_ORIGIN 要填 https:// 开头的完整地址，后面不带路径（如 https://jz.example.com:8443）")
+            elif self.effective_rp_id and host != self.effective_rp_id and not (rp_id and host.endswith(f".{rp_id}")):
+                warnings.append(f"WEBAUTHN_ORIGIN 不在通行密钥绑定的域名 {self.effective_rp_id} 下，通行密钥用不了")
+        if rp_id and self.saved_rp_id and rp_id != self.saved_rp_id:
+            warnings.append(f"WEBAUTHN_RP_ID 和之前绑定时的域名 {self.saved_rp_id} 不一样，那时绑的通行密钥都用不了，要重新绑定")
         return warnings
 
     @property

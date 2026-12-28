@@ -320,16 +320,20 @@ document.addEventListener("visibilitychange", () => {
   if (manualDateSetOn && (manualDateSetOn !== todayStr() || Date.now() - manualDateUsedAt > BACKDATE_KEEP_MS)) {
     resetManualDate();
   }
-  // 主屏幕 WebApp 常驻后台不重载：切回前台超过 30 秒同步一次登录策略，若后台刚关了密码登录可及时收起密码入口并提醒补绑密钥
-  if (state.actor && Date.now() - lastMetaSyncAt > 30000) {
-    refreshMeta()
-      .then(() => {
-        if (document.querySelector("#tab-settings.active")) renderAccountCards();
-        if (!document.querySelector("#modal-backdrop:not(.hidden)")) showStartupTips();
-      })
-      .catch(() => {});
-  }
+  // 停在登录页时不同步：去别处复制密码或口令再回来，不能把填到一半的清掉
+  const signedIn = state.actor && !$("app-shell").classList.contains("hidden");
+  if (signedIn && Date.now() - lastMetaSyncAt > 30000) syncAfterReturn().catch(() => {}); // 没网就下次再说
 });
+
+/** 主屏幕 WebApp 常驻后台不重载：切回前台时同步一次。后台刚关了密码登录的，要收起密码入口并提醒补绑通行密钥。 */
+async function syncAfterReturn() {
+  await refreshMeta();
+  // 分类可能在后台被停用或改名了：选中的换了，格子上高亮的也得跟着换，否则会悄悄记到另一类
+  if (document.querySelector("#tab-record.active")) renderRecordCategories();
+  populateFilterSelects();
+  if (document.querySelector("#tab-settings.active")) await renderAccountCards();
+  if (!document.querySelector("#modal-backdrop:not(.hidden)")) showStartupTips();
+}
 
 /* ================= Tab 切换 ================= */
 

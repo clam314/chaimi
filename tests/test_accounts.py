@@ -1012,14 +1012,14 @@ async def test_cli_login_link_and_reset_password_reopens_password_mode():
         # 1. login-link：模拟换到新域名（即使管理员粘贴了完整网址 https://new.example.com:8443/ 也能自动提纯域名），
         #    且运行中的 e.app 不重启就能立刻从磁盘感知到新域名
         printed: list[str] = []
-        inputs = iter(["1", "https://new.example.com:8443/", "y"])
+        inputs = iter(["1", "https://new.example.com:8443/", "y", "y"])
         with patch.object(manage, "get_settings", return_value=Settings(data_dir=e.cfg.data_dir)), patch(
             "builtins.input", side_effect=lambda _p="": next(inputs)
         ), patch("builtins.print", side_effect=lambda *a: printed.append(" ".join(map(str, a)))):
             assert manage.login_link() == 0
 
-        match = re.search(r"#invite=([\w-]+)", "\n".join(printed))
-        assert match
+        match = re.search(r"https://new\.example\.com:8443/#invite=([\w-]+)", "\n".join(printed))
+        assert match, "链接要带上填的端口"
         new_hdr = _https_headers("https://new.example.com:8443", {"Host": "new.example.com"})
         new_pk = SoftPasskey()
         # 注意：这里没有手动调 load_saved，也没有重启 e.app，直接发请求即可热加载生效
@@ -1095,6 +1095,167 @@ async def test_proxy_referer_fallback_untrusted_forwarded_headers_and_cbor_varia
         for bad in ({}, {"credential": None}, {"credential": {"type": "public-key", "response": {"clientDataJSON": "!!!"}}}):
             assert (await e.client.post("/api/v1/auth/passkey/register/finish", json=bad)).status_code == 400
             assert (await e.client.post("/api/v1/auth/passkey/login/finish", json=bad)).status_code == 403
+
+
+SITE = "https://jz.example.com"
+
+
+async def _bind(e: Any, key: SoftPasskey, headers: dict[str, str], origin: str = SITE) -> dict[str, Any]:
+    opts = (await e.req("POST", "/passkeys/register/begin", 200, headers=headers))["options"]
+    return (await e.req("POST", "/passkeys/register/finish", 201, headers=headers, json={"credential": key.create(opts, origin)}))["passkey"]
+
+
+async def _passkey_login(e: Any, key: SoftPasskey) -> httpx.Response:
+    opts = (await e.req("POST", "/auth/passkey/login/begin", 200, headers=_https_headers(SITE)))["options"]
+    resp = await e.client.post(
+        "/api/v1/auth/passkey/login/finish", headers=_https_headers(SITE), json={"credential": key.assert_login(opts, SITE)}
+    )
+    e.client.cookies.clear()
+    return resp
+
+
+async def test_link_for_my_own_device_cannot_set_a_password():
+    """拿到一台登录着的手机，不能靠给自己发链接绕过旧密码；管理员给自己发的也一样，给别人发的照旧能设密码。"""
+    async with env() as e:
+        admin, public = _https_headers(SITE, e.hdr), _https_headers(SITE)
+        me = (await e.req("GET", "/meta", 200, headers=admin))["actor"]["user_id"]
+        for path, body in (("/passkeys/link", None), ("/members/invites", {"user_id": me})):
+            token = (await e.req("POST", path, 201, headers=admin, json=body or {}))["token"]
+            preview = await e.req("POST", "/auth/invite", 200, headers=public, json={"token": token})
+            assert preview["password_login"] is False, "页面上只给绑定通行密钥"
+            refused = await e.req("POST", "/auth/invite/accept", 403, headers=public, json={"token": token, "password": "thief-pass-77"})
+            assert "只能用来绑定通行密钥" in refused["error"]
+            await e.req("GET", "/meta", 200, headers=admin)
+            listed = (await e.req("GET", "/members", 200, headers=admin))["invites"]
+            assert [i["passkey_only"] for i in listed] == [True]
+
+        # 被拒绝不会用掉链接，拿它绑通行密钥照常
+        pc = SoftPasskey()
+        opts = (await e.req("POST", "/auth/passkey/register/begin", 200, headers=public, json={"token": token}))["options"]
+        done = {"mode": "invite", "credential": pc.create(opts, SITE)}
+        assert (await e.client.post("/api/v1/auth/passkey/register/finish", headers=public, json=done)).status_code == 200
+        e.client.cookies.clear()
+        await e.sign_in("login", name="Alice", password=PASSWORD)
+
+        bob = (await names(e))["小波"]
+        token = (await e.req("POST", "/members/invites", 201, headers=admin, json={"user_id": bob}))["token"]
+        assert (await e.req("POST", "/auth/invite", 200, headers=public, json={"token": token}))["password_login"] is True
+
+        # 当前地址用不了通行密钥时，发出去的链接也绑不了，直接说明原因
+        lan = {**e.hdr, "Host": "192.168.1.50:8000", "Origin": "http://192.168.1.50:8000"}
+        assert "IP" in (await e.req("POST", "/passkeys/link", 400, headers=lan))["error"]
+
+
+async def test_wrong_passwords_and_floods_do_not_block_passkeys():
+    """家里有人输错密码、外人不停地领登录挑战，都不能让别人刷脸登不上。"""
+    async with env() as e:
+        phone = SoftPasskey(synced=False)
+        await _bind(e, phone, _https_headers(SITE, e.hdr))
+        for _ in range(6):
+            await e.req("POST", "/auth/login", headers=_https_headers(SITE), json={"name": "Alice", "password": "wrong-pass-1"})
+        await e.req("POST", "/auth/login", 429, headers=_https_headers(SITE), json={"name": "Alice", "password": PASSWORD})
+        assert (await _passkey_login(e, phone)).status_code == 200
+        await e.req("POST", "/auth/login", 429, headers=_https_headers(SITE), json={"name": "Alice", "password": PASSWORD})
+
+        store = e.app.state.challenges
+        mine = store.issue("login", rp_id="jz.example.com", origin=SITE, source="203.0.113.5")
+        for _ in range(store.MAX_TRACKED + 10):
+            store.issue("login", rp_id="jz.example.com", origin=SITE, source="198.51.100.9")
+        assert store.consume(mine, "login").source == "203.0.113.5", "被挤掉的只能是他自己的"
+        assert len(store._items) <= store.MAX_PER_SOURCE
+
+        # 刚绑时还没同步到云端的，登录时知道同步好了就改过来
+        phone.synced, phone.sign_count = True, 9
+        assert (await _passkey_login(e, phone)).status_code == 200
+        assert (await e.req("GET", "/passkeys", 200, headers=e.hdr))["passkeys"][0]["backed_up"] is True
+
+
+async def test_changing_domain_on_the_server_never_leaves_dead_passkeys():
+    """换域名：旧密钥一起清空，免得后台以为还登得上、放行关密码登录；填错或反悔时什么都不改。"""
+    async with env() as e:
+        await _bind(e, SoftPasskey(), _https_headers(SITE, e.hdr))
+
+        def run(*answers: str) -> tuple[int, str]:
+            left, out = iter(answers), []
+            with patch.object(manage, "get_settings", return_value=Settings(data_dir=e.cfg.data_dir)), patch(
+                "builtins.input", side_effect=lambda _p="": next(left)
+            ), patch("builtins.print", side_effect=lambda *a: out.append(" ".join(map(str, a)))):
+                code = manage.login_link()
+            assert next(left, None) is None, "每个回答都要问到"
+            return code, "\n".join(out)
+
+        async def state() -> tuple[str, int]:
+            count = len((await e.req("GET", "/passkeys", 200, headers=e.hdr))["passkeys"])
+            return e.cfg.effective_rp_id, count
+
+        code, out = run("1", "new.example.com", "n")
+        assert code == 1 and "什么都没改" in out and await state() == ("jz.example.com", 1)
+        code, out = run("1", "https://", "192.168.1.5", "nas", "", "n")
+        assert code == 0 and out.count("请重新输入") == 3 and "https://jz.example.com/#invite=" in out
+        assert await state() == ("jz.example.com", 1)
+        code, out = run("1", "new.example.com", "y", "n")
+        assert code == 0 and "其他家人也要重新绑定" in out and await state() == ("new.example.com", 0)
+
+        moved = _https_headers("https://new.example.com", {**e.hdr, "Host": "new.example.com"})
+        await e.req("PUT", "/auth/policy", 409, headers=moved, json={"password_login_enabled": False})
+
+
+async def test_passkey_problems_are_explained():
+    """反向代理没传域名、.env 填错、设备算法不支持：都要说清是哪里的问题，不能让人去查 HTTPS。"""
+    from app.webauthn import WebAuthnError, _cose_to_spki
+
+    async with env() as e:
+        # Nginx 默认把 Host 换成上游地址
+        for upstream in ("127.0.0.1:8000", "jizhang:8000"):
+            nginx = {"Host": upstream, "X-Forwarded-Proto": "https"}
+            st = await e.req("GET", "/auth/status", 200, headers={**nginx, "Referer": f"{SITE}/"})
+            assert "proxy_set_header Host" in st["webauthn"]["reason"]
+            r = await e.req("POST", "/passkeys/register/begin", 400, headers={**e.hdr, **nginx, "Origin": SITE})
+            assert "proxy_set_header Host" in r["error"]
+        cross = {**e.hdr, "Host": "jz.example.com", "Origin": "https://evil.example.net"}
+        assert "不一致" in (await e.req("POST", "/passkeys/register/begin", 400, headers=cross))["error"]
+
+        # .env 里写明了完整地址，就不依赖反向代理传来的域名；别的地址仍然不行
+        e.cfg.webauthn_origin = SITE
+        assert (await e.req("GET", "/auth/status", 200, headers={**nginx, "Referer": f"{SITE}/"}))["webauthn"]["available"]
+        await e.req("POST", "/passkeys/register/begin", 200, headers={**e.hdr, **nginx, "Origin": SITE})
+        await e.req("POST", "/passkeys/register/begin", 400, headers=cross)
+
+    for rp_id, origin, word in (
+        ("192.168.1.5", "", "WEBAUTHN_RP_ID 要填域名"),
+        ("", "jz.example.com", "WEBAUTHN_ORIGIN 要填 https://"),
+        ("", "http://jz.example.com", "WEBAUTHN_ORIGIN 要填 https://"),
+        ("jz.example.com", "https://other.example.net", "不在通行密钥绑定的域名"),
+    ):
+        cfg = Settings(env_rp_id=rp_id, webauthn_origin=origin)
+        assert any(word in w for w in cfg.config_warnings()), (rp_id, origin)
+    fine = Settings(env_rp_id="jz.example.com", webauthn_origin="https://jz.example.com:8443")
+    assert not any("WEBAUTHN" in w for w in fine.config_warnings())
+    with patch.dict(os.environ, {"WEBAUTHN_RP_ID": "https://JZ.example.com:8443/"}):
+        assert Settings().env_rp_id == "jz.example.com", "整个网址粘进来也认得"
+
+    try:
+        _cose_to_spki({1: 2, 3: -35, -1: 2, -2: b"", -3: b""})
+        raise AssertionError("不支持的算法应该拒绝")
+    except WebAuthnError as exc:
+        assert "不支持的通行密钥算法" in str(exc)
+
+
+async def test_disabled_member_does_not_hold_the_old_domain():
+    """停用的人的通行密钥在页面上看不到，不能因为它让全家一直换不了域名。"""
+    async with env() as e:
+        admin = _https_headers(SITE, e.hdr)
+        bob = (await names(e))["小波"]
+        token = (await e.req("POST", "/members/invites", 201, headers=admin, json={"user_id": bob}))["token"]
+        opts = (await e.req("POST", "/auth/passkey/register/begin", 200, headers=_https_headers(SITE), json={"token": token}))["options"]
+        done = {"mode": "invite", "credential": SoftPasskey().create(opts, SITE)}
+        assert (await e.client.post("/api/v1/auth/passkey/register/finish", headers=_https_headers(SITE), json=done)).status_code == 200
+        e.client.cookies.clear()
+        mine = await _bind(e, SoftPasskey(), admin)
+        await e.req("PATCH", f"/members/{bob}", 200, headers=admin, json={"disabled": True})
+        assert e.cfg.effective_rp_id == "jz.example.com"
+        await e.req("DELETE", f"/passkeys/{mine['id']}", 200, headers=admin)
+        assert e.cfg.effective_rp_id == ""
 
 
 if __name__ == "__main__":

@@ -43,7 +43,8 @@ KNOWN_AAGUIDS: dict[str, str] = {
     "531126d6-e717-415c-9320-3d9aa6981239": "Dashlane",
     "f3809540-7f14-49c1-a8b3-8f813b225541": "Enpass",
     "fdb141b2-5d84-443e-8a35-4698c205a502": "KeePassXC",
-    "0ea242b4-43c4-4a1b-8b17-dd6d0b6baec6": "Proton Pass",
+    "0ea242b4-43c4-4a1b-8b17-dd6d0b6baec6": "Keeper",
+    "50726f74-6f6e-5061-7373-50726f746f6e": "Proton Pass",
 }
 
 
@@ -126,6 +127,14 @@ def _normalize_origin_url(url: str, *, allow_path: bool = False) -> tuple[str, s
     return f"{scheme}://{netloc}", scheme, hostname
 
 
+def _proxy_hides_host(req_host: str) -> bool:
+    """网页明明开在域名上，请求里却是 IP 或内部名字：反向代理没把访问的域名传过来（Nginx 默认就不传）。"""
+    return bool(req_host) and (_is_ip(req_host) or "." not in req_host)
+
+
+HOST_HIDDEN = "反向代理没有把访问的域名传过来，暂时用不了通行密钥。用 Nginx 的话，加上 proxy_set_header Host $host; 再重新加载配置"
+
+
 def _request_host_name(request: Request, trusted_proxy: bool) -> str:
     forwarded = request.headers.get("X-Forwarded-Host") if trusted_proxy else ""
     raw_host = forwarded or request.headers.get("Host") or request.url.netloc
@@ -148,19 +157,23 @@ def inspect_origin(request: Request, settings: Settings) -> OriginInfo:
     trusted = _is_trusted_proxy(request)
     req_host = _request_host_name(request, trusted)
     raw_origin = request.headers.get("Origin", "").strip()
+    # .env 里写明了完整地址时，和它一致就行，不用再看反向代理传来的域名
+    pinned_origin, _, pinned_host = _normalize_origin_url(settings.webauthn_origin)
     if raw_origin and raw_origin != "null":
         origin, scheme, hostname = _normalize_origin_url(raw_origin)
         if not origin:
             return OriginInfo(False, reason="请求来源（Origin）格式不正确")
-        if req_host and hostname != req_host:
-            return OriginInfo(False, reason="请求来源与当前访问域名不一致")
+        if req_host and hostname != req_host and origin != pinned_origin:
+            return OriginInfo(False, reason=HOST_HIDDEN if _proxy_hides_host(req_host) else "请求来源与当前访问域名不一致")
     else:
         origin = scheme = hostname = ""
         raw_referer = request.headers.get("Referer", "").strip()
         if raw_referer:
             ref_origin, ref_scheme, ref_host = _normalize_origin_url(raw_referer, allow_path=True)
-            if ref_origin and (not req_host or ref_host == req_host):
+            if ref_origin and (not req_host or ref_host == req_host or ref_origin == pinned_origin):
                 origin, scheme, hostname = ref_origin, ref_scheme, ref_host
+            elif ref_scheme == "https" and _proxy_hides_host(req_host):
+                return OriginInfo(False, reason=HOST_HIDDEN)
         if not origin:
             raw_proto = request.headers.get("X-Forwarded-Proto", "") if trusted else ""
             proto = (raw_proto or request.url.scheme).split(",")[0].strip().lower()
@@ -177,10 +190,8 @@ def inspect_origin(request: Request, settings: Settings) -> OriginInfo:
     if hostname != "localhost" and "." not in hostname:
         return OriginInfo(False, reason="通行密钥需要正式域名（或本机 localhost），不支持内网短主机名")
 
-    if settings.webauthn_origin:
-        pinned_origin, _, pinned_host = _normalize_origin_url(settings.webauthn_origin)
-        if pinned_origin and origin != pinned_origin:
-            return OriginInfo(False, rp_id=settings.effective_rp_id or pinned_host, reason=f"请从 {pinned_origin} 访问以使用通行密钥")
+    if pinned_origin and origin != pinned_origin:
+        return OriginInfo(False, rp_id=settings.effective_rp_id or pinned_host, reason=f"请从 {pinned_origin} 访问以使用通行密钥")
 
     locked_rp = settings.effective_rp_id
     if locked_rp:
@@ -207,23 +218,30 @@ class ChallengeRecord:
     user_name: str = ""
     user_handle: bytes = b""
     invite_token: str = ""
+    source: str = ""  # 哪里来的请求，见 auth.client_source
 
 
 class ChallengeStore:
     """
     内存里保存待完成的 WebAuthn 随机挑战：5 分钟过期，取出即删，防止任何重放。
+
+    没登录也能领登录挑战，所以每个来源只留最近的一批：有人不停地领，挤掉的是他自己的，家人正在进行的登录不受影响。
     """
 
     TTL_SECONDS = 300.0
     MAX_TRACKED = 2000
+    MAX_PER_SOURCE = 30
 
     def __init__(self) -> None:
         self._items: dict[str, ChallengeRecord] = {}
 
-    def _prune(self, now: float) -> None:
+    def _prune(self, now: float, source: str) -> None:
         expired = [k for k, v in self._items.items() if v.expires_at <= now]
         for k in expired:
             self._items.pop(k, None)
+        same = [k for k, v in self._items.items() if v.source == source]
+        for k in same[: max(0, len(same) - self.MAX_PER_SOURCE + 1)]:
+            self._items.pop(k)
         while len(self._items) >= self.MAX_TRACKED:
             self._items.pop(next(iter(self._items)))
 
@@ -237,9 +255,10 @@ class ChallengeStore:
         user_name: str = "",
         user_handle: bytes = b"",
         invite_token: str = "",
+        source: str = "",
     ) -> str:
         now = time.monotonic()
-        self._prune(now)
+        self._prune(now, source)
         challenge = b64u_encode(secrets.token_bytes(32))
         self._items[challenge] = ChallengeRecord(
             purpose=purpose,
@@ -250,6 +269,7 @@ class ChallengeStore:
             user_name=user_name,
             user_handle=user_handle,
             invite_token=invite_token,
+            source=source,
         )
         return challenge
 
@@ -396,6 +416,8 @@ def _cose_to_spki(cose: Any) -> tuple[bytes, int]:
             pub = rsa.RSAPublicNumbers(e_int, int.from_bytes(n, "big")).public_key()
         else:
             raise WebAuthnError("不支持的通行密钥算法，请换用常规设备或系统钥匙串")
+    except WebAuthnError:  # 它也是 ValueError，已经说清了原因，别被下面那句笼统的盖掉
+        raise
     except ValueError as exc:
         raise WebAuthnError("通行密钥公钥参数无效") from exc
 
@@ -448,6 +470,7 @@ class VerifiedAuthentication:
     passkey_id: int
     user_id: int
     new_sign_count: int
+    backed_up: bool
 
 
 def build_registration_options(
@@ -659,7 +682,7 @@ def verify_authentication(
             raise WebAuthnError("通行密钥对应的成员身份不匹配")
 
     auth_data = b64u_decode(resp.get("authenticatorData"))
-    _, sign_count = _verify_auth_data_header(auth_data, expected_rp_id, require_attested=False)
+    flags, sign_count = _verify_auth_data_header(auth_data, expected_rp_id, require_attested=False)
 
     signature = b64u_decode(resp.get("signature"))
     signed_data = auth_data + hashlib.sha256(client_data_bytes).digest()
@@ -673,4 +696,5 @@ def verify_authentication(
         passkey_id=stored.id,
         user_id=stored.user_id,
         new_sign_count=max(stored.sign_count, sign_count),
+        backed_up=bool(flags & 0x10),  # 刚绑定时可能还没同步到云端，以最近一次为准
     )

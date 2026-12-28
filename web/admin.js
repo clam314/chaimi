@@ -350,7 +350,9 @@ function renderAuthPolicyCard() {
   }
   const hint = auth.webauthn?.available
     ? `${rpNote}当前同时支持通行密钥与密码；绑定通行密钥后可关闭密码登录，彻底关闭公网试密码入口`
-    : `当前仅使用密码（${escapeHtml(auth.webauthn?.reason || "需配好 HTTPS 域名才能用通行密钥")}）`;
+    : `当前仅使用密码（${escapeHtml(auth.webauthn?.reason || "需配好 HTTPS 域名才能用通行密钥")}）${
+        auth.rp_id && state.passkeys.length ? "。换了域名的话，把下面的通行密钥都删掉，就能在新域名重新绑定" : ""
+      }`;
   return card(
     "登录方式：通行密钥与密码",
     hint,
@@ -364,6 +366,7 @@ function renderMembers() {
   const disabled = state.members.filter((m) => m.disabled_at);
   const pwOn = Boolean(state.memberAuth?.password_login);
   const canBindHere = canBindPasskeyHere();
+  const canLinkHere = Boolean(state.memberAuth?.webauthn?.available);
   const memberCard = (m) => {
     const devs = devicesOf(m);
     const pks = passkeysOf(m);
@@ -383,12 +386,12 @@ function renderMembers() {
         <div class="btn-row">
           ${button("编辑", "edit-member", m.id)}
           ${isMe(m) && canBindHere ? button("绑本机密钥", "bind-my-passkey") : ""}
-          ${button(isMe(m) ? "新设备链接" : sendLabel, "send-link", m.id)}
+          ${isMe(m) ? (canLinkHere ? button("新设备链接", "link-my-device") : "") : button(sendLabel, "send-link", m.id)}
           ${isMe(m) ? "" : button("停用", "disable-member", m.id, "btn-mini danger")}
         </div>
       </div>
-      ${pks.length ? `<div class="member-devices-box">${passkeyRows(pks)}</div>` : ""}
-      ${devs.length ? `<div class="member-devices-box">${deviceRows(devs)}</div>` : ""}
+      ${pks.length ? `<p class="member-box-title">通行密钥</p><div class="member-devices-box">${passkeyRows(pks)}</div>` : ""}
+      ${devs.length ? `<p class="member-box-title">登录着的设备</p><div class="member-devices-box">${deviceRows(devs)}</div>` : ""}
       ${
         !pks.length && !devs.length
           ? `<p class="hint-text member-empty">${
@@ -415,7 +418,7 @@ function renderMembers() {
               .map((i) =>
                 row(
                   `给「${escapeHtml(i.name)}」的`,
-                  `${i.user_id ? (pwOn ? "绑密钥 / 设密码" : "绑定通行密钥") : "新成员"}，${when(i.expires_at)} 前有效`,
+                  `${i.user_id ? (pwOn && !i.passkey_only ? "绑密钥 / 设密码" : "绑定通行密钥") : "新成员"}，${when(i.expires_at)} 前有效`,
                   button("撤回", "cancel-invite", i.id, "btn-mini danger")
                 )
               )
@@ -1442,8 +1445,8 @@ const ACTIONS = {
 
   invite: openInvite,
   "edit-member": (id) => openMemberForm(memberById(id)),
-  "send-link": async (id) =>
-    showLink(await post("/members/invites", { user_id: Number(id) }), { forSelf: Number(id) === state.actor.user_id }),
+  "send-link": async (id) => showLink(await post("/members/invites", { user_id: Number(id) })),
+  "link-my-device": async () => showLink(await post("/passkeys/link"), { forSelf: true }),
   async "cancel-invite"(id) {
     await del(`/members/invites/${id}`);
     showToast("链接已作废");
@@ -1490,10 +1493,11 @@ const ACTIONS = {
     if (!pk) return;
     const ownerPks = state.passkeys.filter((p) => p.user_id === pk.user_id);
     const mine = pk.user_id === state.actor.user_id;
-    const warn =
-      mine && ownerPks.length <= 1 && !state.memberAuth?.password_login
-        ? "这是你唯一的通行密钥，删掉后退出将无法登录。确定删除吗？"
-        : `删除「${pk.user_name}」的通行密钥（${pk.label}）？`;
+    const owner = memberById(pk.user_id);
+    const lastWayIn = ownerPks.length <= 1 && !(state.memberAuth?.password_login && owner?.has_password);
+    const ask = `删除「${pk.user_name}」的通行密钥（${pk.label}）？`;
+    const after = mine ? "这是你唯一的登录方式，删掉后一退出就登不上了。" : "这是 TA 唯一的登录方式，删掉后要重新发链接才能再登录。";
+    const warn = lastWayIn ? `${ask}\n\n${after}` : ask;
     if (!window.confirm(warn)) return;
     await del(`/passkeys/${id}`);
     showToast("已删除这把通行密钥");

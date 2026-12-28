@@ -1,5 +1,5 @@
 """
-身份与凭证：成员密码、设备登录、设密码链接、访问密钥，以及登录防爆破。
+身份与凭证：通行密钥、成员密码、设备登录、一次性链接、访问密钥，以及登录防爆破。
 
 所有凭证只在生成的那一刻能看到原文，库里一律只存哈希。接口在 api_accounts.py，权限检查在 api_common.py。
 """
@@ -404,10 +404,10 @@ def find_stored_passkey(conn: sqlite3.Connection, credential_id: str) -> tuple[S
     return stored, member
 
 
-def touch_passkey(conn: sqlite3.Connection, passkey_id: int, new_sign_count: int) -> None:
+def touch_passkey(conn: sqlite3.Connection, passkey_id: int, new_sign_count: int, backed_up: bool) -> None:
     conn.execute(
-        "UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?",
-        (new_sign_count, now_cst_str(), passkey_id),
+        "UPDATE passkeys SET sign_count = ?, backed_up = ?, last_used_at = ? WHERE id = ?",
+        (new_sign_count, 1 if backed_up else 0, now_cst_str(), passkey_id),
     )
 
 
@@ -485,16 +485,22 @@ def revoke_sessions(conn: sqlite3.Connection, user_id: int, only: str = "", keep
     ).rowcount
 
 
-# === 设密码链接：邀请新成员、让旧成员第一次设密码、重置忘掉的密码，都是同一种链接 ===
+# === 一次性链接：邀请新成员、替成员绑定通行密钥或重设密码、给自己的另一台设备绑定，都是同一种链接 ===
 
 
-def create_invite(conn: sqlite3.Connection, name: str, user_id: int | None) -> tuple[str, str]:
-    """返回 (链接里的一次性口令, 过期时间)。同一个人只有最新的一个有效。"""
+def create_invite(
+    conn: sqlite3.Connection, name: str, user_id: int | None, passkey_only: bool = False
+) -> tuple[str, str]:
+    """
+    返回 (链接里的一次性口令, 过期时间)。同一个人只有最新的一个有效。
+
+    passkey_only：发给自己的链接只能绑通行密钥，不能设密码。否则拿到一台登录着的手机，不用旧密码就能改密码。
+    """
     raw, expires, now = "jz_i_" + secrets.token_urlsafe(24), _after(hours=INVITE_HOURS), now_cst_str()
     conn.execute("DELETE FROM invites WHERE expires_at <= ? OR name = ? OR user_id = ?", (now, name, user_id))
     conn.execute(
-        "INSERT INTO invites (token_hash, user_id, name, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-        (hash_token(raw), user_id, name, expires, now),
+        "INSERT INTO invites (token_hash, user_id, name, passkey_only, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (hash_token(raw), user_id, name, 1 if passkey_only else 0, expires, now),
     )
     return raw, expires
 
@@ -511,6 +517,8 @@ def get_invite(conn: sqlite3.Connection, raw: Any) -> sqlite3.Row:
 def accept_invite(conn: sqlite3.Connection, raw: Any, password_hash: str) -> sqlite3.Row:
     """设好密码并作废链接，返回对应的成员。"""
     invite = get_invite(conn, raw)
+    if invite["passkey_only"]:
+        raise HTTPException(status_code=403, detail="这个链接只能用来绑定通行密钥。要改密码，请在登录着的设备上改")
     conn.execute("DELETE FROM invites WHERE token_hash = ?", (invite["token_hash"],))
     user_id = invite["user_id"] or create_member(conn, invite["name"])
     set_password(conn, user_id, password_hash)

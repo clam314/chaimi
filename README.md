@@ -144,7 +144,16 @@ docker compose logs jizhang   # 找到日志里的 8 位「首次设置口令」
 >     reverse_proxy 127.0.0.1:8000
 > }
 > ```
-> 用 **Nginx** 时记得透传 `X-Forwarded-For` 和 `X-Forwarded-Proto`（不传前者的话，防密码试错限流会把所有访问当成同一个 IP），并把 `client_max_body_size` 调到 `20m` 以上。
+> 用 **Nginx** 时要自己加上这几行（不传 `Host` 用不了通行密钥；不传 `X-Forwarded-For`，防密码试错限流会把所有访问当成同一个 IP）：
+> ```nginx
+> client_max_body_size 20m;
+> location / {
+>     proxy_pass http://127.0.0.1:8000;
+>     proxy_set_header Host $host;
+>     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+>     proxy_set_header X-Forwarded-Proto $scheme;
+> }
+> ```
 
 ### 方式二：本地 Python 直接跑
 
@@ -187,7 +196,7 @@ git pull && docker compose up -d --build
 <details>
 <summary><strong>丢了通行密钥 / 忘了管理员密码 / 网页打不开时怎么在命令行恢复</strong></summary>
 
-- **生成一次性通行密钥绑定链接（不开启密码登录，换域名也能在此更新绑定域名）**：
+- **生成一次性通行密钥绑定链接（不开启密码登录；换域名也用它，旧域名下的通行密钥会一起清空，家人要重新绑定）**：
   ```bash
   docker compose exec jizhang python -m app.manage login-link
   ```

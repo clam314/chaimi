@@ -242,7 +242,7 @@ async def api_auth_invite(request: Request) -> JSONResponse:
             "name": invite["name"],
             "is_new": invite["user_id"] is None,
             "expires_at": invite["expires_at"],
-            "password_login": settings.password_login_enabled,
+            "password_login": settings.password_login_enabled and not invite["passkey_only"],
             "webauthn": inspect_origin(request, settings).as_dict(),
         }
     )
@@ -291,6 +291,7 @@ async def api_auth_passkey_register_begin(request: Request) -> JSONResponse:
             user_name=invite["name"],
             user_handle=handle,
             invite_token=invite_token,
+            source=client_source(request),
         )
         options = build_registration_options(
             rp_id=info.rp_id, user_handle=handle, user_name=invite["name"], challenge=challenge, exclude_credential_ids=exclude
@@ -299,7 +300,13 @@ async def api_auth_passkey_register_begin(request: Request) -> JSONResponse:
 
     user_name, user_id, handle, exclude = _check_setup_code_and_claim(request, body)
     challenge = challenges.issue(
-        "setup", rp_id=info.rp_id, origin=info.origin, user_id=user_id, user_name=user_name, user_handle=handle
+        "setup",
+        rp_id=info.rp_id,
+        origin=info.origin,
+        user_id=user_id,
+        user_name=user_name,
+        user_handle=handle,
+        source=client_source(request),
     )
     options = build_registration_options(
         rp_id=info.rp_id, user_handle=handle, user_name=user_name, challenge=challenge, exclude_credential_ids=exclude
@@ -370,15 +377,17 @@ async def api_auth_passkey_login_begin(request: Request) -> JSONResponse:
     with request.app.state.db.session() as conn:
         if count_passkeys(conn) == 0:
             raise HTTPException(status_code=400, detail="账本里还没有绑定过通行密钥")
-    challenge = request.app.state.challenges.issue("login", rp_id=info.rp_id, origin=info.origin)
+    challenge = request.app.state.challenges.issue(
+        "login", rp_id=info.rp_id, origin=info.origin, source=client_source(request)
+    )
     return JSONResponse({"options": build_authentication_options(rp_id=info.rp_id, challenge=challenge)})
 
 
 async def api_auth_passkey_login_finish(request: Request) -> JSONResponse:
+    """不走密码的限次：签名没法靠猜，而家里有人输错几次密码，不该连累别人刷脸也登不上。"""
     body = await json_body(request)
     credential = body.get("credential")
-    db, throttle, source = request.app.state.db, request.app.state.login_throttle, client_source(request)
-    throttle.begin(source)
+    db = request.app.state.db
     matched_member: Any = None
     try:
         challenge = extract_challenge(credential)
@@ -403,11 +412,10 @@ async def api_auth_passkey_login_finish(request: Request) -> JSONResponse:
     except WebAuthnError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
-    throttle.success(source)
     if matched_member["disabled_at"]:
         raise HTTPException(status_code=403, detail="这个账号已经停用，需要的话请管理员恢复")
     with db.session() as conn:
-        touch_passkey(conn, verified.passkey_id, verified.new_sign_count)
+        touch_passkey(conn, verified.passkey_id, verified.new_sign_count, verified.backed_up)
         token = _start_session(conn, request, body, verified.user_id)
     return _signed_in(request, token, matched_member)
 
@@ -429,7 +437,13 @@ async def api_passkeys_add_begin(request: Request) -> JSONResponse:
         handle = member_webauthn_handle(conn, actor.user_id)
         exclude = user_credential_ids(conn, actor.user_id)
     challenge = request.app.state.challenges.issue(
-        "add", rp_id=info.rp_id, origin=info.origin, user_id=actor.user_id, user_name=actor.name, user_handle=handle
+        "add",
+        rp_id=info.rp_id,
+        origin=info.origin,
+        user_id=actor.user_id,
+        user_name=actor.name,
+        user_handle=handle,
+        source=client_source(request),
     )
     options = build_registration_options(
         rp_id=info.rp_id, user_handle=handle, user_name=actor.name, challenge=challenge, exclude_credential_ids=exclude
@@ -465,10 +479,11 @@ async def api_passkeys_add_finish(request: Request) -> JSONResponse:
 
 
 async def api_passkeys_link(request: Request) -> JSONResponse:
-    """已登录成员给自己的另一台设备（如没蓝牙的台式机）生成一条一次性绑定链接。"""
+    """已登录成员给自己的另一台设备（如没蓝牙的台式机）生成一条一次性绑定链接，只能绑通行密钥，不能设密码。"""
     actor = require_actor(request)
+    _require_webauthn_origin(request)  # 链接就用当前地址，这里绑不了的话，发出去也绑不了
     with request.app.state.db.session(actor) as conn:
-        token, expires_at = create_invite(conn, actor.name, actor.user_id)
+        token, expires_at = create_invite(conn, actor.name, actor.user_id, passkey_only=True)
         log(conn, "account", "生成了新设备绑定链接")
     return JSONResponse({"token": token, "name": actor.name, "expires_at": expires_at}, status_code=201)
 
@@ -496,7 +511,7 @@ async def api_passkey_delete(request: Request) -> JSONResponse:
                 detail="至少要留一位能登录的管理员；如需更换通行密钥，请先添加新的再删掉旧的",
             )
         revoke_passkeys(conn, target["id"], only_id=passkey_id)
-        total_left = conn.execute("SELECT COUNT(*) FROM passkeys").fetchone()[0]
+        total_left = count_passkeys(conn)  # 停用的成员不算：他们的密钥在页面上看不到，也就删不掉
         if pk["user_id"] == actor.user_id:
             log(conn, "account", f"删除了自己的通行密钥（{pk['label']}）")
         else:
@@ -595,7 +610,11 @@ async def api_members_list(request: Request) -> JSONResponse:
             (now,),
         ).fetchall()
         invites = conn.execute(
-            "SELECT substr(token_hash, 1, 16) AS id, user_id, name, expires_at FROM invites WHERE expires_at > ?", (now,)
+            """
+            SELECT substr(token_hash, 1, 16) AS id, user_id, name, passkey_only, expires_at FROM invites
+            WHERE expires_at > ?
+            """,
+            (now,),
         ).fetchall()
     return JSONResponse(
         {
@@ -608,7 +627,7 @@ async def api_members_list(request: Request) -> JSONResponse:
                 }
                 for m in members
             ],
-            "invites": [dict(i) for i in invites],
+            "invites": [{**dict(i), "passkey_only": bool(i["passkey_only"])} for i in invites],
             "auth": {
                 "password_login": pw_on,
                 "rp_id": settings.effective_rp_id,
@@ -621,7 +640,7 @@ async def api_members_list(request: Request) -> JSONResponse:
 async def api_members_invite(request: Request) -> JSONResponse:
     """
     生成一次性登录/绑定链接：传 name 邀请新成员，传 user_id 给已有成员（绑定新通行密钥，或在开启密码登录时设/重置密码）。
-    链接被用掉之前，原有的凭证和已登录设备都不受影响。
+    链接被用掉之前，原有的凭证和已登录设备都不受影响。发给自己的只能绑通行密钥：改自己的密码要先输旧密码。
     """
     actor = require_admin(request)
     body = await json_body(request)
@@ -636,8 +655,10 @@ async def api_members_invite(request: Request) -> JSONResponse:
             name, user_id = clean_member_name(body.get("name")), None
             if find_member(conn, name):
                 raise HTTPException(status_code=409, detail=f"已经有叫「{name}」的成员了")
-        token, expires_at = create_invite(conn, name, user_id)
-        if user_id:
+        token, expires_at = create_invite(conn, name, user_id, passkey_only=user_id == actor.user_id)
+        if user_id == actor.user_id:
+            log(conn, "account", "生成了新设备绑定链接")
+        elif user_id:
             log(conn, "account", f"给「{name}」发了设密码链接" if pw_on else f"给「{name}」发了通行密钥绑定链接")
         else:
             log(conn, "account", f"邀请「{name}」加入")

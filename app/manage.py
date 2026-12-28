@@ -11,7 +11,6 @@ from __future__ import annotations
 import sys
 from getpass import getpass
 from typing import Any
-from urllib.parse import urlsplit
 
 from starlette.exceptions import HTTPException
 
@@ -27,7 +26,7 @@ from app.auth import (
     set_password,
 )
 from app.backup import open_database
-from app.config import Settings, get_settings
+from app.config import Settings, get_settings, host_only, is_passkey_domain
 
 
 def _choose_member(db: Any, prompt: str) -> Any | None:
@@ -51,30 +50,44 @@ def _load() -> tuple[Settings, Any]:
     return cfg, open_database(cfg)
 
 
+def _ask_new_domain(cfg: Settings) -> tuple[str, str]:
+    """换了域名时返回 (新域名, 链接里用的地址，端口照填的来)；没换返回两个空字符串。"""
+    if not cfg.saved_rp_id or cfg.env_rp_id:
+        return "", ""
+    while True:
+        typed = input(f"当前通行密钥绑定域名为 {cfg.saved_rp_id}，换了域名请输入新域名（没换直接回车）：").strip().lower()
+        host = host_only(typed)
+        if not typed or host == cfg.saved_rp_id:
+            return "", ""
+        if is_passkey_domain(host):
+            return host, typed.split("://")[-1].split("/")[0]
+        print("要填正式域名（如 jz.example.com），IP 和内网短主机名用不了通行密钥，请重新输入。")
+
+
 def login_link() -> int:
     cfg, db = _load()
     member = _choose_member(db, "要给谁生成一次性绑定链接？输入前面的数字：")
     if not member:
         return 1
 
-    if cfg.saved_rp_id and not cfg.env_rp_id:
-        while True:
-            raw_rp = input(f"当前通行密钥绑定域名为 {cfg.saved_rp_id}，换了域名请输入新域名（没换直接回车）：").strip().lower()
-            if not raw_rp or raw_rp == cfg.saved_rp_id:
-                break
-            if "://" in raw_rp:
-                raw_rp = (urlsplit(raw_rp).hostname or "").lower()
-            elif ":" in raw_rp or "/" in raw_rp:
-                raw_rp = (urlsplit(f"https://{raw_rp}").hostname or "").lower()
-            try:
-                admin_prefs.save_auth_prefs(cfg, {"rp_id": "" if raw_rp == "clear" else raw_rp})
-                print("已更新绑定域名，旧域名下的通行密钥建议一并清空。")
-                break
-            except ValueError as exc:
-                print(f"{exc}，请重新输入纯域名（如 jz.example.com）。")
-
+    # 先把问题问完再动手，中途按 Ctrl+C 才是真的什么都没改
+    domain, address = _ask_new_domain(cfg)
+    if domain:
+        with db.session() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM passkeys").fetchone()[0]
+        # 旧域名的密钥在新域名下一把也用不了。留着的话，页面会以为这些人还登得上，也就拦不住误关密码登录
+        warning = f"换成 {domain} 后，全家在 {cfg.saved_rp_id} 下绑的 {total} 把通行密钥都用不了，会一起清空。确定换吗？[y/N]："
+        if total and input(warning).strip().lower() != "y":
+            print("没有换域名，什么都没改。")
+            return 1
     wipe = input(f"要同时清空「{member['name']}」原有的通行密钥并退出已登录设备吗？[y/N]：").strip().lower() == "y"
+
+    if domain:
+        admin_prefs.save_auth_prefs(cfg, {"rp_id": domain})
     with db.session(Actor("system", "服务器命令行")) as conn:
+        if domain:
+            removed = conn.execute("DELETE FROM passkeys").rowcount
+            log(conn, "account", f"通行密钥改为绑定域名 {domain}，清空了旧域名下的 {removed} 把")
         removed_pks = revoke_passkeys(conn, member["id"]) if wipe else 0
         signed_out = revoke_sessions(conn, member["id"]) if wipe else 0
         token, expires_at = create_invite(conn, member["name"], member["id"])
@@ -84,8 +97,11 @@ def login_link() -> int:
     host = cfg.effective_rp_id or "你的账本域名"
     scheme = "http" if host == "localhost" else "https"
     print(f"\n请用浏览器打开下面的链接为「{member['name']}」绑定通行密钥（{expires_at} 前有效，只能用一次）：")
-    print(f"  {scheme}://{host}/#invite={token}")
-    print("（若使用了非 443 端口，请在域名后面加上你的端口号）")
+    print(f"  {scheme}://{address or host}/#invite={token}")
+    if not address:
+        print("（若使用了非 443 端口，请在域名后面加上你的端口号）")
+    if domain:
+        print("其他家人也要重新绑定：登录后在管理后台「成员与设备」里给每人发一个链接。")
     return 0
 
 

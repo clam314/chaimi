@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 CST = timezone(timedelta(hours=8))
 
 # 改了表结构就加一：服务启动时据此判断要不要先备份、再升级
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 
 def now_cst_str() -> str:
@@ -176,11 +176,12 @@ CREATE TABLE IF NOT EXISTS passkeys (
     created_at TEXT NOT NULL
 );
 
--- 设密码链接，用过即删。user_id 为空表示邀请新成员，对方设好密码后才建成员
+-- 一次性链接，用过即删。user_id 为空表示邀请新成员，对方设好密码或绑好通行密钥后才建成员
 CREATE TABLE IF NOT EXISTS invites (
     token_hash TEXT PRIMARY KEY,
     user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
+    passkey_only INTEGER NOT NULL DEFAULT 0, -- 1 = 只能绑定通行密钥，不能设密码
     expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
@@ -340,6 +341,7 @@ ADDED_COLUMNS: list[tuple[str, str, str]] = [
     ("users", "webauthn_id", "TEXT NOT NULL DEFAULT ''"),
     ("users", "disabled_at", "TEXT NOT NULL DEFAULT ''"),
     ("auth_tokens", "last_seen_at", "TEXT NOT NULL DEFAULT ''"),
+    ("invites", "passkey_only", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 # 这几项变了才算“改了账单”，恢复前也用它们判断后来有没有人再改过
