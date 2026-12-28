@@ -26,7 +26,9 @@ from app.ai import AIUnavailableError, reclassify_expenses_with_ai
 from app.api_common import (
     as_int,
     assistant_names,
+    category_to_find,
     json_body,
+    member_to_find,
     recognizer,
     require_actor,
     require_admin,
@@ -54,6 +56,7 @@ from app.ledger import (
     learn_rule_from_expense,
     merge_expense,
     normalize_occurred_at,
+    paid_cents,
     restore_expense,
     rule_limits,
     save_merchant_rule,
@@ -78,6 +81,16 @@ def _period_param(raw: str, default: str = "") -> str:
     if period and not re.fullmatch(r"[12]\d{3}(-(0[1-9]|1[0-2]))?", period):
         raise HTTPException(status_code=400, detail="月份格式应为 YYYY-MM 或 YYYY")
     return period
+
+
+def _moment_param(raw: str, fill_time: str, label: str) -> str:
+    """校验查账的起止时间，只有日期时补 fill_time。写错了要说出来，拿去硬比会悄悄少算或多算。"""
+    if not raw.strip():
+        return ""
+    try:
+        return normalize_occurred_at(raw, fill_time)
+    except LedgerError:
+        raise HTTPException(status_code=400, detail=f"{label} 要写成 2026-11-01 这样的日期")
 
 
 def _collect_field_updates(conn: Any, existing: Any, body: dict[str, Any]) -> dict[str, Any]:
@@ -199,6 +212,7 @@ async def api_meta(request: Request) -> JSONResponse:
 
     return JSONResponse(
         {
+            "now": now_cst_str(),
             "actor": me,
             "users": users,
             "categories": categories,
@@ -222,6 +236,24 @@ async def api_meta(request: Request) -> JSONResponse:
     )
 
 
+def _refuse_reused_id(old: Any, new: dict[str, Any], dated: bool, now: str) -> None:
+    """
+    同一个编号只有原样重发才当作同一笔。助理换个对话就可能从头编号，撞上以前用过的：
+    要是照样回“成功”，这笔账其实没记上，谁也不会发现。
+    """
+    # 没写时间就是“刚刚”，只认今天记的那笔
+    same_day = new["occurred_at"][:10] == old["occurred_at"][:10] if dated else now[:10] == old["created_at"][:10]
+    if old["status"] != "deleted" and same_day and all(old[k] == v for k, v in new.items() if k != "occurred_at"):
+        return
+    what = old["note"] or old["merchant"] or old["category_name"]
+    bill = f"{old['occurred_at'][:10]}「{old['user_name']}」{what} {yuan(paid_cents(old)):.2f} 元（id {old['id']}）"
+    if old["status"] == "deleted":
+        advice = "，后来删掉了。要的话把它恢复；是另一笔账，就换个编号重发"
+    else:
+        advice = "。是同一笔就不用再记；是另一笔账，就换个编号重发"
+    raise HTTPException(status_code=409, detail=f"没有记：编号 {old['external_id']} 已经用过，记的是 {bill}{advice}")
+
+
 async def api_expenses_create(request: Request) -> JSONResponse:
     actor = require_actor(request, "assistant")
     db: Database = request.app.state.db
@@ -236,41 +268,42 @@ async def api_expenses_create(request: Request) -> JSONResponse:
 
     with db.session(actor) as conn:
         for entry in raw_list:
-            ext_id = str(entry.get("request_id") or entry.get("external_id") or "").strip() or None
-            if ext_id:
-                existing = conn.execute(EXPENSE_SELECT + " WHERE e.external_id = ?", (ext_id,)).fetchone()
-                if existing:
-                    created.append(serialize_expense(existing))
-                    continue
-
             amount_cents, refunded_cents = amounts_from_body(entry)
-            cat_id = resolve_category_id(conn, entry.get("category_id"), entry.get("category_name"))
-            uid = resolve_user_id(conn, actor.user_id, entry.get("user_id"), entry.get("user_name"))
-            occ = normalize_occurred_at(entry.get("occurred_at") or now, now[11:])
+            new = {
+                "user_id": resolve_user_id(conn, actor.user_id, entry.get("user_id"), entry.get("user_name")),
+                "amount_cents": amount_cents,
+                "refunded_cents": refunded_cents,
+                "occurred_at": normalize_occurred_at(entry.get("occurred_at") or now, now[11:]),
+                "category_id": resolve_category_id(conn, entry.get("category_id"), entry.get("category_name")),
+                "merchant": str(entry.get("merchant") or "").strip()[:100],
+                "note": str(entry.get("note") or "").strip()[:150],
+            }
             source = _source_text(entry.get("source")) or ("assistant" if actor.kind == "assistant" else "manual")
             if source not in VALID_SOURCES:
                 raise HTTPException(status_code=400, detail=f"不支持的 source: {source}")
 
-            cur = conn.execute(
-                """
-                INSERT INTO expenses (
-                    external_id, user_id, amount_cents, refunded_cents, occurred_at, category_id,
-                    merchant, note, source, status, needs_review, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
-                """,
-                (
-                    ext_id, uid, amount_cents, refunded_cents, occ, cat_id,
-                    str(entry.get("merchant") or "").strip()[:100],
-                    str(entry.get("note") or "").strip()[:150],
-                    source, now, now,
-                ),
-            )
-            ser = serialize_expense(get_expense(conn, cur.lastrowid))
-            # 先传了截图、又随手补记同一笔：人主动记的不拦截，但要提醒
-            batch_ids = [cur.lastrowid, *(c["id"] for c in created)]
+            ext_id = str(entry.get("request_id") or entry.get("external_id") or "").strip() or None
+            bill = None
+            if ext_id:
+                bill = conn.execute(EXPENSE_SELECT + " WHERE e.external_id = ?", (ext_id,)).fetchone()
+            if bill:
+                _refuse_reused_id(bill, new, bool(entry.get("occurred_at")), now)
+            else:
+                cur = conn.execute(
+                    f"""
+                    INSERT INTO expenses ({", ".join(new)}, external_id, source, status, needs_review, created_at, updated_at)
+                    VALUES ({", ".join("?" * len(new))}, ?, ?, 'active', 0, ?, ?)
+                    """,
+                    (*new.values(), ext_id, source, now, now),
+                )
+                bill = get_expense(conn, cur.lastrowid)
+            ser = serialize_expense(bill)
+            # 先传了截图、又随手补记同一笔：人主动记的不拦截，但要提醒。只看比它先记的，重发时的回答才和第一次一样
+            batch_ids = [bill["id"], *(c["id"] for c in created)]
             ser["possible_duplicates"] = [
                 serialize_expense(r)
-                for r in find_same_day_same_amount(conn, uid, amount_cents + refunded_cents, occ, batch_ids)
+                for r in find_same_day_same_amount(conn, bill["user_id"], paid_cents(bill), bill["occurred_at"], batch_ids)
+                if r["id"] < bill["id"]
             ]
             created.append(ser)
 
@@ -288,6 +321,8 @@ async def api_expenses_list(request: Request) -> JSONResponse:
     params: list[Any] = []
 
     status_filter = qp.get("status", "active").strip()
+    if status_filter not in ("active", "pending_confirm", "deleted", "all_visible", "all"):
+        raise HTTPException(status_code=400, detail=f"不支持的 status: {status_filter}")
     if status_filter == "all_visible":
         where.append("e.status IN ('active', 'pending_confirm')")
     elif status_filter == "all":
@@ -301,29 +336,26 @@ async def api_expenses_list(request: Request) -> JSONResponse:
         where.append("e.occurred_at LIKE ?")
         params.append(f"{month}%")
 
-    from_date = qp.get("from", "").strip()
-    if from_date:
+    if since := _moment_param(qp.get("from", ""), "00:00:00", "from"):
         where.append("e.occurred_at >= ?")
-        params.append(from_date if len(from_date) > 10 else f"{from_date} 00:00:00")
-
-    to_date = qp.get("to", "").strip()
-    if to_date:
+        params.append(since)
+    if until := _moment_param(qp.get("to", ""), "23:59:59", "to"):
         where.append("e.occurred_at <= ?")
-        params.append(to_date if len(to_date) > 10 else f"{to_date} 23:59:59")
+        params.append(until)
 
-    if qp.get("category_id"):
-        where.append("e.category_id = ?")
-        params.append(as_int(qp["category_id"], "category_id"))
-    elif qp.get("category_name"):
-        where.append("c.name = ?")
-        params.append(qp["category_name"].strip())
-
-    if qp.get("user_id"):
-        where.append("e.user_id = ?")
-        params.append(as_int(qp["user_id"], "user_id"))
-    elif qp.get("user_name"):
-        where.append("u.name = ?")
-        params.append(qp["user_name"].strip())
+    with db.session() as conn:
+        if qp.get("category_id"):
+            where.append("e.category_id = ?")
+            params.append(as_int(qp["category_id"], "category_id"))
+        elif name := qp.get("category_name", "").strip():
+            where.append("e.category_id = ?")
+            params.append(category_to_find(conn, name))
+        if qp.get("user_id"):
+            where.append("e.user_id = ?")
+            params.append(as_int(qp["user_id"], "user_id"))
+        elif name := qp.get("user_name", "").strip():
+            where.append("e.user_id = ?")
+            params.append(member_to_find(conn, name))
 
     if qp.get("source"):
         where.append("e.source = ?")

@@ -114,19 +114,21 @@ def _load_model_slot(role: str, prefix: str) -> tuple[AIModel | None, str]:
         return None, f"{role}：{exc}"
 
 
-def _load_legacy_model(role: str) -> AIModel | None:
-    """旧版 .env 只有 GEMINI_* 与 FALLBACK_*，继续认，升级时不用改配置。"""
+def _load_legacy_model(role: str) -> tuple[AIModel | None, str]:
+    """旧版 .env 只有 GEMINI_* 与 FALLBACK_*，继续认，升级时不用改配置。返回 (模型, 配置问题)。"""
     if role == "主模型" and (key := _env("GEMINI_API_KEY")):
         return AIModel(
             role, "gemini", _env("GEMINI_MODEL", "gemini-3.5-flash-lite"),
             _env("GEMINI_BASE_URL", GEMINI_OFFICIAL_URL).rstrip("/"), key,
-        )
+        ), ""
     if role == "备用模型" and (key := _env("FALLBACK_API_KEY")):
+        if not (name := _env("FALLBACK_MODEL")):  # 照旧用它的话，要等主模型也断了才会发现备用的早就不能用
+            return None, "备用模型：没写 FALLBACK_MODEL，原来默认的 qwen-vl-plus 已在 2026-10-10 下线，请换一个能看图的"
         return AIModel(
-            role, "openai", _env("FALLBACK_MODEL", "qwen-vl-plus"),
+            role, "openai", name,
             _env("FALLBACK_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1").rstrip("/"), key,
-        )
-    return None
+        ), ""
+    return None, ""
 
 
 def load_ai_models() -> tuple[list[AIModel], list[str]]:
@@ -135,10 +137,10 @@ def load_ai_models() -> tuple[list[AIModel], list[str]]:
     problems: list[str] = []
     for role, prefix in (("主模型", "AI"), ("备用模型", "AI_FALLBACK")):
         model, problem = _load_model_slot(role, prefix)
+        if model is None and not problem:
+            model, problem = _load_legacy_model(role)
         if problem:
             problems.append(problem)
-        elif model is None:
-            model = _load_legacy_model(role)
         if model:
             models.append(model)
     return models, problems

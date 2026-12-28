@@ -364,9 +364,9 @@ jizhang/
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/health` | 公开 | 健康检查及当前由谁识别 (`recognizer`) |
-| `GET` | `/meta` | 助理 | 获取当前登录者信息、成员表、分类表、待核对数量、收件箱排队数量与 AI 接入情况 (`ai`) |
-| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`；`limit` 默认 100、最多 5000；`keyword` 按原样找，`%` 和 `_` 不是通配符），返回列表及匹配的 `active_sum_yuan`；一单拆成几笔的，每笔带着 `split_of_id` 和整单付了多少 `order_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前。从回收站里清掉的，怎么查都不列出 |
-| `POST` | `/expenses` | 助理 | 直接新增单笔或批量 (`{"items": [...]}`) 正式支出；支持中文 `category_name`、`user_name`（不存在的成员、不存在或停用的分类返回 400，分类的会列出能选哪些）与幂等 `request_id`；返回 `possible_duplicates` 提示当天同额记录 |
+| `GET` | `/meta` | 助理 | 获取现在的北京时间 `now`、当前登录者信息、成员表、分类表、待核对数量、收件箱排队数量与 AI 接入情况 (`ai`) |
+| `GET` | `/expenses` | 助理 | 多条件分页查询流水（支持 `month`, `from`, `to`, `category_id/name`, `user_id/name`, `keyword`, `source`, `status`, `needs_review`；`limit` 默认 100、最多 5000；`keyword` 按原样找，`%` 和 `_` 不是通配符；成员或分类的名字找不到、日期或 `status` 写得不对都返回 400，不会当成 0 笔），返回列表及匹配的 `active_sum_yuan`；一单拆成几笔的，每笔带着 `split_of_id` 和整单付了多少 `order_yuan`；回收站用的是 `?status=deleted&sort=updated`，最近移除的在前。从回收站里清掉的，怎么查都不列出 |
+| `POST` | `/expenses` | 助理 | 直接新增单笔或批量 (`{"items": [...]}`) 正式支出；支持中文 `category_name`、`user_name`（不存在的成员、不存在或停用的分类返回 400，分类的会列出能选哪些）与幂等 `request_id`：原样重发返回原来那笔，同一个编号写了别的内容、或那笔已删掉的返回 409，整批都不记；时间带时区的换算成北京时间；返回 `possible_duplicates` 提示当天同额记录 |
 | `PATCH` | `/expenses/{id}` | 助理 | 修改单笔支出字段；退了一部分的只传 `{"refunded_yuan": 30}`，付款金额不变、计入的自动减少；支持 `save_merchant_rule: true` 同步写入记忆字典。不传 `status` 就不改变是否计入：挂起的仍旧挂起，已删除的返回 409；`{"status": "active"}` 才是同意计入或恢复 |
 | `DELETE` | `/expenses/{id}` | 助理 | 软删除账单 (`status='deleted'`) |
 | `POST` | `/expenses/{id}/restore` | 助理 | 撤销软删除，恢复到删除前的状态 |
@@ -389,7 +389,7 @@ jizhang/
 
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/inbox` | 助理 | 上传图片 (`multipart/form-data` 字段 `files`) 或文本 JSON (`{"text": "..."}`)；传 `sync=1`/`true` 可同步等待解析结果；文本可带 `request_id` 防重提；`recognizer` 为 `none` 时返回 409 |
+| `POST` | `/inbox` | 助理 | 上传图片 (`multipart/form-data` 字段 `files`) 或文本 JSON (`{"text": "..."}`)；传 `sync=1`/`true` 可同步等待解析结果；文本可带 `request_id` 防重提，同一个编号换了文字返回 409；按内容认图片格式，不是图片的返回 400；`recognizer` 为 `none` 时返回 409 |
 | `GET` | `/inbox` | 助理 | 识别记录：交过的每一批，新的在前；`?before=<上一页最后一条的 id>` 往下翻 |
 | `GET` | `/inbox/{job_id}` | 助理 | 这一批认出的每一行：识别出的样子、处理结果 `outcome` / `outcome_text`、对应的账单 `expense`、一单里有哪几类商品 `goods`、拆开后记成了哪几笔 `split_into`、还能怎么处理 `action`；没配上的退款另带候选账单 `candidates` |
 | `POST` | `/inbox/rows/{row_id}/resolve` | 成员 | 处理一行：`{"action": "record"}` 还是记上，`"correct"` 按重新识别的结果改，`"refund"` 加 `expense_id` 指明退的是哪笔，`"split"` 把合在一起记的一单按商品拆开。返回 `{expense, batch}`；这一行已经处理过的返回 409 |

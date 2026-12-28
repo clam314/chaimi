@@ -127,6 +127,27 @@ def resolve_user_id(conn: Any, default_user_id: int, user_id: Any = None, user_n
     return row["id"]
 
 
+def category_to_find(conn: Any, name: str) -> int:
+    """
+    查账用的分类，停用的也能查。找不到要报错：悄悄返回 0 笔的话，助理会告诉家里人“这个月没花钱”。
+    """
+    rows = conn.execute("SELECT id, name FROM categories ORDER BY is_active DESC, sort_order, id").fetchall()
+    hits = [r for r in rows if r["name"] == name] or [r for r in rows if name in r["name"]]
+    if len(hits) != 1:
+        problem = "对应好几个分类" if hits else "找不到"
+        raise HTTPException(status_code=400, detail=f"分类「{name}」{problem}，可选：{'、'.join(r['name'] for r in hits or rows)}")
+    return hits[0]["id"]
+
+
+def member_to_find(conn: Any, name: str) -> int:
+    """查账用的成员，停用的也能查，说支付昵称也认得。找不到要报错，道理同上。"""
+    row = find_member(conn, name, by_alias=True)
+    if not row:
+        members = "、".join(r["name"] for r in conn.execute("SELECT name FROM users ORDER BY id"))
+        raise HTTPException(status_code=400, detail=f"找不到家庭成员「{name}」，可选：{members}")
+    return row["id"]
+
+
 def serialize_expense(row: Any) -> dict[str, Any]:
     d = dict(row)
     img = d.get("image_path") or ""

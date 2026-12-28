@@ -27,6 +27,23 @@ class AIUnavailableError(RuntimeError):
     """配置的模型全部调用失败。消息已脱敏，可直接展示给家人。"""
 
 
+def image_type(head: bytes, declared: str) -> str:
+    """
+    看开头几个字节认图片格式，不是图片返回空的。
+
+    不能只信对方标的类型：助理转发截图时常标成 application/octet-stream，原样交给模型会被拒收。
+    """
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n"):
+        return "image/png"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[4:8] == b"ftyp" and head[8:12] in (b"heic", b"heix", b"hevc", b"heim", b"heis", b"mif1", b"msf1"):
+        return "image/heic"
+    return declared if declared.startswith("image/") else ""
+
+
 @dataclass
 class ParsedBillItem:
     occurred_at: str

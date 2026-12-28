@@ -17,10 +17,11 @@ description: 家庭账本「柴米」的使用方法：用 HTTP 接口记账、�
 
 第一次用、或者名字对不上时，先调 `GET /meta`：
 
+- `now`：现在的北京时间。“今天”“昨天”“这周”都按它算，不要按你自己所在的时区
 - `users`：家里有谁。`is_active` 为 `false` 的已经停用，不能再记到 TA 名下
 - `categories`：现在用的分类，`ai_hint` 是什么该归到哪一类的说明。只用 `is_active` 为 `true` 的
 - `actor.user_name`：没说是谁花的时候，会记给这个人
-- `ai.recognizer`：截图由谁识别，见「定时任务」
+- `ai.recognizer`：截图由谁识别，见「收到账单截图」和「定时任务」
 
 分类和成员随时可能改，不要背下来一直用。
 
@@ -30,8 +31,8 @@ description: 家庭账本「柴米」的使用方法：用 HTTP 接口记账、�
 curl -X POST "{{BASE_URL}}/api/v1/expenses" \
   -H "Authorization: Bearer $CHAIMI_TOKEN" -H "Content-Type: application/json" \
   -d '{"items": [
-    {"request_id": "chat-20261101-1", "amount_yuan": 60, "category_name": "车与交通", "note": "汽车充电", "user_name": "成员A"},
-    {"request_id": "chat-20261101-2", "amount_yuan": 500, "category_name": "孩子", "note": "托育餐费", "user_name": "成员B"}
+    {"request_id": "chat-20261101-213005-1", "amount_yuan": 60, "category_name": "车与交通", "note": "汽车充电", "user_name": "成员A"},
+    {"request_id": "chat-20261101-213005-2", "amount_yuan": 500, "category_name": "孩子", "note": "托育餐费", "user_name": "成员B"}
   ]}'
 ```
 
@@ -43,24 +44,44 @@ curl -X POST "{{BASE_URL}}/api/v1/expenses" \
 | `note` | 买了什么、干什么用，几个字就够 |
 | `merchant` | 商户或收款方，知道才写 |
 | `occurred_at` | 什么时候花的，不写就是现在。补记以前的可以只写日期 `2026-11-01` |
-| `request_id` | 每笔各起一个不重复的编号。没收到回复时，用**同一个**编号重发，不会记成两笔 |
+| `request_id` | 每笔各起一个**从没用过**的编号，带上日期、时分秒和序号，像上面那样。没收到回复时，用**同一个**编号、一样的内容重发，不会记成两笔 |
 
 - 一句话里有几笔就拆成几笔，没说金额或没听清就问，不要猜
 - 归类看买的是什么，不是在哪买的。一次买了几类东西、又知道各花了多少的，每类记一笔（“超市花了 100，奶粉 70、拖把 30”就是两笔）；只知道总数，就记一笔，归到花钱最多的那一类
 - 收入、还信用卡、零钱提现、家里人之间互相转账都不是支出，不要记
 - 返回的每一笔带着 `possible_duplicates`。不是空的，说明这个人当天已经有一笔同样金额的。新的这笔已经记上了，顺口问一句“是不是同一笔”，对方说是，再把新的这笔删掉
-- 对方发来的是**账单截图**：用 `multipart/form-data` 传给 `POST /inbox`，图片放在 `files`（可以有多张），`user_name` 写是谁的。不要自己照着图一笔笔 `POST /expenses`，那样不会和以前的截图去重
+- 一次交好几笔时，有一笔不对就整批都不记，改好后整批重发
+
+## 收到账单截图
+
+```bash
+curl -X POST "{{BASE_URL}}/api/v1/inbox" -H "Authorization: Bearer $CHAIMI_TOKEN" \
+  -F "files=@1.jpg" -F "files=@2.jpg" -F "user_name=成员A"
+```
+
+图片放在 `files`，可以有多张，`user_name` 写是谁的。不要自己照着图一笔笔 `POST /expenses`，那样不会和以前的截图去重。你拿不到图片原件的话，请对方在手机网页上传。
+
+返回的 `job_id` 是这一批的编号，是空的说明这几张以前都交过。接着看 `/meta` 的 `ai.recognizer`：
+
+- `model`：服务器在认，隔十几秒看一次 `GET /inbox/{id}`
+- `assistant`：没有别人会认，马上按 [代为识别截图](references/recognize-images.md) 把这一批认完
+
+结果在返回的 `job` 里，按 `status` 告诉对方：
+
+- `done`：认完了。`summary` 里 `inserted_count` 是记了几笔，`skipped_overlap` 是几笔和别的截图重复、没有再记，`flagged_review` 是几笔要确认
+- `pending`、`processing`、`waiting_retry`：还没认完，说一声“收下了，还在认”，不要说记好了
+- `failed`：没认出来，原因在 `error_msg`，请家里人在手机流水页的「识别记录」里处理
 
 ## 改账、删账、退款
 
-先用下面的“查账”找到那笔的 `id`，再动手。找到好几笔像的，先问是哪一笔。
+先找到那笔的 `id` 再动手：刚记的，返回里就有；以前的，用下面的“查账”找。找到好几笔像的，先问是哪一笔。
 
 | 要做什么 | 接口 |
 | :--- | :--- |
 | 改分类、金额、备注、时间、成员 | `PATCH /expenses/{id}`，只写要改的，如 `{"category_name": "居家百货", "note": "插排"}` |
-| 改分类，并且以后这家都这么归 | 上面那条再加 `"save_merchant_rule": true` |
+| 改分类，并且以后这家都这么归 | 上面那条再加 `"save_merchant_rule": true`。返回的 `saved_merchant_rule_id` 是空的，就是没记住（没写商户、或者只有平台名的记不住），别答应对方“以后都这样” |
 | 删掉 | `DELETE /expenses/{id}` |
-| 删错了，找回来 | `POST /expenses/{id}/restore` |
+| 删错了，找回来 | 用 `GET /expenses?status=deleted` 找到它，再 `POST /expenses/{id}/restore` |
 | 退了一部分款 | `PATCH /expenses/{id}`，`{"refunded_yuan": 30}`。填**一共**退了多少 |
 | 整笔都退了 | `DELETE /expenses/{id}`。`split_of_id` 不是空的，是从一单里拆出来的：退了其中一样就只动那一笔，整单都退了，`split_of_id` 相同的都要删 |
 
@@ -73,7 +94,8 @@ curl -X POST "{{BASE_URL}}/api/v1/expenses" \
 - **某个月或某一年**：`GET /stats/monthly?month=2026-11`，或 `?month=2026`；不写就是这个月。返回总额 `total_yuan`、各分类 `by_category`（带每类花得最多的几样）、各成员 `by_user`、最大的十笔 `top_expenses`
   - 和上一期比，用 `diff_yuan`、`diff_pct`。这个月还没过完时（`is_partial` 为 `true`），比的是上个月到同一天为止的数，说的时候要讲清楚是“同期”
   - `pending_count` 大于 0 时，还有几笔没确认，没算进总额，提一句
-- **找具体的账**：`GET /expenses`，条件可以组合：`keyword`（商户、备注里有的字）、`month`、`from` 和 `to`（日期，含当天）、`category_name`、`user_name`。`total_count` 是一共几笔，`active_sum_yuan` 是合计
+- **找具体的账，或者今天、这周、某个人花了多少**：`GET /expenses`，条件可以组合：`keyword`（商户、备注里有的字）、`month`、`from` 和 `to`（`2026-11-01` 这样的日期，含当天）、`category_name`、`user_name`。`total_count` 是一共几笔，`active_sum_yuan` 是合计
+  - 只查得到已经计入的。找不到时，看看是不是还没确认（`status=pending_confirm`）或者删掉了（`status=deleted`）
   - 默认只给最近 100 笔，合计算的是全部。总数和合计直接用返回的，不要自己拿明细去加
   - `order_yuan` 不是空的，说明这笔是从一单里按商品拆出来的，那一单一共付了这么多；`split_of_id` 相同的是同一单
 - **截图里那笔怎么没记上**：`GET /inbox` 列出交过的每一批，新的在前；`GET /inbox/{id}` 是认出的每一行，`outcome_text` 写着怎么处理的。要补记或重新识别，请家里人在手机流水页的「识别记录」里点
@@ -107,7 +129,7 @@ curl -X POST "{{BASE_URL}}/api/v1/expenses" \
 | 401 | 密钥不能用了，请管理员处理 |
 | 403 | 这件事不归助理做，**不要重试**。导入导出、备份、批量整理、管理分类和成员，请家里人在网页上操作 |
 | 404 | 没有这笔，重新查一下 `id` |
-| 409 | 刚被别人处理过，或者现在不能这么做。重新查一下再说，不要硬来 |
+| 409 | 刚被别人处理过、现在不能这么做，或者编号以前用过了。照 `error` 里说的来，不要硬来 |
 | 连不上，或 5xx | 过一会儿再试，记账要用同一个 `request_id`。一直不行就告诉对方**还没记上** |
 
 没有收到成功的回复，就不要说“记好了”。

@@ -14,7 +14,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any
 
-from app.db import now_cst_str
+from app.db import CST, now_cst_str
 
 if TYPE_CHECKING:
     from app.ai import ParsedBillItem
@@ -134,8 +134,15 @@ def normalize_occurred_at(raw: Any, fill_time: str) -> str:
     """
     规范为 YYYY-MM-DD HH:MM:SS；只有日期时补 fill_time（HH:MM:SS）。非法时间抛 LedgerError，
     避免脏时间落库后从所有月份统计里“消失”。电脑上的日期框里年份只敲 26，传来的就是公元 26 年。
+    写明了时区的（云端的助理常用 UTC，结尾是 Z）换算成北京时间，不然会差 8 小时，凌晨的账还会记到前一天。
     """
-    text = str(raw or "").strip().replace("T", " ")
+    text = str(raw or "").strip()
+    if re.search(r":\d\d(\.\d+)?(Z|[+-]\d\d:?\d\d)$", text, re.I):
+        try:
+            text = datetime.fromisoformat(text).astimezone(CST).strftime("%Y-%m-%d %H:%M:%S")
+        except (ValueError, OverflowError):
+            raise LedgerError(f"无效的消费时间: {raw}（格式应为 YYYY-MM-DD HH:MM:SS）")
+    text = text.replace("T", " ")
     if len(text) == 10:
         text = f"{text} {fill_time}"
     elif len(text) == 16:

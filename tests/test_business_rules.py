@@ -216,6 +216,64 @@ async def test_manual_after_screenshot_warns_without_blocking():
         assert exp["status"] == "active" and exp["possible_duplicates"][0]["merchant"] == "便利店"
 
 
+async def test_reused_request_id_never_loses_a_bill():
+    """助理换个对话可能又从 1 开始编号。撞上以前的要报错，不能回“成功”却没记上。"""
+    async with env() as e:
+        one = {"request_id": "chat-1", "amount_yuan": 12, "category_name": "日常吃喝", "note": "早餐", "user_name": "Alice"}
+
+        async def send(*items: dict[str, Any], expect: int = 201) -> Any:
+            return await e.req("POST", "/expenses", expect, headers=e.assistant, json={"items": list(items)})
+
+        twin = {**one, "request_id": "chat-2"}
+        first = (await send(one, twin))["expenses"]
+        again = (await send(one, twin))["expenses"]
+        assert [x["id"] for x in again] == [x["id"] for x in first] and await e.total() == 24, "原样重发不会记成两笔"
+        assert not again[0]["possible_duplicates"] and not again[1]["possible_duplicates"], "重发时的回答和第一次一样"
+        for other in ({"amount_yuan": 35}, {"note": "打车"}, {"category_name": "车与交通"}, {"user_name": "小波"}, {"occurred_at": at(3, "08:00")}):
+            r = await send({"amount_yuan": 7, "category_name": "孩子"}, {**one, **other}, expect=409)
+            assert "chat-1" in r["error"] and "早餐" in r["error"], other
+        assert await e.total() == 24, "有一笔不对，整批都不记"
+        await e.req("DELETE", f"/expenses/{first[0]['id']}", 200)
+        assert "删掉" in (await send(one, expect=409))["error"], "已经删掉的不能当作记好了"
+        # 昨天用过的编号，今天一模一样的早餐是另一笔
+        with e.db.session() as conn:
+            conn.execute("UPDATE expenses SET created_at = ?, occurred_at = ? WHERE external_id = 'chat-2'", (at(1, "08:00"), at(1, "08:00")))
+        await send(twin, expect=409)
+        # 一句话快记也一样
+        with patch("app.ai._call_gemini", return_value={"items": []}):
+            await e.req("POST", "/inbox", 200, json={"text": "停车 10", "request_id": "t1", "sync": True})
+            await e.req("POST", "/inbox", 409, json={"text": "打车 9", "request_id": "t1", "sync": True})
+
+
+async def test_wrong_search_terms_are_errors_not_zero():
+    """名字或日期写错时，回 0 笔会让助理告诉家里人“这个月没花钱”。"""
+    async with env() as e:
+        await e.manual(30, at(0, "12:00"), user_name="Alice")
+        today, find = at(0, "12:00")[:10], lambda expect=200, **q: e.req("GET", "/expenses", expect, headers=e.assistant, params=q)
+        for wrong in ({"user_name": "Carol"}, {"category_name": "吃饭"}, {"from": "昨天"}, {"to": "2026-11-1"}, {"status": "removed"}):
+            assert (await find(400, **wrong))["error"], wrong
+        assert "Alice" in (await find(400, user_name="Carol"))["error"], "说清楚能选谁"
+        for q in ({"user_name": "alice"}, {"category_name": "吃喝"}, {"from": today, "to": today}, {"from": f"{today}T00:00", "to": f"{today} 12:00:00"}):
+            assert (await find(**q))["active_sum_yuan"] == 30, q
+        assert (await find(user_name="小波"))["total_count"] == 0 and (await find(category_id="0"))["total_count"] == 0
+        # 停用的分类和成员，旧账照样查得到
+        with e.db.session() as conn:
+            conn.execute("UPDATE categories SET is_active = 0 WHERE name = '日常吃喝'")
+            conn.execute("UPDATE users SET disabled_at = ? WHERE name = 'Alice'", (now_cst_str(),))
+        assert (await find(user_name="Alice", category_name="日常吃喝"))["active_sum_yuan"] == 30
+
+
+async def test_times_with_a_timezone_become_beijing_time():
+    async with env() as e:
+        for sent, stored in (
+            ("2026-11-02T18:30:00Z", "2026-11-03 02:30:00"), ("2026-11-02T18:30:00.123+00:00", "2026-11-03 02:30:00"),
+            ("2026-11-03T08:00:00+08:00", "2026-11-03 08:00:00"), ("2026-11-03T08:00", "2026-11-03 08:00:00"),
+        ):
+            assert (await e.manual(1, sent))["occurred_at"] == stored, sent
+        for wrong in ("2026-11-03T08:00:00+99:00", "0001-01-01T00:00:00Z", "9999-12-31T23:59:59-01:00"):
+            await e.req("POST", "/expenses", 400, json={"amount_yuan": 1, "category_name": "孩子", "occurred_at": wrong})
+
+
 # === 删除 / 恢复 / 裁决 ===
 
 

@@ -70,6 +70,31 @@ def test_old_env_names_still_work():
         assert s.usable_assistant_token == "" and "示例值" in s.config_warnings()[0], "公开过的示例密钥等于没填"
 
 
+def test_retired_default_backup_model_is_reported():
+    """旧版 .env 没写备用模型名时用的 qwen-vl-plus 已经下线，不说出来的话，要等主模型也断了才会发现。"""
+    models, problems = load(GEMINI_API_KEY="g", FALLBACK_API_KEY="f")
+    assert [m.role for m in models] == ["主模型"] and len(problems) == 1 and "FALLBACK_MODEL" in problems[0]
+
+
+async def test_images_are_recognized_by_content_not_by_label():
+    """助理转发的截图常标成 application/octet-stream，原样交给模型会被拒收。"""
+    png, answer = b"\x89PNG\r\n\x1a\n", json.dumps({"items": [bill(at(0, "10:00"), 12, "店")]}, ensure_ascii=False)
+    async with fake_provider(lambda _: (200, chat_reply(answer))) as (url, seen), env() as e:
+        e.cfg.ai_models = [AIModel("主模型", "openai", "m", f"{url}/v1", "k")]
+        for i, name in enumerate(("a.png", "blob", "c.jpg")):
+            files = [("files", (name, png + bytes([i]), "application/octet-stream"))]
+            assert (await e.req("POST", "/inbox", files=files, data={"sync": "1"}))["status"] == "done"
+        assert all(s["body"]["messages"][0]["content"][0]["image_url"]["url"].startswith("data:image/png;") for s in seen)
+        saved = {p for p in e.cfg.uploads_dir.rglob("*") if p.is_file()}
+        assert len(saved) == 3 and {p.suffix for p in saved} == {".png"}
+        mixed = [("files", ("d.png", png + b"d", "image/png")), ("files", ("bill.pdf", b"%PDF-1.4", "application/pdf"))]
+        assert "bill.pdf" in (await e.req("POST", "/inbox", 400, files=mixed))["error"]
+        assert {p for p in e.cfg.uploads_dir.rglob("*") if p.is_file()} == saved and len(seen) == 3
+    for head, kind in ((b"\xff\xd8\xff\xe0", "image/jpeg"), (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"), (b"\0\0\0\x18ftypheic", "image/heic")):
+        assert ai.image_type(head, "") == kind
+    assert ai.image_type(b"GIF89a", "image/gif") == "image/gif" and ai.image_type(b"hello", "text/plain") == ""
+
+
 def test_wrong_config_is_reported_not_guessed():
     for variables, word in (
         ({"AI_API_KEY": "k"}, "AI_BASE_URL"),

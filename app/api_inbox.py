@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import mimetypes
 import sqlite3
 import uuid
 from dataclasses import replace
@@ -18,7 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.activity import log
-from app.ai import ParsedBillItem, build_extraction_prompt, default_category_name, normalize_parsed_items
+from app.ai import ParsedBillItem, build_extraction_prompt, default_category_name, image_type, normalize_parsed_items
 from app.api_common import (
     as_int,
     assistant_names,
@@ -58,6 +57,7 @@ from app.pipeline import (
 
 MAX_UPLOAD_FILES = 60
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+EXTENSIONS = {"image/png": ".png", "image/webp": ".webp", "image/heic": ".heic"}
 PAGE_SIZE = 30
 
 
@@ -121,13 +121,20 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
         # 存第一张之前就全部看一遍，不然前面几张存进了磁盘，却没有哪条记录认得它们
         if any((up.size or 0) > MAX_UPLOAD_BYTES for up in upload_items):
             raise HTTPException(status_code=413, detail="单张图片不能超过 15MB")
+        types: list[str] = []
+        for up in upload_items:
+            head = await up.read(16)
+            await up.seek(0)
+            types.append(image_type(head, up.content_type or ""))
+            if head and not types[-1]:
+                raise HTTPException(status_code=400, detail=f"「{(up.filename or '')[:100]}」不是图片，这里只收账单截图")
         month_folder = datetime.now(CST).strftime("%Y-%m")
         target_dir = settings.uploads_dir / month_folder
         target_dir.mkdir(parents=True, exist_ok=True)
 
         existing_hashes = _processed_image_hashes(db, target_user_id)
 
-        for up in upload_items:
+        for up, mime in zip(upload_items, types):
             data = await up.read()
             if not data:
                 continue
@@ -138,11 +145,7 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
                 continue
             existing_hashes.add(sha)
 
-            mime = up.content_type or mimetypes.guess_type(orig_name)[0] or "image/jpeg"
-            ext = Path(orig_name).suffix.lower() or ".jpg"
-            if ext not in {".jpg", ".jpeg", ".png", ".webp", ".heic"}:
-                ext = ".jpg"
-            fname = f"{datetime.now(CST).strftime('%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{ext}"
+            fname = f"{datetime.now(CST).strftime('%d_%H%M%S')}_{uuid.uuid4().hex[:8]}{EXTENSIONS.get(mime, '.jpg')}"
             rel_path = f"{month_folder}/{fname}"
             (settings.uploads_dir / rel_path).write_bytes(data)
             saved_files.append(
@@ -161,8 +164,10 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
         with db.session() as conn:
             if request_id:
                 prior = conn.execute(
-                    "SELECT id, status FROM inbox_jobs WHERE request_id = ?", (request_id,)
+                    "SELECT id, status, raw_text_input FROM inbox_jobs WHERE request_id = ?", (request_id,)
                 ).fetchone()
+                if prior and prior["raw_text_input"] != raw_text:
+                    raise HTTPException(status_code=409, detail=f"没有收下：编号 {request_id} 已经用过，换个编号重发")
                 if prior:
                     return JSONResponse(
                         {"job_id": prior["id"], "status": prior["status"], "message": "这句话已经收到过了"}
