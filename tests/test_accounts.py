@@ -593,7 +593,7 @@ async def test_phones_always_check_for_a_new_version_of_the_page():
         assert {"/app.js", "/admin.js", "/admin.css"} <= linked
         for path in (*pages, *linked, "/core.js", "/parts.js", "/account.js"):
             r = await e.client.get(path)
-            assert r.status_code == 200 and r.headers["cache-control"] == "no-cache", path
+            assert r.status_code == 200 and r.headers["cache-control"] == "private, no-cache", path
             again = await e.client.get(path, headers={"If-None-Match": r.headers["etag"]})
             assert again.status_code == 304 or path == "/admin", "没变就不重复下载"
 

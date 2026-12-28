@@ -519,8 +519,8 @@ async def test_bills_and_screenshots_are_never_kept_by_a_cdn():
             r = await e.client.get(f"/api/v1{path}", headers=who)
             assert r.status_code == status, (path, r.status_code)
             assert "private" in r.headers["cache-control"], path
-        for path in ("/", "/admin", "/app.js"):  # 网页文件不含账目，仍是每次确认有没有新版
-            assert (await e.client.get(path)).headers["cache-control"] == "no-cache", path
+        for path in ("/", "/admin", "/app.js"):  # 网页文件不含账目，标 private 是免得 CDN 把“每次确认”改成缓存几小时
+            assert (await e.client.get(path)).headers["cache-control"] == "private, no-cache", path
 
 
 # === 概览 ===

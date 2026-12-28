@@ -1275,9 +1275,13 @@ async def disconnect_handler(request: Request, exc: ClientDisconnect) -> Respons
     return Response(status_code=400)
 
 
+# 每次都来确认有没有新版。只写 no-cache 不够：Cloudflare 会把网页脚本的缓存时间改成自己默认的 4 小时，标了 private 它才不插手
+ALWAYS_CHECK = "private, no-cache"
+
+
 async def admin_page(request: Request) -> FileResponse:
     """管理后台的空壳，数据都由接口给；不是管理员的人打开了也看不到东西。"""
-    return FileResponse(WEB_DIR / "admin.html", headers={"Cache-Control": "no-cache"})
+    return FileResponse(WEB_DIR / "admin.html", headers={"Cache-Control": ALWAYS_CHECK})
 
 
 class WebFiles(StaticFiles):
@@ -1285,7 +1289,7 @@ class WebFiles(StaticFiles):
 
     def file_response(self, *args: Any, **kwargs: Any) -> Response:
         resp = super().file_response(*args, **kwargs)
-        resp.headers["Cache-Control"] = "no-cache"
+        resp.headers["Cache-Control"] = ALWAYS_CHECK
         return resp
 
 
@@ -1330,7 +1334,7 @@ class SafetyHeaders:
                 headers = MutableHeaders(scope=message)
                 headers.update(self.HEADERS)
                 if scope["path"].startswith("/api/"):
-                    headers.setdefault("Cache-Control", "private, no-cache")
+                    headers.setdefault("Cache-Control", ALWAYS_CHECK)
             await send(message)
 
         await self.app(scope, receive, send_with_headers if scope["type"] == "http" else send)
