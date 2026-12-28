@@ -21,6 +21,7 @@ RUN pip install --no-cache-dir \
 COPY app ./app
 COPY web ./web
 COPY scripts ./scripts
+COPY LICENSE ./
 
 RUN mkdir -p /srv/jizhang/data
 

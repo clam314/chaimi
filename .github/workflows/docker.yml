@@ -11,6 +11,7 @@ on:
       - scripts/**
       - tests/**
       - pyproject.toml
+      - LICENSE
       - Dockerfile
       - .dockerignore
       - .github/workflows/docker.yml
@@ -54,7 +55,7 @@ jobs:
           docker create --name check chaimi:check
           docker cp check:/srv/jizhang "$RUNNER_TEMP/image"
           mkdir -p "$RUNNER_TEMP/repo/data"
-          git archive HEAD app web scripts pyproject.toml | tar -x -C "$RUNNER_TEMP/repo"
+          git archive HEAD app web scripts pyproject.toml LICENSE | tar -x -C "$RUNNER_TEMP/repo"
           diff -r "$RUNNER_TEMP/repo" "$RUNNER_TEMP/image"
 
       # 各套测试互不相干，同时跑；用的就是镜像里的 Python 和依赖

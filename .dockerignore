@@ -4,6 +4,7 @@
 !web
 !scripts
 !pyproject.toml
+!LICENSE
 
 # 万一有私人文件误放进上面几个目录，也挡住
 **/.env*

@@ -260,3 +260,17 @@ for f in web/*.js; do node --check "$f" || exit 1; done
 .venv/bin/python tests/test_import.py
 .venv/bin/python tests/test_flow.py
 ```
+
+---
+
+## 📄 开源协议
+
+Copyright (C) 2026 clam314
+
+本项目按 [GNU AGPL-3.0](./LICENSE) 开源：
+
+- 自己家里用、照着改，都没有限制，也不用公开什么。
+- 把它（包括改过的版本）分发给别人，要同样按 AGPL-3.0 提供完整源码，并保留版权声明。
+- 改过之后架成网站给别人用，也要让这些用户能拿到你改过的源码。
+
+软件按现状提供，不作任何担保。以上只是概括，以协议原文为准。

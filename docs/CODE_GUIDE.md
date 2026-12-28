@@ -9,6 +9,7 @@
 ```text
 jizhang/
 ├── pyproject.toml              # Python 依赖声明 (Starlette, Uvicorn, HTTPX, Pydantic, python-multipart, python-dotenv, cryptography)
+├── LICENSE                     # AGPL-3.0 开源协议
 ├── .env.example                # 环境变量配置模板（不含任何真实密钥与个人信息）
 ├── Dockerfile                  # 单容器镜像构建文件 (Python 3.13 slim，前后端一体托管)
 ├── .dockerignore               # 白名单：只有运行要用的文件能进镜像，新增要打包的目录时在这里放行
