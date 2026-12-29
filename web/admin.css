@@ -1,7 +1,12 @@
 /* 管理后台版式：与主应用一脉相承的黑曜石 + 暖灰石材质设计体系 */
 
 .admin-page {
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(70% 380px at 22% -5%, rgba(253, 222, 192, 0.52) 0%, transparent 70%),
+    radial-gradient(55% 420px at 88% 16%, rgba(253, 232, 208, 0.38) 0%, transparent 72%),
+    linear-gradient(180deg, #F8F8F5 0%, #F1F0EB 100%);
+  background-attachment: fixed;
   --ink-3: #71717A;
   --frame: 1560px; /* 顶栏和每一栏都是这么宽，标题和第一张卡片也在同一个位置：点左栏时只有内容在换，框不动 */
 }
@@ -13,10 +18,11 @@ html { overflow-y: scroll; } /* 栏目有长有短，滚动条一直占着位置
   position: sticky;
   top: 0;
   z-index: 40;
-  background: rgba(246, 246, 244, 0.86);
-  backdrop-filter: blur(18px) saturate(180%);
-  -webkit-backdrop-filter: blur(18px) saturate(180%);
-  border-bottom: 1px solid var(--line);
+  background: rgba(250, 249, 246, 0.76);
+  backdrop-filter: blur(26px) saturate(190%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.92);
+  box-shadow: 0 4px 20px -6px rgba(24, 24, 27, 0.045), 0 1px 0 var(--line);
 }
 
 .admin-top {
@@ -42,13 +48,14 @@ html { overflow-y: scroll; } /* 栏目有长有短，滚动条一直占着位置
   box-shadow: 0 2px 6px rgba(24, 24, 27, 0.12);
 }
 .admin-brand-tag {
-  font-size: 11.5px;
-  font-weight: 650;
-  color: var(--ink-2);
-  background: var(--surface-3);
-  padding: 2.5px 8px;
-  border-radius: 7px;
-  letter-spacing: 0.01em;
+  font-size: 11px;
+  font-weight: 700;
+  color: #B45318;
+  background: var(--persimmon-soft);
+  border: 1px solid rgba(224, 122, 56, 0.18);
+  padding: 2.5px 9px;
+  border-radius: 999px;
+  letter-spacing: 0.02em;
 }
 
 .admin-top-side {
@@ -64,10 +71,13 @@ html { overflow-y: scroll; } /* 栏目有长有短，滚动条一直占着位置
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ink-2);
-  background: var(--surface);
-  padding: 5px 10px;
-  border-radius: 99px;
-  box-shadow: 0 0 0 1px var(--line);
+  background: rgba(255, 255, 255, 0.75);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--glass-border);
+  padding: 5px 11px;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px -2px rgba(24, 24, 27, 0.045), 0 0 0 0.5px var(--line), inset 0 1px 0 #FFFFFF;
 }
 .admin-me:empty { display: none; }
 .admin-me::before {
@@ -75,28 +85,31 @@ html { overflow-y: scroll; } /* 栏目有长有短，滚动条一直占着位置
   width: 6.5px;
   height: 6.5px;
   border-radius: 50%;
-  background: #10B981;
+  background: var(--persimmon);
 }
 .admin-back-link {
-  padding: 6.5px 12px;
+  padding: 6px 13px;
   font-size: 12.5px;
-  border-radius: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.78);
+  border-color: var(--glass-border);
+  box-shadow: 0 2px 8px -2px rgba(24, 24, 27, 0.05), 0 0 0 0.5px var(--line-strong), inset 0 1px 0 #FFFFFF;
 }
 .admin-signout-btn {
-  padding: 6.5px 10px;
+  padding: 6px 11px;
   font-size: 12.5px;
-  border-radius: 10px;
+  border-radius: 999px;
 }
 .admin-signout-btn:hover {
-  background: var(--surface-2);
+  background: rgba(24, 24, 27, 0.055);
   color: var(--ink);
 }
 
-/* ================= 主体双栏网格 ================= */
+/* ================= 主体双栏网格（左侧悬浮胶囊玻璃导航坞） ================= */
 .admin-shell {
   display: grid;
-  grid-template-columns: 188px minmax(0, 1fr);
-  column-gap: 32px;
+  grid-template-columns: 196px minmax(0, 1fr);
+  column-gap: 30px;
   max-width: var(--frame);
   margin: 0 auto;
   padding: 24px 28px 72px;
@@ -108,36 +121,49 @@ html { overflow-y: scroll; } /* 栏目有长有短，滚动条一直占着位置
   align-self: start;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+  padding: 7px;
+  border-radius: 22px;
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(26px) saturate(190%);
+  -webkit-backdrop-filter: blur(26px) saturate(190%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass);
 }
 .admin-nav a {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 9.5px 13px;
-  border-radius: 12px;
+  padding: 9px 12px;
+  border-radius: 14px;
   color: var(--ink-2);
   font-size: 13.5px;
   font-weight: 600;
   text-decoration: none;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
 }
 .admin-nav a svg {
   width: 17px;
   height: 17px;
   flex-shrink: 0;
-  opacity: 0.78;
+  opacity: 0.75;
+  transition: color 0.16s ease, opacity 0.16s ease;
 }
 .admin-nav a:hover {
-  background: var(--surface-2);
+  background: rgba(24, 24, 27, 0.045);
   color: var(--ink);
 }
 .admin-nav a[aria-current] {
-  background: var(--obsidian);
-  color: #FFFFFF;
-  box-shadow: 0 6px 16px -4px rgba(24, 24, 27, 0.25);
+  background: rgba(255, 255, 255, 0.96);
+  color: var(--obsidian);
+  font-weight: 700;
+  box-shadow:
+    0 4px 12px -3px rgba(24, 24, 27, 0.08),
+    0 0 0 0.5px rgba(24, 24, 27, 0.06),
+    inset 0 1px 0 #FFFFFF;
 }
 .admin-nav a[aria-current] svg {
+  color: var(--persimmon);
   opacity: 1;
 }
 
@@ -168,9 +194,11 @@ html { overflow-y: scroll; } /* 栏目有长有短，滚动条一直占着位置
 }
 .admin-page .page-header .btn-primary {
   flex-shrink: 0;
-  padding: 9.5px 16px;
+  padding: 9.5px 17px;
   font-size: 13.5px;
-  border-radius: 12px;
+  border-radius: 999px;
+  background: linear-gradient(160deg, #E57E3B 0%, #D3621F 100%);
+  box-shadow: 0 8px 18px -5px rgba(217, 107, 39, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 /* ================= 通用交互与排版 ================= */
@@ -205,7 +233,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
 .admin-page .section-card {
   padding: 18px 20px;
   margin-bottom: 16px;
-  border-radius: 20px;
+  border-radius: 22px;
 }
 /* 够宽时两张卡片并排，不够就上下排 */
 .card-grid {
@@ -279,14 +307,17 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   align-items: flex-start;
   gap: 5px;
   padding: 17px 18px;
-  border-radius: 18px;
-  background: var(--surface);
-  box-shadow: var(--shadow-card), 0 0 0 1px var(--line);
+  border-radius: 20px;
+  background: var(--surface-glass);
+  backdrop-filter: blur(24px) saturate(185%);
+  -webkit-backdrop-filter: blur(24px) saturate(185%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass);
   transition: transform 0.16s ease, box-shadow 0.16s ease;
 }
 .tile:has(.tile-link):hover {
   transform: translateY(-1.5px);
-  box-shadow: 0 10px 24px -6px rgba(24, 24, 27, 0.08), 0 0 0 1px var(--line-strong);
+  box-shadow: 0 12px 28px -8px rgba(24, 24, 27, 0.09), 0 0 0 0.5px var(--line-strong), inset 0 1px 0 #FFFFFF;
 }
 .tile-head {
   width: 100%;
@@ -321,7 +352,8 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
 .tile .btn-mini { position: relative; z-index: 2; margin-top: 8px; }
 .tile.is-warn {
   background: linear-gradient(180deg, #FFFDF8 0%, var(--warn-bg) 100%);
-  box-shadow: 0 0 0 1px var(--warn-line);
+  border-color: var(--warn-line);
+  box-shadow: 0 4px 16px -6px rgba(217, 119, 6, 0.14);
 }
 .tile.is-warn :is(.tile-label, .tile-value, .hint-text) { color: var(--warn-ink); }
 .tile.is-warn .btn-mini { background: var(--surface); }
@@ -345,8 +377,9 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   box-shadow: 0 4px 10px rgba(24, 24, 27, 0.12);
 }
 .member-devices-box {
-  background: var(--bg);
-  border-radius: 14px;
+  background: rgba(243, 242, 238, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.82);
+  border-radius: 15px;
   padding: 2px 14px;
 }
 .member-devices-box .rule-row { padding: 9px 0; }
@@ -457,9 +490,9 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
 
 /* ================= 导入账单 ================= */
 .import-dropzone {
-  border: 1.5px dashed var(--line-strong);
-  border-radius: 16px;
-  background: #FAFAFA;
+  border: 1.5px dashed rgba(224, 122, 56, 0.32);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.55);
   padding: 26px 20px;
   text-align: center;
   transition: border-color 0.16s ease, background-color 0.16s ease;
@@ -553,28 +586,55 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
 .astats-select {
   width: auto;
   min-width: 112px;
-  background-color: var(--surface);
-  box-shadow: var(--shadow-card), 0 0 0 1px var(--line);
-  padding: 6.5px 28px 6.5px 12px;
+  background-color: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass);
+  padding: 6.5px 28px 6.5px 13px;
   font-size: 13px;
-  border-radius: 11px;
+  border-radius: 999px;
 }
 .astats-select.is-active-filter {
-  box-shadow: 0 0 0 1.5px var(--obsidian);
+  background-color: var(--persimmon-soft);
+  border-color: rgba(224, 122, 56, 0.36);
+  box-shadow: 0 0 0 1px rgba(224, 122, 56, 0.24);
+  color: #9A3412;
   font-weight: 700;
 }
 .astats-export-btn {
-  padding: 7px 13px;
+  padding: 7px 14px;
   font-size: 13px;
-  border-radius: 11px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.78);
+  border-color: var(--glass-border);
+  box-shadow: var(--shadow-glass);
 }
 
 .astats-kpis {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
+  gap: 14px;
   margin-bottom: 16px;
   font-variant-numeric: tabular-nums;
+}
+.astats-kpis .tile {
+  padding: 16px 16px;
+}
+/* 首张核心指标卡与手机统计页黑金柿红总览卡一脉相承 */
+.astats-kpis .tile:first-child {
+  background:
+    radial-gradient(130% 150px at 96% -12%, rgba(224, 122, 56, 0.40), transparent 64%),
+    linear-gradient(145deg, #1C1917 0%, #292524 60%, #332B26 100%);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #FAF9F5;
+  box-shadow: 0 14px 30px -10px rgba(28, 25, 23, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+.astats-kpis .tile:first-child .tile-label {
+  color: rgba(250, 249, 245, 0.74);
+}
+.astats-kpis .tile:first-child .hint-text {
+  color: rgba(250, 249, 245, 0.62);
 }
 .astats-unit {
   font-size: 13px;
@@ -674,8 +734,9 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   gap: 6px 10px;
   padding: 7.5px 11px;
   margin-bottom: 8px;
-  border-radius: 12px;
-  background: var(--surface-2);
+  border-radius: 13px;
+  background: rgba(240, 239, 234, 0.76);
+  border: 1px solid rgba(255, 255, 255, 0.78);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
 }
@@ -812,7 +873,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   position: sticky;
   left: 0;
   z-index: 2;
-  background: var(--surface);
+  background: #FAF9F6;
   text-align: left;
   min-width: 176px;
   padding-left: 4px;
@@ -820,7 +881,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
   border-right: 1px solid rgba(24, 24, 27, 0.06);
 }
 .astats-matrix tr.is-plotted-row .sticky-col {
-  background: #FAF9F6;
+  background: #FFF7F0;
 }
 .astats-matrix .num-col {
   text-align: right;
@@ -1104,9 +1165,10 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
 }
 .arules-cat-card {
   padding: 13px 15px;
-  border-radius: 16px;
-  background: var(--bg);
-  border: 1px solid var(--line);
+  border-radius: 17px;
+  background: rgba(245, 244, 240, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1271,20 +1333,31 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
-    gap: 6px;
-    margin: 0 -16px 18px;
-    padding: 2px 16px 6px;
+    gap: 5px;
+    margin: 0 0 16px;
+    padding: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.74);
+    backdrop-filter: blur(24px) saturate(190%);
+    -webkit-backdrop-filter: blur(24px) saturate(190%);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--shadow-glass);
   }
   .admin-nav::-webkit-scrollbar { display: none; }
   .admin-nav a {
     flex-shrink: 0;
-    padding: 7.5px 12px;
-    background: var(--surface);
-    box-shadow: 0 0 0 1px var(--line);
-    font-size: 13px;
-    gap: 6px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    background: transparent;
+    box-shadow: none;
+    font-size: 12.5px;
+    gap: 5.5px;
   }
-  .admin-nav a svg { width: 15px; height: 15px; }
+  .admin-nav a[aria-current] {
+    background: rgba(255, 255, 255, 0.96);
+    box-shadow: 0 2px 8px -2px rgba(24, 24, 27, 0.1), inset 0 1px 0 #FFFFFF;
+  }
+  .admin-nav a svg { width: 14.5px; height: 14.5px; }
 
   .tiles {
     grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -62,6 +62,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
 
   const setRecordingUi = (on) => {
     $("inbox-drop-bar")?.classList.toggle("is-recording", on);
+    $("keypad")?.classList.toggle("hidden", on);
     $("voice-rec-bar")?.classList.toggle("hidden", !on);
   };
 
@@ -161,7 +162,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
       startedAt = Date.now();
       finishAction = "cancel";
       const isConfirm = state.actor?.voice_mode === "confirm" && state.ai?.recognizer === "model";
-      const baseHint = isConfirm ? "正在听，说完先核对" : "正在听，说完点发送";
+      const baseHint = isConfirm ? "正在听，说完先核对" : "正在听，说完点右侧入账";
       $("voice-rec-timer").textContent = "0:00";
       $("voice-rec-hint").textContent = baseHint;
       setRecordingUi(true);

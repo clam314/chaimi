@@ -101,7 +101,9 @@ async function refreshMeta() {
 
 /** AI 是可选的：没有任何一方能识别时收起相关入口，只留手动记账，免得点了才发现用不了。 */
 function applyAiMode() {
-  $("inbox-drop-bar").classList.toggle("hidden", state.ai.recognizer === "none");
+  const noAi = state.ai.recognizer === "none";
+  $("inbox-drop-bar").classList.toggle("hidden", noAi);
+  if (noAi) toggleQuickTextDrawer(false);
 }
 
 function updateBadgeCount(cnt) {
@@ -336,6 +338,7 @@ document.querySelectorAll(".tab-btn").forEach((btn) => {
 });
 
 async function switchTab(tabId) {
+  setPulsePopover(false);
   if (tabId !== "tab-list" && isPicking()) cancelPicking();
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabId));
   document.querySelectorAll(".tab-page").forEach((p) => p.classList.toggle("active", p.id === tabId));
@@ -354,19 +357,37 @@ async function switchTab(tabId) {
 
 /* ================= Tab 1: 记账首屏 ================= */
 
+function setPulsePopover(open) {
+  const box = $("record-pulse-box");
+  const backdrop = $("pulse-backdrop");
+  const btn = $("pulse-trigger-btn");
+  if (!box || !backdrop || !btn) return;
+  box.classList.toggle("hidden", !open);
+  backdrop.classList.toggle("hidden", !open);
+  btn.classList.toggle("is-open", open);
+  btn.setAttribute("aria-expanded", String(open));
+}
+
+$("pulse-trigger-btn")?.addEventListener("click", () => {
+  const open = $("record-pulse-box")?.classList.contains("hidden");
+  setPulsePopover(Boolean(open));
+});
+$("pulse-backdrop")?.addEventListener("click", () => setPulsePopover(false));
+
 async function loadRecordPulse({ highlightId = 0 } = {}) {
   const box = $("record-pulse-box");
-  if (!box) return;
+  const summaryEl = $("record-pulse-summary");
+  if (!box || !summaryEl) return;
   try {
     const today = todayStr();
     const curYm = today.slice(0, 7);
     const [todayData, monthData] = await Promise.all([
-      api(`/api/v1/expenses?from=${today}&to=${today}&limit=2`),
-      api(`/api/v1/expenses?month=${curYm}&limit=2`),
+      api(`/api/v1/expenses?from=${today}&to=${today}&limit=3`),
+      api(`/api/v1/expenses?month=${curYm}&limit=3`),
     ]);
     let recent = monthData.expenses || [];
-    if (recent.length < 2) {
-      const latestAll = await api("/api/v1/expenses?limit=2");
+    if (recent.length < 3) {
+      const latestAll = await api("/api/v1/expenses?limit=3");
       recent = latestAll.expenses || recent;
     }
 
@@ -376,11 +397,24 @@ async function loadRecordPulse({ highlightId = 0 } = {}) {
         maximumFractionDigits: 2,
       })}`;
 
+    summaryEl.innerHTML = `
+      <span>今日 <strong>${fmtCompact(todayData.active_sum_yuan)}</strong></span>
+      <span class="pulse-sep">·</span>
+      <span>本月 <strong>${fmtCompact(monthData.active_sum_yuan)}</strong></span>
+    `;
+
+    if (highlightId) {
+      const pillBtn = $("pulse-trigger-btn");
+      pillBtn?.classList.remove("is-fresh-pulse");
+      void pillBtn?.offsetWidth;
+      pillBtn?.classList.add("is-fresh-pulse");
+    }
+
     const multiUser = state.users.filter((u) => u.is_active).length > 1;
     const rowsHtml = recent.length
       ? `<div class="pulse-list">
           ${recent
-            .slice(0, 2)
+            .slice(0, 3)
             .map((it) => {
               const vis = getCategoryVisual(it.category_name, it.category_icon);
               const label = it.note || it.merchant || it.category_name;
@@ -388,7 +422,7 @@ async function loadRecordPulse({ highlightId = 0 } = {}) {
               if (multiUser && it.user_name) metaParts.push(it.user_name);
               return `
                 <button type="button" class="pulse-item ${it.id === highlightId ? "is-fresh" : ""}" data-pulse-id="${it.id}">
-                  <span class="pulse-icon">${vis.html}</span>
+                  <span class="pulse-icon" style="background:${vis.bg};color:${vis.color}">${vis.html}</span>
                   <span class="pulse-main">
                     <span class="pulse-title">${escapeHtml(label)}</span>
                     <span class="pulse-meta">${escapeHtml(metaParts.join(" · "))}</span>
@@ -398,28 +432,32 @@ async function loadRecordPulse({ highlightId = 0 } = {}) {
             })
             .join("")}
         </div>`
-      : `<div class="pulse-empty">选好下方分类，输入金额即可记下第一笔</div>`;
+      : `<div class="pulse-empty">选好分类输入金额即可记下第一笔</div>`;
 
     box.innerHTML = `
       <div class="pulse-head">
-        <span class="pulse-summary">
-          <span>今日 <strong>${fmtCompact(todayData.active_sum_yuan)}</strong></span>
-          <span class="pulse-sep">·</span>
-          <span>本月 <strong>${fmtCompact(monthData.active_sum_yuan)}</strong></span>
-        </span>
-        <button type="button" id="pulse-go-list-btn" class="pulse-more-btn">
-          <span>近期流水</span>
-          ${UI_ICONS.chevronRight}
-        </button>
+        <span class="pulse-pop-title">最近刚记（轻点可修改）</span>
+        <div class="pulse-head-actions">
+          <button type="button" id="pulse-go-list-btn" class="pulse-more-btn">
+            <span>全部流水</span>
+            ${UI_ICONS.chevronRight}
+          </button>
+          <button type="button" id="pulse-close-btn" class="pulse-close-btn">收起 ×</button>
+        </div>
       </div>
       ${rowsHtml}
     `;
 
-    $("pulse-go-list-btn").onclick = guarded(() => switchTab("tab-list"));
+    $("pulse-go-list-btn").onclick = guarded(() => {
+      setPulsePopover(false);
+      return switchTab("tab-list");
+    });
+    $("pulse-close-btn").onclick = () => setPulsePopover(false);
     const byId = new Map(recent.map((x) => [x.id, x]));
     box.querySelectorAll("[data-pulse-id]").forEach((btn) => {
       btn.onclick = () => {
         const exp = byId.get(Number(btn.dataset.pulseId));
+        setPulsePopover(false);
         if (exp) openBill(exp);
       };
     });
@@ -440,7 +478,7 @@ function renderRecordCategories() {
     state.selectedCatId = sel.id;
     const selVis = getCategoryVisual(sel.name, sel.icon);
     $("selected-cat-badge").innerHTML = `
-      <span class="mini-cat-dot">${selVis.html}</span>
+      <span class="mini-cat-icon">${selVis.html}</span>
       <span>${escapeHtml(sel.name)}</span>
     `;
   }
@@ -538,13 +576,30 @@ $("amount-clear-btn")?.addEventListener("click", () => {
   updateCalcDisplay();
 });
 
-/** 一句话那一栏有字才露出“发送” */
+/** 拇指区「一句话」快记输入抽屉开关 */
 const showSend = () => $("quick-text-form").classList.toggle("has-text", Boolean($("quick-text-input").value.trim()));
 $("quick-text-input").addEventListener("input", showSend);
+
+function toggleQuickTextDrawer(open) {
+  $("ai-thumb-track")?.classList.toggle("hidden", open);
+  $("quick-text-form")?.classList.toggle("hidden", !open);
+  if (open) {
+    showSend();
+    setTimeout(() => $("quick-text-input")?.focus(), 20);
+  }
+}
+
+$("ai-text-open-btn")?.addEventListener("click", () => toggleQuickTextDrawer(true));
+$("ai-text-close-btn")?.addEventListener("click", () => {
+  $("quick-text-input").value = "";
+  showSend();
+  toggleQuickTextDrawer(false);
+});
 
 function setQuickText(text) {
   $("quick-text-input").value = text;
   showSend();
+  if (text) toggleQuickTextDrawer(true);
 }
 
 async function handleKeypadKey(key) {
@@ -604,6 +659,17 @@ document.addEventListener("keydown", (e) => {
   if (!$("modal-backdrop").classList.contains("hidden")) return;
   if (!document.querySelector("#tab-record.active")) return;
   if ($("inbox-drop-bar")?.classList.contains("is-recording")) return;
+  if (e.target === $("quick-text-input") && e.key === "Escape") {
+    e.preventDefault();
+    toggleQuickTextDrawer(false);
+    $("quick-text-input").blur();
+    return;
+  }
+  if (!$("record-pulse-box")?.classList.contains("hidden") && e.key === "Escape") {
+    e.preventDefault();
+    setPulsePopover(false);
+    return;
+  }
   if (e.target === $("manual-note-input") && e.key === "Enter") {
     e.preventDefault();
     if (evalExpression(state.calcExpr) > 0) submitManualExpense();
@@ -735,8 +801,12 @@ let lastFailedText = null; // { text, requestId }
 $("quick-text-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const txt = $("quick-text-input").value.trim();
-  if (!txt) return;
+  if (!txt) {
+    $("quick-text-input").focus();
+    return;
+  }
   setQuickText("");
+  toggleQuickTextDrawer(false);
   const requestId = lastFailedText?.text === txt ? lastFailedText.requestId : newRequestId("txt");
   try {
     const res = await api("/api/v1/inbox", { method: "POST", json: { text: txt, request_id: requestId } });
