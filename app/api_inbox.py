@@ -57,6 +57,7 @@ from app.ledger import (
     paid_cents,
     payment_of,
     refund_candidates,
+    settle_refund,
     split_bill,
 )
 from app.pipeline import (
@@ -252,7 +253,8 @@ async def api_inbox_submit(request: Request) -> JSONResponse:
                 if (
                     prior["user_id"] != target_user_id
                     or prior["input_type"] != expected_type
-                    or prior["raw_text_input"] != raw_text
+                    # 语音识别完，raw_text_input 就换成了听写内容，不能再拿来比；是同一段录音就是同一次提交
+                    or (not is_voice and prior["raw_text_input"] != raw_text)
                     or not same_files
                 ):
                     raise HTTPException(status_code=409, detail=f"没有收下：编号 {request_id} 已经用过，换个编号重发")
@@ -533,6 +535,8 @@ async def api_inbox_pending(request: Request) -> JSONResponse:
     for r in rows:
         job = _serialize_job(r)
         if job["input_type"] == "voice":
+            if any(f.get("again") for f in json.loads(r["files_json"] or "[]")):
+                job["raw_text_input"] = ""  # 重新识别时，这里是上次的听写，给了会把上次听错的带进来
             job["instructions"] = build_voice_extraction_prompt(
                 reference_time=job["created_at"],
                 categories=categories,
@@ -682,6 +686,8 @@ async def api_inbox_recheck(request: Request) -> JSONResponse:
             what = "原录音" if job["input_type"] == "voice" else "原图"
             raise HTTPException(status_code=409, detail=f"{what}已经不在了，没法重新识别")
         files[index].update(done=False, again=True)
+        if job["provider_used"] == "voice_confirmed":
+            files[index]["confirmed"] = True  # 识别完 provider_used 会变成模型名，得另外记住，见 pipeline
         conn.execute(
             "UPDATE inbox_jobs SET status = 'pending', files_json = ?, retry_count = 0, error_msg = '', updated_at = ? WHERE id = ?",
             (json.dumps(files, ensure_ascii=False), now_cst_str(), job_id),
@@ -748,9 +754,15 @@ async def api_inbox_row_resolve(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "expense": expense, "batch": batch})
 
 
+# 语音里听到的、不算支出的几种，记进识别记录时写成什么。退款要去找当初那笔账，另外处理
+_NOT_SPENT = {"income": "income", "repayment": "repayment", "transfer": "family"}
+
+
 async def api_inbox_voice_preview(request: Request) -> JSONResponse:
     """
     语音记账「先确认再入账」第一步：当场识别出原话与账单明细返回前端核对，不写库、不存文件。
+
+    退款、收入、家里互转这些不算支出的放在 skipped 里，弹窗要照样列出来，不能听到了却不吭声。
     """
     require_actor(request)
     db: Database = request.app.state.db
@@ -782,40 +794,71 @@ async def api_inbox_voice_preview(request: Request) -> JSONResponse:
         raise HTTPException(status_code=502, detail=f"语音识别暂时没连上：{exc}")
 
     preview_items: list[dict[str, Any]] = []
-    skipped = 0
+    skipped: list[dict[str, Any]] = []
     with db.session() as conn:
         for item in parsed:
-            if item.tx_type in ("income", "repayment", "refund"):
-                skipped += 1
-                continue
-            if item.tx_type == "transfer" and is_family_transfer(item.merchant, aliases):
-                skipped += 1
-                continue
             cid, cname, note = preview_classify(conn, item)
-            preview_items.append(
-                {
-                    "amount_yuan": yuan(item.net_cents),
-                    "category_id": cid,
-                    "category_name": cname,
-                    "note": note,
-                    "merchant": item.merchant,
-                    "occurred_at": item.occurred_at,
-                    "has_clock": item.has_clock,
-                }
-            )
+            heard = {
+                "amount_yuan": yuan(item.net_cents),
+                "category_id": cid,
+                "category_name": cname,
+                "note": note,
+                "merchant": item.merchant,
+                "occurred_at": item.occurred_at,
+                "has_clock": item.has_clock,
+            }
+            if item.tx_type in ("income", "repayment", "refund") or (
+                item.tx_type == "transfer" and is_family_transfer(item.merchant, aliases)
+            ):
+                reason = "退款，确认后去找当初那笔扣掉" if item.tx_type == "refund" else OUTCOMES[_NOT_SPENT[item.tx_type]]
+                skipped.append(
+                    {**heard, "amount_yuan": yuan(item.amount_cents), "tx_type": item.tx_type, "reason": reason}
+                )
+            else:
+                preview_items.append(heard)
     return JSONResponse(
         {
             "transcript": transcript,
             "provider": provider,
             "items": preview_items,
-            "skipped_non_expense": skipped,
+            "skipped": skipped,
         }
+    )
+
+
+def _form_rows(form: Any, name: str) -> list[dict[str, Any]]:
+    try:
+        rows = json.loads(str(form.get(name) or "[]"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{name} 不是合法的 JSON")
+    if not isinstance(rows, list) or not all(isinstance(x, dict) for x in rows):
+        raise HTTPException(status_code=400, detail=f"{name} 必须是对象数组")
+    if len(rows) > 50:
+        raise HTTPException(status_code=400, detail="单条语音最多入账 50 笔")
+    return rows
+
+
+def _skipped_item(entry: dict[str, Any], now: str, transcript: str) -> ParsedBillItem:
+    if entry.get("tx_type") not in ("refund", *_NOT_SPENT):
+        raise HTTPException(status_code=400, detail="skipped 里只能放退款、收入、还款和家里互转")
+    return ParsedBillItem(
+        occurred_at=normalize_occurred_at(entry.get("occurred_at") or now, now[11:]),
+        amount_cents=amount_from_body(entry),
+        tx_type=entry["tx_type"],
+        merchant=str(entry.get("merchant") or "").strip()[:100],
+        note=str(entry.get("note") or "").strip()[:150],
+        raw_excerpt=transcript[:240],
+        category_name=str(entry.get("category_name") or "").strip()[:50],
+        confidence="high",
+        has_clock=bool(entry.get("has_clock")),
     )
 
 
 async def api_inbox_voice_confirm(request: Request) -> JSONResponse:
     """
     语音记账「先确认再入账」第二步：按成员核对后的账单写入账本，同时将原始录音存入 uploads 并关联到识别记录。
+
+    skipped 是预览里不算支出、本人也没改主意的那几行：退款和直接入账时一样去找当初那笔扣掉，其余只留在识别记录里。
     """
     actor = require_actor(request)
     db: Database = request.app.state.db
@@ -823,17 +866,15 @@ async def api_inbox_voice_confirm(request: Request) -> JSONResponse:
     form, data, mime, orig_name = await _read_voice_upload(request)
     transcript = str(form.get("transcript") or "").strip()[:500]
     request_id = str(form.get("request_id") or "").strip()[:100] or None
-    try:
-        raw_items = json.loads(str(form.get("items") or "[]"))
-    except ValueError:
-        raise HTTPException(status_code=400, detail="items 不是合法的 JSON")
-    if not isinstance(raw_items, list) or not raw_items or not all(isinstance(x, dict) for x in raw_items):
+    raw_items, raw_skipped = _form_rows(form, "items"), _form_rows(form, "skipped")
+    if not raw_items and not any(x.get("tx_type") == "refund" for x in raw_skipped):
         raise HTTPException(status_code=400, detail="请至少保留一笔有效支出再入账")
-    if len(raw_items) > 50:
-        raise HTTPException(status_code=400, detail="单条语音最多入账 50 笔")
 
     now = now_cst_str()
     sha = hashlib.sha256(data).hexdigest()
+    # 确认的是哪些内容。账单记下后可能又改过、被退款扣过，重发时只能拿当初提交的样子来比
+    asked = hashlib.sha256(json.dumps([raw_items, raw_skipped], sort_keys=True).encode()).hexdigest()
+    skipped = [_skipped_item(x, now, transcript) for x in raw_skipped]
     with db.session() as conn:
         prepared: list[dict[str, Any]] = []
         cat_names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM categories").fetchall()}
@@ -870,25 +911,24 @@ async def api_inbox_voice_confirm(request: Request) -> JSONResponse:
                         (prior["id"],),
                     ).fetchall()
                 ]
-                same_bills = [
-                    (e["amount_cents"], e["category_id"], e["note"], e["merchant"], e["occurred_at"][:10])
-                    for e in exps
-                ] == [
-                    (p["amount_cents"], p["category_id"], p["note"], p["merchant"], p["occurred_at"][:10])
-                    for p in prepared
-                ]
                 if (
                     prior["user_id"] != actor.user_id
                     or prior["input_type"] != "voice"
                     or prior_sha != sha
-                    or not same_bills
+                    or prior_files[0].get("asked") != asked
                 ):
                     raise HTTPException(status_code=409, detail=f"没有记：编号 {request_id} 已经用过，请换个编号重试")
-                prev_batch = json.loads(prior["result_json"] or "{}").get("batch")
-                return JSONResponse({"job_id": prior["id"], "expenses": exps, "batch": prev_batch})
+                result = json.loads(prior["result_json"] or "{}")
+                return JSONResponse(
+                    {
+                        "job_id": prior["id"], "expenses": exps, "batch": result.get("batch"),
+                        "refunds_matched": result.get("refunds_matched", 0),
+                        "refunds_unmatched": result.get("refunds_unmatched", 0),
+                    }
+                )
 
     saved = _save_upload_bytes(settings, data, orig_name, mime, sha)
-    saved.update(done=True, item_count=len(prepared))
+    saved.update(done=True, item_count=len(prepared) + len(skipped), asked=asked)
     created: list[dict[str, Any]] = []
     try:
         with db.session(actor) as conn:
@@ -901,6 +941,18 @@ async def api_inbox_voice_confirm(request: Request) -> JSONResponse:
                 (actor.user_id, json.dumps([saved], ensure_ascii=False), transcript, len(prepared), request_id, now, now),
             )
             job_id = cur.lastrowid
+            last_row_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM inbox_rows").fetchone()[0]
+
+            def keep(item: ParsedBillItem, outcome: str, expense_id: int | None) -> None:
+                bkey = make_bill_key(actor.user_id, item.occurred_at, item.has_clock, item.amount_cents, item.merchant)
+                conn.execute(
+                    """
+                    INSERT INTO inbox_rows (inbox_job_id, file_index, bill_key, item_json, outcome, expense_id, created_at)
+                    VALUES (?, 0, ?, ?, ?, ?, ?)
+                    """,
+                    (job_id, bkey, json.dumps(item.__dict__, ensure_ascii=False), outcome, expense_id, now),
+                )
+
             eids: list[int] = []
             for it in prepared:
                 rule = match_merchant_rule(conn, it["merchant"], it["note"], it["amount_cents"] + it["refunded_cents"])
@@ -941,16 +993,17 @@ async def api_inbox_voice_confirm(request: Request) -> JSONResponse:
                     has_clock=it["has_clock"],
                     refunded_cents=it["refunded_cents"],
                 )
-                bkey = make_bill_key(
-                    actor.user_id, row_obj.occurred_at, row_obj.has_clock, row_obj.amount_cents, row_obj.merchant
-                )
-                conn.execute(
-                    """
-                    INSERT INTO inbox_rows (inbox_job_id, file_index, bill_key, item_json, outcome, expense_id, created_at)
-                    VALUES (?, 0, ?, ?, 'recorded', ?, ?)
-                    """,
-                    (job_id, bkey, json.dumps(row_obj.__dict__, ensure_ascii=False), eid, now),
-                )
+                keep(row_obj, "recorded", eid)
+            # 和直接入账一样，支出都记好了再处理退款：退的可能就是同一段话里说的那笔
+            seen_refunds: set[int] = set()
+            refunds = {"refunds_matched": 0, "refunds_unmatched": 0}
+            for item in skipped:
+                outcome, bill_id = _NOT_SPENT.get(item.tx_type, ""), None
+                if item.tx_type == "refund":
+                    outcome, bill_id = settle_refund(conn, actor.user_id, item, last_row_id, seen_refunds)
+                keep(item, outcome, bill_id)
+                refunds["refunds_matched"] += outcome == "refund_matched"
+                refunds["refunds_unmatched"] += outcome == "refund_unmatched"
             for eid, it in zip(eids, prepared):
                 dups = find_same_day_same_amount(
                     conn, actor.user_id, it["amount_cents"] + it["refunded_cents"], it["occurred_at"], eids
@@ -963,7 +1016,7 @@ async def api_inbox_voice_confirm(request: Request) -> JSONResponse:
     except Exception:
         (settings.uploads_dir / saved["rel_path"]).unlink(missing_ok=True)
         raise
-    return JSONResponse({"job_id": job_id, "expenses": created, "batch": batch}, status_code=201)
+    return JSONResponse({"job_id": job_id, "expenses": created, "batch": batch, **refunds}, status_code=201)
 
 
 ROUTES = [

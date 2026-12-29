@@ -39,7 +39,7 @@ function formatSec(sec) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 
-export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () => {} } = {}) {
+export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () => {}, onOpenRecord = () => {} } = {}) {
   const startBtn = $("voice-start-btn");
   const cancelBtn = $("voice-cancel-btn");
   const sendBtn = $("voice-send-btn");
@@ -345,7 +345,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
       const today = todayStr();
       const transcript = preview.transcript || "";
 
-      const rows = (preview.items || []).map((it) => {
+      const toRow = (it) => {
         const initDate = (it.occurred_at || today).slice(0, 10);
         const rawNote = (it.note || "").trim();
         const rawMerchant = (it.merchant || "").trim();
@@ -364,8 +364,12 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
           origDate: initDate,
           time: it.has_clock ? (it.occurred_at || "").slice(11, 19) : "",
         };
-      });
-      if (!rows.length) {
+      };
+      const rows = (preview.items || []).map(toRow);
+      // 听到了但不算支出的：退款确认后去扣，转账、收入不记。都要列出来，不能悄悄略过
+      const skipped = [...(preview.skipped || [])];
+      const hasRefund = () => skipped.some((it) => it.tx_type === "refund");
+      if (!rows.length && !skipped.length) {
         rows.push({
           amount: "",
           category_id: defCat?.id || 0,
@@ -406,7 +410,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
                 <div class="voice-confirm-top">
                   <input type="number" inputmode="decimal" step="0.01" data-field="amount" value="${escapeHtml(r.amount)}" placeholder="金额 (元)" aria-label="金额" />
                   <select data-field="category" aria-label="分类">${catOpts}</select>
-                  <button type="button" class="voice-remove-btn" data-remove-idx="${idx}" title="移除这一笔" ${rows.length <= 1 ? "disabled" : ""}>×</button>
+                  <button type="button" class="voice-remove-btn" data-remove-idx="${idx}" title="移除这一笔" ${rows.length <= 1 && !hasRefund() ? "disabled" : ""}>×</button>
                 </div>
                 <div class="voice-confirm-bottom">
                   <input type="text" data-field="note" value="${escapeHtml(r.note)}" placeholder="物品或用途备注" aria-label="备注" />
@@ -418,9 +422,40 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
 
         container.querySelectorAll("[data-remove-idx]").forEach((btn) => {
           btn.onclick = () => {
-            if (rows.length <= 1) return;
+            if (rows.length <= 1 && !hasRefund()) return;
             syncRowsFromDom();
             rows.splice(Number(btn.dataset.removeIdx), 1);
+            drawRows();
+          };
+        });
+        $("voice-confirm-submit-btn").disabled = !rows.length && !hasRefund();
+      };
+
+      const drawSkipped = () => {
+        const container = $("voice-confirm-skipped");
+        container.innerHTML = skipped
+          .map((it, idx) => {
+            const isRefund = it.tx_type === "refund";
+            const isPlus = isRefund || it.tx_type === "income";
+            return `
+              <div class="record-row">
+                <button type="button" class="record-main" disabled>
+                  <strong>${escapeHtml(it.note || it.merchant || "没说是什么")}</strong>
+                  <span class="hint-text">${escapeHtml(it.reason)}</span>
+                </button>
+                <div class="record-side">
+                  <span class="record-amt ${isPlus ? "is-plus" : ""}">${isPlus ? "+" : ""}${yuan(it.amount_yuan)}</span>
+                  <button type="button" class="btn-mini" data-skipped-idx="${idx}">${isRefund ? "不用扣" : "还是记上"}</button>
+                </div>
+              </div>`;
+          })
+          .join("");
+        container.querySelectorAll("[data-skipped-idx]").forEach((btn) => {
+          btn.onclick = () => {
+            syncRowsFromDom();
+            const [it] = skipped.splice(Number(btn.dataset.skippedIdx), 1);
+            if (it.tx_type !== "refund") rows.push(toRow(it));
+            drawSkipped();
             drawRows();
           };
         });
@@ -429,7 +464,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
       const heardLine = transcript
         ? `听写：「${escapeHtml(transcript)}」`
         : "没听出清晰原话，可直接在下方填写金额入账";
-      const emptyHint = !preview.items?.length
+      const emptyHint = rows.length && !preview.items?.length
         ? `<p class="sheet-text">语音里没听出具体金额，你可以直接补上金额入账，或点取消重说。</p>`
         : "";
 
@@ -443,6 +478,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
         ${emptyHint}
         <div id="voice-confirm-rows" class="voice-confirm-list"></div>
         <button type="button" id="voice-add-row-btn" class="btn-ghost full-width">+ 再加一笔</button>
+        <div id="voice-confirm-skipped"></div>
         <div class="btn-row mt-12">
           <button type="button" id="voice-confirm-submit-btn" class="btn-primary" style="flex:1;">确认入账</button>
           <button type="button" id="voice-confirm-cancel-btn" class="btn-outline">取消</button>
@@ -451,6 +487,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
         { name: "voice-confirm", sticky: true }
       );
       attachAudioSrc();
+      drawSkipped();
       drawRows();
 
       $("voice-add-row-btn").onclick = () => {
@@ -508,7 +545,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
           });
         }
 
-        const fingerprint = JSON.stringify([transcript, items]);
+        const fingerprint = JSON.stringify([transcript, items, skipped]);
         const reqId =
           lastFailedConfirm?.fingerprint === fingerprint ? lastFailedConfirm.requestId : voiceRequestId("vcfm");
 
@@ -520,22 +557,29 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
           fd.append("audio", blob, fileName);
           fd.append("transcript", transcript);
           fd.append("items", JSON.stringify(items));
+          fd.append("skipped", JSON.stringify(skipped));
           fd.append("request_id", reqId);
           const res = await api("/api/v1/inbox/voice-confirm", { method: "POST", body: fd });
           lastFailedConfirm = null;
           cleanupAndClose();
           const exps = res.expenses || [];
           const sumYuan = exps.reduce((s, x) => s + Number(x.amount_yuan || 0), 0);
-          let msg =
-            exps.length === 1
-              ? `语音已记 · ${exps[0].note || exps[0].category_name} ${yuan(exps[0].amount_yuan)}`
-              : `语音已记 ${exps.length} 笔 · 共 ${yuan(sumYuan)}`;
+          let msg = [
+            exps.length === 1 && `语音已记 · ${exps[0].note || exps[0].category_name} ${yuan(exps[0].amount_yuan)}`,
+            exps.length > 1 && `语音已记 ${exps.length} 笔 · 共 ${yuan(sumYuan)}`,
+            res.refunds_matched && `${res.refunds_matched} 笔有退款`,
+            res.refunds_unmatched && `${res.refunds_unmatched} 笔退款没找到原来那笔`,
+          ]
+            .filter(Boolean)
+            .join("，");
           const dup = exps.find((x) => x.possible_duplicates?.length)?.possible_duplicates?.[0];
           if (dup) {
             const what = dup.note || dup.merchant || dup.category_name;
-            msg += `\n当天已有一笔同额「${what}」，重复可撤销`;
+            msg += `\n当天已有一笔同额「${what}」，${res.refunds_unmatched ? "看看是不是记重了" : "重复可撤销"}`;
           }
-          offerUndo(msg, res.batch);
+          // 退款没对上的，要去识别记录里指明是哪一笔
+          if (res.refunds_unmatched) showToast(msg, "查看", () => onOpenRecord(res.job_id), 8000);
+          else offerUndo(msg || "退款之前已经处理过了，没有重复扣", res.batch);
           onConfirmed(res);
           ledgerChanged();
         } catch (err) {

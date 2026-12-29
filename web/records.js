@@ -311,6 +311,7 @@ function recheckResult(res, rows) {
     res.inserted_count && `补记了 ${res.inserted_count} 笔`,
     count("differs") && `${count("differs")} 行和记下的不一样，看看要不要改`,
     count("missing") && `${count("missing")} 笔这次没认出来，仍然留着`,
+    count("unconfirmed") && `${count("unconfirmed")} 笔当初确认时没有，没有自动记`,
     mixed && `${mixed} 单里有好几类商品，可以拆开`,
   ];
   return found.filter(Boolean).join("，") || "重新识别完了，记下的账没有变化";

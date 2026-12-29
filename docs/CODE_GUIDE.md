@@ -155,7 +155,7 @@ jizhang/
 | `id` | `INTEGER PK` | 自增任务 ID |
 | `user_id` | `INTEGER FK` | 上传该素材的成员 ID |
 | `input_type` | `TEXT` | `images`（含 1~N 张图片）、`voice`（单条语音录音）或 `text`（纯自然语言短句） |
-| `files_json` | `TEXT (JSON)` | 数组：`[{rel_path, orig_name, sha256, mime_type, done, item_count, again}]`，其中 `rel_path` 相对于 `DATA_DIR/uploads/`；`done` 表示该图已识别入账，重试时跳过；`again` 表示正等着重新识别 |
+| `files_json` | `TEXT (JSON)` | 数组：`[{rel_path, orig_name, sha256, mime_type, done, item_count, again, confirmed, asked}]`，其中 `rel_path` 相对于 `DATA_DIR/uploads/`；`done` 表示该图已识别入账，重试时跳过；`again` 表示正等着重新识别；`confirmed` 表示这段录音是本人核对过才入账的，重新识别时不自动记账；`asked` 是确认时提交内容的哈希，用来认出重发 |
 | `raw_text_input` | `TEXT` | 用户输入的文本或传图附带的补充说明 |
 | `status` | `TEXT` | `pending` → `processing` → `done` / `waiting_retry` / `failed` / `discarded`（用户放弃） |
 | `provider_used` | `TEXT` | 实际完成识别的模型名，外部助理代识别时为 `assistant`（旧数据里可能是 `gemini` / `fallback`） |
@@ -281,6 +281,7 @@ jizhang/
 ### 4.4 识别记录与重新识别 (`app/pipeline.py` + `app/api_inbox.py`)
 - **一行还能怎么处理**由 `_row_action()` 推导，只有 `record`（还是记上）、`correct`（按重新识别的结果改）、`refund`（指明退的是哪笔）、`restore`（恢复被删的那笔）几种。网页照它显示按钮，`resolve` 接口也用它来拒绝过时的请求，不要在前端另写一套判断。
 - **重新识别 `_compare_with_last_time()`**：和上次一样的行不动；金额或日期变了的记成 `differs`，等人决定；上次记了、这次没认出来的记成 `missing`；没记成账的行推倒重来。这次一行都没认出来时什么都不改。
+- **本人确认过才入账的录音**，重新识别多听出来的记成 `unconfirmed`，退款记成 `refund_unmatched`，都不自动动账：那可能正是确认时去掉的。
 - **改动可撤销**：行的变化作为 `also` 传给 `log()`，撤销账单时这一行跟着变回去。
 
 ### 4.5 漏记提示 (`app/hints.py`)
@@ -395,8 +396,8 @@ jizhang/
 | 方法 | 路径 | 谁能用 | 功能说明 |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/inbox` | 助理 | 上传图片 (`multipart/form-data` 字段 `files`)、单条语音 (`audio`) 或文本 JSON (`{"text": "..."}`)；传 `sync=1`/`true` 可同步等待解析结果；可带 `request_id` 防重提；按文件头内容认图片和音频格式；`recognizer` 为 `none` 时返回 409 |
-| `POST` | `/inbox/voice-preview` | 成员 | 语音「先确认再入账」第一步：上传 `audio` 当场识别返回 `{transcript, items}` 供预览编辑，不落库、不留文件 |
-| `POST` | `/inbox/voice-confirm` | 成员 | 语音「先确认再入账」第二步：上传 `audio`、`transcript` 与核对后的 `items` 正式入账并留存原始录音，返回 `{job_id, expenses, batch}` |
+| `POST` | `/inbox/voice-preview` | 成员 | 语音「先确认再入账」第一步：上传 `audio` 当场识别返回 `{transcript, items, skipped}` 供预览编辑，不落库、不留文件。`skipped` 是听到了但不算支出的（退款、收入、还款、家里互转），`reason` 写着原因 |
+| `POST` | `/inbox/voice-confirm` | 成员 | 语音「先确认再入账」第二步：上传 `audio`、`transcript` 与核对后的 `items` 正式入账并留存原始录音；`skipped` 里留下的退款和直接入账时一样去找当初那笔扣掉，其余只进识别记录。返回 `{job_id, expenses, batch, refunds_matched, refunds_unmatched}` |
 | `GET` | `/inbox` | 助理 | 识别记录：交过的每一批，新的在前；`?before=<上一页最后一条的 id>` 往下翻 |
 | `GET` | `/inbox/{job_id}` | 助理 | 这一批认出的每一行：识别出的样子、处理结果 `outcome` / `outcome_text`、对应的账单 `expense`、一单里有哪几类商品 `goods`、拆开后记成了哪几笔 `split_into`、还能怎么处理 `action`；没配上的退款另带候选账单 `candidates` |
 | `POST` | `/inbox/rows/{row_id}/resolve` | 成员 | 处理一行：`{"action": "record"}` 还是记上，`"correct"` 按重新识别的结果改，`"refund"` 加 `expense_id` 指明退的是哪笔，`"split"` 把合在一起记的一单按商品拆开。返回 `{expense, batch}`；这一行已经处理过的返回 409 |

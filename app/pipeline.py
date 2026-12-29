@@ -55,6 +55,7 @@ OUTCOMES = {
     "refund_seen": "和另一行说的是同一笔退款",
     "refund_unmatched": "退款，没找到是哪一笔",
     "refunded": "买了又全退了",
+    "unconfirmed": "确认入账时没有这一笔，没有自动记",
 }
 # 已经动过账的行，重新识别时不能推倒重来
 _SETTLED = ("recorded", "differs", "missing", "refund_matched")
@@ -120,6 +121,8 @@ def ingest_parsed_items(
     # Step 0: 重新识别的图，先和上次的结果对照，只处理剩下的行
     items, batch_rows = _compare_with_last_time(conn, job, file_index, items)
     claimed = {eid for eid, _ in batch_rows}
+    # 本人核对过才入账的录音：重新识别多听出来的，可能正是当时去掉的，不能自己动账，留在识别记录里由人决定
+    confirmed = file_index is not None and files[file_index].get("confirmed")
     # 只与本批之前已有的记录比对，本批内部的重复单独处理
     baseline_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM expenses").fetchone()[0]
     last_row_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM inbox_rows").fetchone()[0]
@@ -139,6 +142,9 @@ def ingest_parsed_items(
             continue
         if item.voided and not from_image:
             item = replace(item, refunded_cents=0)  # 一句话里没有“原消费行”，说的就是退款这件事
+        if confirmed:
+            keep(item, "refund_unmatched" if item.tx_type == "refund" else "unconfirmed")
+            continue
         # Step 2: 连续滚动截图的重叠行去重（仅限截图来源）
         seen_id = None
         if from_image and (item.tx_type != "refund" or item.voided):
@@ -415,7 +421,11 @@ def _compare_with_last_time(
 
     before = {rid: row_item(r) for rid, r in last.items()}
     likeness = sorted(
-        ((_likeness(item, old), -i, -rid) for i, item in enumerate(items) for rid, old in before.items()), reverse=True
+        (
+            (_likeness(item, old, spoken=job["input_type"] == "voice"), -i, -rid)
+            for i, item in enumerate(items) for rid, old in before.items()
+        ),
+        reverse=True,
     )
     found: dict[int, int] = {}
     for score, i, rid in likeness:
@@ -470,8 +480,8 @@ def _item_kind(item: ParsedBillItem) -> str:
     return "expense" if item.voided or item.tx_type == "transfer" else item.tx_type
 
 
-def _likeness(a: ParsedBillItem, b: ParsedBillItem) -> int:
-    """两次识别里的两行有多像是同一行，0 是不像。"""
+def _likeness(a: ParsedBillItem, b: ParsedBillItem, spoken: bool = False) -> int:
+    """两次识别里的两行有多像是同一行，0 是不像。spoken：是同一段录音听了两遍，不是截图。"""
     same_time = a.occurred_at[:16] == b.occurred_at[:16]
     same_day = a.occurred_at[:10] == b.occurred_at[:10]
     same_shop = merchants_compatible(a.merchant, b.merchant)
@@ -479,10 +489,11 @@ def _likeness(a: ParsedBillItem, b: ParsedBillItem) -> int:
         return 0
     if a.amount_cents == b.amount_cents:
         return 16 + 8 * same_time + 4 * same_day + 2 * same_shop + (a.note == b.note)
-    # 金额不同的：要么具体时分和店名都对得上（截图行看错数字），要么同天同店且备注写的是同一样东西（如语音无时分重听改了金额）
+    # 金额不同的，要时间和店名都对得上，才算是同一行看错了金额
     if same_time and same_shop and a.has_clock and b.has_clock and a.merchant != "" and b.merchant != "":
         return 2
-    if same_day and same_shop and a.note != "" and b.note != "" and merchants_compatible(a.note, b.note):
+    # 说话很少带时分和店名，说的是同一样东西就算。截图不能这样认：同一家店一天买两次“早餐”是两笔
+    if spoken and same_day and same_shop and a.note != "" and b.note != "" and merchants_compatible(a.note, b.note):
         return 1
     return 0
 

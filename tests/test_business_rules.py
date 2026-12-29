@@ -822,7 +822,8 @@ async def test_voice_direct_and_confirm_modes_dedup_undo_and_screenshot_collisio
         files_before = set(e.cfg.uploads_dir.rglob("*.*"))
         with patch("app.api_inbox.parse_voice_with_ai", return_value=("特来电充电40，转给老婆200", preview_parsed, "gemini-4-hydrogen")):
             pv = await e.req("POST", "/inbox/voice-preview", 200, files=[("audio", ("b.m4a", m4a_2, "audio/mp4"))])
-        assert pv["transcript"] == "特来电充电40，转给老婆200" and pv["skipped_non_expense"] == 1
+        assert pv["transcript"] == "特来电充电40，转给老婆200"
+        assert [(s["tx_type"], s["amount_yuan"], s["reason"]) for s in pv["skipped"]] == [("transfer", 200, "家里人之间转账，不算支出")]
         assert len(pv["items"]) == 1 and pv["items"][0]["category_name"] == "车与交通" and pv["items"][0]["note"] == "汽车充电"
         assert await e.total() == 0 and set(e.cfg.uploads_dir.rglob("*.*")) == files_before, "预览阶段不写账本也不存文件"
 
@@ -947,6 +948,130 @@ async def test_voice_direct_and_confirm_modes_dedup_undo_and_screenshot_collisio
         )
         assert fb["expense"]["category_name"] == "车与交通"
         await e.req("POST", "/expenses", 400, json={"amount_yuan": 12, "category_name": "   "})
+
+
+def spoken(yuan: float, note: str = "", merchant: str = "", tx_type: str = "expense", days_ago: int = 0) -> ParsedBillItem:
+    return ParsedBillItem(
+        occurred_at=at(days_ago, "12:00"), amount_cents=round(yuan * 100), tx_type=tx_type, merchant=merchant,
+        note=note, raw_excerpt=note, category_name="日常吃喝", confidence="high", has_clock=False,
+    )
+
+
+def recording(name: str) -> list[tuple[str, tuple[str, bytes, str]]]:
+    return [("audio", ("v.m4a", b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00" + name.encode(), "audio/mp4"))]
+
+
+def heard(*items: ParsedBillItem, where: str = "pipeline") -> Any:
+    return patch(f"app.{where}.parse_voice_with_ai", return_value=("听到的话", list(items), "fake"))
+
+
+async def test_resending_a_recording_already_recognized():
+    """录音已经收到也记上了，只是手机没收到回应：再点重试不能说没收下，否则人会重录一遍，记成两笔。"""
+    async with env() as e:
+        with heard(spoken(38.5, "买菜")):
+            sent = {"request_id": "voc-1"}
+            first = await e.req("POST", "/inbox", 200, files=recording("a"), data={**sent, "sync": "1"})
+            again = await e.req("POST", "/inbox", 200, files=recording("a"), data=sent)
+        assert again["job_id"] == first["job_id"] and again["status"] == "done" and await e.total() == 38.5
+        await e.req("POST", "/inbox", 409, files=recording("b"), data=sent)
+        await e.req("POST", "/inbox", 409, json={"text": "听到的话", "request_id": "voc-1"})
+
+
+async def test_rechecking_a_screenshot_never_swallows_another_purchase():
+    """同一家店一天买两次，备注一样、金额和时间不同，是两笔，不是同一行看错了金额。"""
+    async with env() as e:
+        job = await e.images([bill(at(0, "08:00"), 8, "全家便利店", note="早餐")])
+
+        async def recheck(*rows: dict[str, Any]) -> list[tuple[float, str]]:
+            with patch("app.ai._call_gemini", return_value={"items": list(rows)}):
+                await e.req("POST", f"/inbox/{job['job_id']}/recheck", 200, json={"file_index": 0})
+            got = (await e.req("GET", f"/inbox/{job['job_id']}"))["job"]["rows"]
+            return sorted((r["amount_yuan"], r["outcome"]) for r in got)
+
+        assert await recheck(bill(at(0, "11:30"), 12, "全家便利店", note="早餐")) == [(8, "missing"), (12, "recorded")]
+        assert await e.total() == 20
+        # 时间和店名都对得上的，仍然当成看错了金额，由人决定
+        assert await recheck(
+            bill(at(0, "08:00"), 9, "全家便利店", note="早餐"), bill(at(0, "11:30"), 12, "全家便利店", note="早餐")
+        ) == [(9, "differs"), (12, "recorded")]
+        assert await e.total() == 20
+
+
+async def test_the_assistant_is_not_told_what_was_misheard():
+    """交给助理重新听的录音，不能带着上次的听写；第一次听时附带的说明要照给。"""
+    async with env() as e:
+        e.cfg.ai_models = []
+        job = await e.req("POST", "/inbox", 202, files=recording("a"), data={"text": "这是出差花的"})
+
+        async def waiting() -> dict[str, Any]:
+            return (await e.req("GET", "/inbox/pending", 200, headers=e.assistant))["pending_jobs"][0]
+
+        assert "这是出差花的" in (await waiting())["instructions"]
+        await e.req(
+            "POST", f"/inbox/{job['job_id']}/complete", 200, headers=e.assistant,
+            json={"transcript": "买葱十六", "items": [bill(at(0, "12:00"), 16, note="买葱")]},
+        )
+        await e.req("POST", f"/inbox/{job['job_id']}/recheck", 200, json={"file_index": 0})
+        assert "买葱十六" not in json.dumps(await waiting(), ensure_ascii=False)
+
+
+async def test_confirmed_recording_is_not_rebooked_by_a_recheck():
+    """确认时去掉的那笔，重新识别又听出来了也不能自己记回去，要人点了才记。"""
+    async with env() as e:
+        done = await e.req(
+            "POST", "/inbox/voice-confirm", 201, files=recording("a"),
+            data={"items": json.dumps([{"amount_yuan": 15, "category_name": "日常吃喝", "note": "早饭"}])},
+        )
+
+        async def recheck() -> dict[str, dict[str, Any]]:
+            with heard(spoken(15, "早饭"), spoken(46, "充电"), spoken(9, "杯子", tx_type="refund")):
+                await e.req("POST", f"/inbox/{done['job_id']}/recheck", 200, json={"file_index": 0})
+            return {r["note"]: r for r in (await e.req("GET", f"/inbox/{done['job_id']}"))["job"]["rows"]}
+
+        await recheck()
+        rows = await recheck()  # 识别过一次之后，仍然记得这是确认过的
+        assert {n: (r["outcome"], r["action"]) for n, r in rows.items()} == {
+            "早饭": ("recorded", ""), "充电": ("unconfirmed", "record"), "杯子": ("refund_unmatched", "refund"),
+        }
+        assert await e.total() == 15
+        await e.req("POST", f"/inbox/rows/{rows['充电']['id']}/resolve", 200, json={"action": "record"})
+        assert await e.total() == 61 and (await recheck())["充电"]["outcome"] == "recorded" and await e.total() == 61
+
+
+async def test_refund_heard_in_confirm_mode_is_settled():
+    """先确认再入账时说到退款，要和直接入账一样从当初那笔里扣；收入和家里互转不记，但识别记录里要有交代。"""
+    async with env() as e:
+        bought = await e.manual(300, at(2, "10:00"), merchant="优衣库", note="外套")
+        said = [
+            spoken(100, "外套", "优衣库", "refund"), spoken(500, "", "老婆", "transfer"), spoken(20, "红包", tx_type="income"),
+        ]
+        with heard(*said, where="api_inbox"):
+            pv = await e.req("POST", "/inbox/voice-preview", 200, files=recording("a"))
+        assert pv["items"] == [] and [s["tx_type"] for s in pv["skipped"]] == ["refund", "transfer", "income"]
+        assert all(s["reason"] for s in pv["skipped"]) and await e.total() == 300
+
+        async def confirm(expect: int, skipped: list[dict[str, Any]], request_id: str, items: Any = ()) -> dict[str, Any]:
+            data = {"items": json.dumps(list(items)), "skipped": json.dumps(skipped), "request_id": request_id}
+            return await e.req("POST", "/inbox/voice-confirm", expect, files=recording("a"), data=data)
+
+        await confirm(400, pv["skipped"][1:], "r-0")  # 没有支出也没有退款，没什么可记的
+        await confirm(400, [{**pv["skipped"][0], "tx_type": "expense"}], "r-0")
+        done = await confirm(201, pv["skipped"], "r-1")
+        assert (done["expenses"], done["refunds_matched"], done["refunds_unmatched"]) == ([], 1, 0)
+        assert await e.total() == 200 and (await e.queue())[0]["id"] == bought["id"]
+        rows = (await e.req("GET", f"/inbox/{done['job_id']}"))["job"]["rows"]
+        assert sorted(r["outcome"] for r in rows) == ["family", "income", "refund_matched"]
+
+        # 没收到回应又发了一遍，不能再扣一次；同一个编号换了内容要拒绝
+        assert (await confirm(200, pv["skipped"], "r-1"))["refunds_matched"] == 1 and await e.total() == 200
+        await confirm(409, pv["skipped"][:1], "r-1")
+        await e.req("POST", f"/activity/{done['batch']}/undo", 200)
+        assert await e.total() == 300
+
+        # 找不到是哪笔的，照记支出，退款留着让人指明
+        lost = {**pv["skipped"][0], "merchant": "", "note": "说不清", "amount_yuan": 7}
+        mixed = await confirm(201, [lost], "r-2", [{"amount_yuan": 5, "category_name": "日常吃喝", "note": "水"}])
+        assert mixed["refunds_unmatched"] == 1 and len(mixed["expenses"]) == 1 and await e.total() == 305
 
 
 def run_tests(namespace: dict[str, Any]) -> None:

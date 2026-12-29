@@ -727,6 +727,7 @@ $("inbox-file-input").addEventListener("change", async (e) => {
 initVoiceRecorder({
   onDirectQueued: (jobId) => watchInboxJob(jobId),
   onConfirmed: (res) => loadRecordPulse({ highlightId: res.expenses?.[0]?.id || 0 }),
+  onOpenRecord: (jobId) => showRecord(jobId),
 });
 
 /* 收件箱：一句话快记 */
@@ -774,6 +775,12 @@ function watchInboxJob(jobId) {
   state.pollTimer = setTimeout(tick, 2000);
 }
 
+/** 去流水页打开某一批的识别记录 */
+const showRecord = guarded(async (jobId) => {
+  await switchTab("tab-list");
+  await openRecord(jobId);
+});
+
 /** 后台静默去重/过滤都要有交代，尤其“一笔都没识别到”不能让人以为记上了。 */
 function announceFinishedJobs(jobs) {
   for (const job of jobs || []) {
@@ -784,10 +791,7 @@ function announceFinishedJobs(jobs) {
       showToast(`识别暂时没成功，素材已保存${job.status === "waiting_retry" ? "，稍后自动重试" : ""}`, "", null, 5000);
       continue;
     }
-    const viewJob = guarded(async () => {
-      await switchTab("tab-list");
-      await openRecord(job.id);
-    });
+    const viewJob = () => showRecord(job.id);
     const isSpoken = job.input_type === "voice";
     if (!s.inserted_count && !s.refunds_matched && !s.refunds_unmatched && isSpoken) {
       const heard = job.raw_text_input ? `（「${job.raw_text_input.slice(0, 22)}」）` : "";

@@ -301,7 +301,7 @@ def build_voice_extraction_prompt(
 6. 严禁臆造金额：
    - 若只说了买什么却没说金额、或金额完全听不清，**不要猜测编造金额**（该笔不放入 `items`，只保留在 `transcript` 中）。
    - 若金额听清了，但物品或用途发音含糊拿不准，`confidence` 设为 `"low"`，`low_confidence_reason` 填 `"语音物品描述不够清晰，请顺手核对"`。
-   - 若提到收入、还款、提现或转给家人({alias_str})，按对应 `tx_type`（`"income"` / `"repayment"` / `"transfer"`）如实标注；向陌生个人转账 >= {large_transfer_yuan} 元标为 `"transfer"`。
+   - 若提到退款、收入、还款、提现或转给家人({alias_str})，按对应 `tx_type`（`"refund"` / `"income"` / `"repayment"` / `"transfer"`）如实标注；退款的 `amount_yuan` 填退回来的钱，`refunded_yuan` 填 0；向陌生个人转账 >= {large_transfer_yuan} 元标为 `"transfer"`。
 
 请严格输出如下 JSON 对象结构（不要包含额外解释）：
 {{
