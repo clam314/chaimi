@@ -165,6 +165,7 @@ export function initVoiceRecorder({ onDirectQueued = () => {}, onConfirmed = () 
       const baseHint = isConfirm ? "正在听，说完先核对" : "正在听，说完点右侧入账";
       $("voice-rec-timer").textContent = "0:00";
       $("voice-rec-hint").textContent = baseHint;
+      sendBtn.textContent = isConfirm ? "说完了 · 去核对" : "说完了 · 入账";
       setRecordingUi(true);
       rec.start();
 

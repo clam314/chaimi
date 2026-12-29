@@ -462,7 +462,8 @@ async function loadRecordPulse({ highlightId = 0 } = {}) {
       };
     });
   } catch {
-    /* 离线或静默失败时不打断手记主流程 */
+    // 没连上时不打断手记。从没读到过的，点开也要说一声，不能是一块空白
+    if (!box.children.length) box.innerHTML = `<div class="pulse-empty">没连上，稍后再看</div>`;
   }
 }
 
@@ -585,7 +586,7 @@ function toggleQuickTextDrawer(open) {
   $("quick-text-form")?.classList.toggle("hidden", !open);
   if (open) {
     showSend();
-    setTimeout(() => $("quick-text-input")?.focus(), 20);
+    $("quick-text-input")?.focus(); // 要在这次点击里直接聚焦，晚一点 iPhone 就不弹键盘了
   }
 }
 
@@ -778,10 +779,14 @@ $("inbox-file-input").addEventListener("change", async (e) => {
     for (const raw of rawFiles) {
       for (const f of await prepareImageFile(raw)) fd.append("files", f, f.name);
     }
-    const extraNote = $("quick-text-input").value.trim();
+    // 只带上看得见的那句：收起来时里面可能还留着上次没发的字
+    const extraNote = $("quick-text-form").classList.contains("hidden") ? "" : $("quick-text-input").value.trim();
     if (extraNote) fd.append("text", extraNote);
     const res = await api("/api/v1/inbox", { method: "POST", body: fd });
-    if (extraNote) setQuickText("");
+    if (extraNote) {
+      setQuickText("");
+      toggleQuickTextDrawer(false);
+    }
     const skipped = res.job_id && res.skipped_files?.length ? `（跳过 ${res.skipped_files.length} 张传过的）` : "";
     showToast((res.message || "已放入收件箱，后台识别中") + skipped);
     watchInboxJob(res.job_id);

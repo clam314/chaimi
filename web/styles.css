@@ -334,11 +334,13 @@ button, input, select, textarea {
   animation: fadePage 0.18s ease-out;
 }
 
-/* 记账首屏严格止于悬浮胶囊底栏上方，彻底杜绝任何尺寸下键盘与底栏重叠 */
+/* 记账首屏止于悬浮底栏上方。放得下时不滚动；屏幕太矮（横屏、小手机带着浏览器上下栏）放不下时能往上滚，键盘不会被底栏盖住 */
 #tab-record {
-  overflow: hidden;
-  padding-bottom: var(--dock-clearance);
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: none;
 }
+#tab-record::-webkit-scrollbar { display: none; }
 
 @keyframes fadePage {
   from { opacity: 0.72; transform: translateY(3px); }
@@ -475,11 +477,10 @@ button, input, select, textarea {
 
 /* ================= Tab 1: 记账首屏（暖白轻玻璃 · 柿红点睛 · 拇指友好） ================= */
 .record-layout {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 auto; /* 内容比屏幕高时跟着变高，由 #tab-record 滚动，不要压扁 */
   display: flex;
   flex-direction: column;
-  padding: 8px 14px 6px;
+  padding: 8px 14px calc(var(--dock-clearance) + 6px);
   gap: 9px;
 }
 
@@ -703,7 +704,7 @@ button, input, select, textarea {
 
 /* 2. 无框呼吸感金额舞台 + 分类与日历胶囊带（屏幕多余高度全部化作自然留白） */
 .amount-hero-bar {
-  flex: 1;
+  flex: 1 0 auto; /* 日期和分类折成两行时也撑得开，不压到下面的分类面板 */
   min-height: 86px;
   display: flex;
   flex-direction: column;
@@ -1128,6 +1129,23 @@ button, input, select, textarea {
 .ai-close-chip:hover {
   color: var(--ink);
 }
+/* 写好说明再挑截图，两样一起交 */
+.ai-shot-chip {
+  flex-shrink: 0;
+  display: inline-flex;
+  padding: 5px;
+  border-radius: 8px;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.ai-shot-chip svg {
+  width: 16px;
+  height: 16px;
+}
+.ai-shot-chip:active {
+  background: rgba(24, 24, 27, 0.06);
+}
+@media (max-width: 360px) { .ai-bar-spark { display: none; } } /* 让字多露出来一点 */
 
 /* 精致窄键帽柔雾键盘 + 柴米柿红点睛主提交键 */
 .keypad {
@@ -1332,7 +1350,7 @@ button, input, select, textarea {
 /* 超紧凑矮屏兜底（如 iPhone SE 667px 或浏览器双栏挤压模式） */
 @media (max-height: 700px) {
   .record-layout {
-    padding: 5px 12px 4px;
+    padding: 5px 12px calc(var(--dock-clearance) + 4px);
     gap: 6px;
   }
   .amount-hero-bar {
@@ -1367,10 +1385,44 @@ button, input, select, textarea {
   }
 }
 
-@media (max-height: 620px) {
-  #tab-record {
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
+/* 再矮一档（iPhone SE 用 Safari 打开，上下栏占掉一截）：各处再收一点，键盘最后一排不用滚也看得到 */
+@media (max-height: 600px) {
+  .calc-expr-hint {
+    min-height: 0;
+  }
+  .calc-amount-text {
+    font-size: 32px;
+  }
+  .amount-hero-bar {
+    min-height: 0;
+  }
+  .cat-panel-card {
+    padding: 5px 6px;
+  }
+  .cat-grid {
+    row-gap: 3px;
+  }
+  .cat-cell {
+    gap: 2px;
+    padding: 1px 2px;
+  }
+  .cat-squircle {
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+  }
+  .console-dock-card {
+    padding: 6px 8px;
+    gap: 5px;
+  }
+  .keypad {
+    grid-template-rows: repeat(4, 32px);
+    gap: 4px;
+  }
+  .voice-stage {
+    min-height: 140px;
+    padding: 7px 10px;
+    gap: 6px;
   }
 }
 

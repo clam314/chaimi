@@ -65,9 +65,9 @@
           <button type="button" id="pulse-trigger-btn" class="glass-pill pulse-pill-btn" aria-expanded="false">
             <span class="pulse-brand-dot"></span>
             <span id="record-pulse-summary" class="pulse-pill-text">
-              <span>今日 <strong>¥0</strong></span>
+              <span>今日 <strong>–</strong></span>
               <span class="pulse-sep">·</span>
-              <span>本月 <strong>¥0</strong></span>
+              <span>本月 <strong>–</strong></span>
             </span>
             <svg class="pulse-pill-caret" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="m5.5 7.8 4.5 4.5 4.5-4.5" />
@@ -155,6 +155,12 @@
                 <path d="M18.5 15.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7.7-1.8Z" />
               </svg>
               <input id="quick-text-input" type="text" placeholder="AI 快记：如 插排 89，停车 10" autocomplete="off" />
+              <label class="ai-shot-chip" for="inbox-file-input" title="带上这句说明，一起传截图" aria-label="带上这句说明，一起传截图">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14.5 4h-5L7.5 6.5H4.8A2.3 2.3 0 0 0 2.5 8.8v8.9A2.3 2.3 0 0 0 4.8 20h14.4a2.3 2.3 0 0 0 2.3-2.3V8.8a2.3 2.3 0 0 0-2.3-2.3h-2.7L14.5 4Z" />
+                  <circle cx="12" cy="13" r="3.3" />
+                </svg>
+              </label>
               <button type="submit" id="quick-send-btn" class="ai-send-chip" aria-label="发送快记">发送</button>
               <button type="button" id="ai-text-close-btn" class="ai-close-chip" aria-label="收起快记">×</button>
             </form>
