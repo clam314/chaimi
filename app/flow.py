@@ -15,13 +15,14 @@ from app.db import CST
 from app.ledger import LedgerError, match_merchant_rule, payment_of
 
 # 全景图里入口的顺序，bills 里用它的下标指代
-SOURCES = ("manual", "assistant", "csv_import", "ai_image", "ai_text")
+SOURCES = ("manual", "assistant", "csv_import", "ai_image", "ai_voice", "ai_text")
 
 # 识别出来却没有另记一笔的行，按大家听得懂的原因归成几类
 SKIPPED = {
     "overlap": "overlap", "refund_seen": "overlap",
     "family": "family", "income": "income", "repayment": "repayment",
     "refund_matched": "refund", "refund_unmatched": "refund", "refunded": "refund",
+    "unconfirmed": "overlap",  # 录音本人核对着记过了，重新识别时多听出来的不再记
 }
 
 MAX_DOTS = 900  # 画面上最多这么多光点，再多就一个点代表好几笔
@@ -56,11 +57,6 @@ def snapshot(conn: sqlite3.Connection, days: int) -> dict[str, Any]:
     }
 
 
-def _flow_source(source: str) -> str:
-    """语音记账和打字一句话在全景图里走同一条「一句话」通道，不挤占窄屏顶部的 5 个入口槽位。"""
-    return "ai_text" if source == "ai_voice" else source
-
-
 def _recorded(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
     """
     记进账本的：总数、各入口、各分类、哪个入口进了哪一类各多少笔（links），以及按先后排好的每一笔 bills：
@@ -88,16 +84,16 @@ def _recorded(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
     per_dot = max(1, -(-len(bills) // MAX_DOTS))
     return {
         "total": total(bills),
-        "sources": [{"key": s, **total([b for b in bills if _flow_source(b["source"]) == s])} for s in SOURCES],
+        "sources": [{"key": s, **total([b for b in bills if b["source"] == s])} for s in SOURCES],
         "categories": categories,
         "links": [
             [SOURCES.index(s), place[c], n]
-            for (s, c), n in Counter((_flow_source(b["source"]), b["category_id"]) for b in bills).items()
+            for (s, c), n in Counter((b["source"], b["category_id"]) for b in bills).items()
         ],
         "from": first.isoformat(),
         "per_dot": per_dot,
         "bills": [
-            [SOURCES.index(_flow_source(b["source"])), place[b["category_id"]], b["amount_cents"] / 100,
+            [SOURCES.index(b["source"]), place[b["category_id"]], b["amount_cents"] / 100,
              (date.fromisoformat(b["day"]) - first).days, b["name"]]
             for b in bills[::per_dot]
         ],
@@ -109,7 +105,8 @@ def _recognized(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
     jobs = conn.execute(
         """
         SELECT COUNT(*) AS jobs,
-               COALESCE(SUM(CASE WHEN input_type = 'images' THEN json_array_length(files_json) ELSE 0 END), 0) AS images
+               COALESCE(SUM(CASE WHEN input_type = 'images' THEN json_array_length(files_json) ELSE 0 END), 0) AS images,
+               COALESCE(SUM(input_type = 'voice'), 0) AS voices
         FROM inbox_jobs WHERE status = 'done' AND created_at >= ?
         """,
         (since,),
@@ -142,7 +139,7 @@ def _queue(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def _job_source(job: sqlite3.Row) -> str:
-    return "ai_image" if job["input_type"] == "images" else "ai_text"
+    return {"images": "ai_image", "voice": "ai_voice"}.get(job["input_type"], "ai_text")
 
 
 # === 一次记账走过的路 ===
@@ -222,7 +219,7 @@ def _images(job: sqlite3.Row) -> int:
 
 
 def _said(job: sqlite3.Row) -> str:
-    """一句话记账时说的那句。跟着截图一起交的补充说明不算。"""
+    """一句话记账时写的那句，或者录音里听出来的原话（还没听完时是空的）。跟着截图一起交的补充说明不算。"""
     return "" if _images(job) else job["raw_text_input"][:60]
 
 
@@ -237,7 +234,7 @@ def _direct(conn: sqlite3.Connection, bill_ids: list[int]) -> dict[str, Any]:
 
 
 def _batch(conn: sqlite3.Connection, job_id: int, after_row: int = 0) -> dict[str, Any] | None:
-    """一次传上来的截图，或者一句话。一行都没认出来的不算。"""
+    """一次传上来的截图、一段语音，或者一句话。一行都没认出来的不算。checked 是本人核对过才入账的语音。"""
     job = conn.execute(
         "SELECT j.*, u.name AS who FROM inbox_jobs j JOIN users u ON u.id = j.user_id WHERE j.id = ?", (job_id,)
     ).fetchone()
@@ -249,7 +246,8 @@ def _batch(conn: sqlite3.Connection, job_id: int, after_row: int = 0) -> dict[st
     if not rows:
         return None
     return {"job": job_id, "kind": _job_source(job), "who": job["who"], "at": job["created_at"],
-            "images": _images(job), "said": _said(job), "count": len(rows), "rows": rows[:MAX_STORY_ROWS]}
+            "images": _images(job), "said": _said(job), "checked": job["provider_used"] == "voice_confirmed",
+            "count": len(rows), "rows": rows[:MAX_STORY_ROWS]}
 
 
 def _found_rows(conn: sqlite3.Connection, row: sqlite3.Row) -> list[dict[str, Any]]:

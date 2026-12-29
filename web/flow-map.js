@@ -4,7 +4,7 @@
 
 export const SAMPLES = 128; // 每条线存多少个点
 
-export const SOURCES = ["manual", "assistant", "csv_import", "ai_image", "ai_text"];
+export const SOURCES = ["manual", "assistant", "csv_import", "ai_image", "ai_voice", "ai_text"]; // 顺序和 app/flow.py 里的一样
 export const SKIPS = ["overlap", "family", "income", "repayment", "refund"];
 export const STEPS = ["inbox", "read", "sift", "check", "sort"]; // 要识别的账依次经过的站点
 export const isRead = (source) => source.startsWith("ai_");
@@ -94,10 +94,10 @@ function wideSpots(w, h) {
   const list = 116 * k;
   const r = Math.min(w * 0.143, h * 0.272);
   const core = { x: w - list - w * 0.074 - r, y: h * 0.55, r };
-  const gap = Math.min(96 * k, (core.y - 48 * k) / 3.5); // 最上面那站离画面顶上留够，不然光圈会被切掉
+  const gap = Math.min(96 * k, (core.y - 48 * k) / 4); // 最上面那站离画面顶上留够，不然光圈会被切掉
   const left = 142 * k;
   const spots = { core };
-  SOURCES.forEach((key, i) => (spots[key] = { x: left, y: core.y + (i - 3.5) * gap, r: 20 * k }));
+  SOURCES.forEach((key, i) => (spots[key] = { x: left, y: core.y + (i - 4) * gap, r: 20 * k })); // 要识别的三个围着收件箱，语音正对着它
   const [from, to] = [left + 80 * k, core.x - r - w * 0.055];
   STEPS.forEach((key, i) => (spots[key] = { x: mix(from, to, i / 4), y: core.y, r: 25 * k }));
   const low = core.y + Math.min(196 * k, (h - core.y) * 0.74);
@@ -113,7 +113,7 @@ function tallSpots(w, h) {
   const r = Math.min(w * 0.33, h * 0.185, 170);
   const core = { x: w / 2, y: h - r - 20, r };
   const spots = { core };
-  SOURCES.forEach((key, i) => (spots[key] = { x: w * (0.1 + i * 0.2), y: 34, r: 17 }));
+  SOURCES.forEach((key, i) => (spots[key] = { x: (w * (i + 0.5)) / SOURCES.length, y: 34, r: 17 }));
   const [from, to] = [146, core.y - r - 62];
   STEPS.forEach((key, i) => (spots[key] = { x: w * 0.74, y: mix(from, to, i / 4), r: 18 }));
   const side = Math.max(w - 34, w * 0.9);
@@ -200,7 +200,10 @@ export function drawMap({ w, h, tall, shares }) {
   }
   routes.set("csv_import:held", leave("csv_import").to(spots.held.x, spots.held.y, 0, 1, { tint: 1 }));
 
-  const rowY = (c) => core.y + (c - (shares.length - 1) / 2) * Math.min(46 * k, (h - 24) / shares.length);
+  // 分类清单和账本对齐居中；画面矮时整个往上挪，免得最后一类挤出底边
+  const step = Math.min(46 * k, (h - 24) / shares.length);
+  const top = Math.min(core.y - (step * (shares.length - 1)) / 2, h - 24 * k - step * (shares.length - 1));
+  const rowY = (c) => top + c * step;
   if (!tall) {
     shares.forEach((_, c) => routes.set(`shelf:${c}`, toShelf(core, mouth, arcs, c, listX - 10, rowY(c))));
     for (const name of ["backup", "hints"]) {

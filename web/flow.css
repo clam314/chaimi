@@ -13,7 +13,7 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  height: clamp(600px, calc(100dvh - 162px), 940px); /* 162 是上面的顶栏、标题，加上底下留的一点空 */
+  height: clamp(550px, calc(100dvh - 262px), 940px); /* 262 是上面的顶栏、标题和三张卡片，加上底下留的一点空 */
   margin-bottom: 16px;
   border-radius: 24px;
   overflow: hidden;
@@ -42,8 +42,8 @@
   gap: 12px;
   padding: 13px 14px 4px 20px;
 }
-.flow-name { display: none; font-size: 20px; font-weight: 720; letter-spacing: -0.02em; } /* 平时标题在外面，铺满屏幕时外面的看不见了才用它 */
-.flow.is-full .flow-name { display: block; }
+.flow-name { font-size: 14.5px; font-weight: 680; letter-spacing: -0.01em; }
+.flow.is-full .flow-name { font-size: 20px; }
 .flow-live {
   display: inline-flex;
   align-items: center;
@@ -273,7 +273,47 @@
 }
 .flow-slip { filter: drop-shadow(0 0 22px rgba(255, 168, 96, 0.5)); transition: opacity 0.4s; }
 .flow-slip.is-leaving { opacity: 0; }
-.flow-paper p { margin: 0 0 3px; font-weight: 620; }
+.flow-said {
+  margin: 0 0 3px;
+  font-weight: 620;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3; /* 话太长时只露三行，不然小票会顶出画面 */
+}
+.flow-said:empty { display: none; }
+.flow-said span { animation: flowWord 0.12s both; }
+/* 语音：一段声波，光从左扫到右，听到哪字就写到哪。声波和记账页录音时画的是同一种，不是这段录音的真实波形 */
+.flow-wave {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: calc(30px * var(--k));
+  margin-bottom: calc(5px * var(--k));
+}
+.flow-wave i:not(.flow-beam) {
+  width: calc(2.6px * var(--k));
+  height: 34%;
+  border-radius: 9px;
+  background: #E07A38;
+  animation: flowWave 0.95s ease-in-out infinite;
+}
+.flow-wave i:nth-child(3n + 2) { height: 66%; animation-delay: -0.3s; }
+.flow-wave i:nth-child(4n + 3) { height: 94%; animation-delay: -0.55s; }
+.flow-wave i:nth-child(5n + 1) { height: 48%; animation-delay: -0.75s; }
+.flow-wave .flow-beam {
+  inset: 0 auto 0 0;
+  width: calc(30px * var(--k));
+  height: auto;
+  border-bottom: 0;
+  border-right: 1.5px solid #FF7A29;
+  background: linear-gradient(to right, rgba(255, 138, 60, 0), rgba(255, 138, 60, 0.36));
+  animation-name: flowSweep;
+}
+.flow-slip.is-done .flow-wave i { animation-play-state: paused; }
+@keyframes flowWave { 50% { transform: scaleY(0.42); } }
+@keyframes flowSweep { from { transform: translateX(-100%); } to { transform: translateX(calc(128px * var(--k))); } }
 .flow-lines { max-height: calc(85px * var(--k)); overflow: hidden; }
 .flow-paper ol { margin: 0; padding: 0; list-style: none; transition: transform 0.3s ease-out; }
 .flow-paper li { display: flex; gap: 8px; height: calc(17px * var(--k)); transition: opacity 0.3s; }
@@ -326,6 +366,20 @@
   width: calc(22px * var(--k));
   height: calc(14px * var(--k));
   border-radius: calc(7px * var(--k)) calc(7px * var(--k)) calc(7px * var(--k)) 1px;
+}
+.flow-sheet.is-voice::before {
+  left: calc(-14px * var(--k));
+  top: calc(-8px * var(--k));
+  width: calc(28px * var(--k));
+  height: calc(16px * var(--k));
+  border-radius: 99px;
+  background:
+    linear-gradient(#E07A38 0 0) 22% 50% / 7% 30% no-repeat,
+    linear-gradient(#E07A38 0 0) 36% 50% / 7% 62% no-repeat,
+    linear-gradient(#E07A38 0 0) 50% 50% / 7% 40% no-repeat,
+    linear-gradient(#E07A38 0 0) 64% 50% / 7% 70% no-repeat,
+    linear-gradient(#E07A38 0 0) 78% 50% / 7% 34% no-repeat,
+    #FFF4E6;
 }
 .flow-sheet.is-leaving { opacity: 0; transition: opacity 0.18s; }
 .flow-flag > span {
@@ -458,7 +512,7 @@ html:has(.flow.is-full) { overflow: hidden; }
   top: calc(var(--r) + 6px);
   right: auto;
   left: 0;
-  width: 70px;
+  width: min(70px, var(--slot)); /* 六个入口排一行，字多时折行，不压到旁边的 */
   transform: translateX(-50%);
   text-align: center;
   gap: 0;
@@ -514,6 +568,7 @@ html:has(.flow.is-full) { overflow: hidden; }
 .flow-facts dt { color: var(--ink-2); }
 .flow-facts dd { margin: 0; font-weight: 620; text-align: right; overflow-wrap: anywhere; }
 
+.flow.is-idle *, .flow.is-idle *::before { animation-play-state: paused !important; }
 @media (prefers-reduced-motion: reduce) {
   .flow *, .flow *::before { animation: none !important; transition: none !important; }
 }

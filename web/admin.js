@@ -1,4 +1,4 @@
-// 管理后台：概览、支出统计、运转全景、分类与归类、成员与设备、AI 与助理、备份与恢复、导入账单、操作记录。主要在电脑上用，手机也能打开。
+// 管理后台：概览（运转全景在这一栏）、支出统计、分类与归类、成员与设备、AI 与助理、备份与恢复、导入账单、操作记录。主要在电脑上用，手机也能打开。
 //
 // 每一栏是一个返回 HTML 的函数，只读 state；按钮和下拉框用 data-do / data-change 标明动作，统一在 ACTIONS 里处理。
 // 改动之后一律 refresh()：重新取数据、重画当前栏目，不去猜页面上哪里要跟着变。
@@ -147,7 +147,6 @@ async function refresh() {
 const SECTIONS = {
   overview: renderOverview,
   stats: renderAdminStats,
-  flow: () => pageHead("运转全景", "每个光点都是一笔真实的账，看它从哪里进来、一路经过什么、最后归到哪一类") + renderFlow(),
   rules: renderAdminRules,
   members: renderMembers,
   ai: renderAi,
@@ -157,11 +156,12 @@ const SECTIONS = {
 };
 
 function currentSection() {
-  const name = location.hash.slice(1);
+  const name = location.hash.slice(1); // 全景以前单独一栏，存着 #flow 的老链接也落到概览
   return Object.hasOwn(SECTIONS, name) ? name : "overview";
 }
 
-let shown = "";
+// 一栏可以分成几块，哪块变了只重画哪块：概览的全景一直在动，上下的数字变了不能让它从头来
+let shown = { section: "", blocks: [] };
 function render() {
   const section = currentSection();
   const nav = $("admin-nav");
@@ -172,20 +172,29 @@ function render() {
     nav.scrollLeft = here.offsetLeft - (nav.clientWidth - here.offsetWidth) / 2; // 手机上栏目排成一行放不下，滚到当前这一栏
   }
   $("admin-me").textContent = state.actor.user_name;
-  const html = SECTIONS[section]();
-  if (html === shown) return section === "flow" && showFlow(); // 没变化就不重画，免得打断正在操作的下拉框
-  closeFlow();
+  const blocks = [SECTIONS[section]()].flat();
+  const moved = section !== shown.section;
+  const changed = blocks.map((html, i) => moved || html !== shown.blocks[i]);
+  if (changed.includes(true)) redraw(blocks, changed, moved); // 没变化就不重画，免得打断正在操作的下拉框
+  shown = { section, blocks };
+  if (section === "overview") showFlow(() => refresh().catch(() => {})); // 没取到就算了，全景上会写着没连上
+}
+
+function redraw(blocks, changed, moved) {
   const main = $("admin-main");
   const controls = () => [...main.querySelectorAll("[data-change]")];
   const at = controls().indexOf(document.activeElement);
   const { do: action, id } = (main.contains(document.activeElement) && document.activeElement.dataset) || {};
   const place = main.querySelector(".astats-table-wrap")?.scrollLeft;
-  main.innerHTML = shown = html;
+  if (moved) {
+    closeFlow();
+    main.innerHTML = "<div></div>".repeat(blocks.length);
+  }
+  blocks.forEach((html, i) => changed[i] && (main.children[i].innerHTML = html));
   // 用键盘的人可以接着往下选；横着滚过的大表格，停在原来那几个月
   const again = action && [...main.querySelectorAll(`button[data-do="${action}"]`)].find((el) => el.dataset.id === id);
   (controls()[at] || again)?.focus({ preventScroll: true });
   if (place) main.querySelector(".astats-table-wrap")?.scrollTo(place, 0);
-  if (section === "flow") showFlow();
 }
 
 const pageHead = (title, hint = "", side = "") => `
@@ -246,25 +255,18 @@ function renderOverview() {
   const byModel = ai.recognizer === "model";
   const reason = stuck.find((j) => j.error_msg)?.error_msg;
   const stuckHint = !stuck.length
-    ? "交上来的截图都识别好了"
+    ? "交上来的都识别好了"
     : byModel
       ? escapeHtml(reason || "原图都在，会自动再试")
       : `最早一份 ${oldest(stuck)} 交上来`;
   const schedHint = backup.schedule ? describeSchedule(backup.schedule) : "读不到备份情况";
 
-  return [
-    pageHead(
-      "概览",
-      "",
-      `<div class="btn-row">
-        <a class="btn-outline" href="#stats">支出统计看板 →</a>
-        <a class="btn-outline" href="#flow">查看运转全景图 →</a>
-      </div>`
-    ),
+  const top = [
+    pageHead("概览"),
     ...adminProblems(backup, ai).map(
       (p) => `<a class="notice is-alert" href="#${p.section}">${escapeHtml(p.text)}<span class="notice-go">去看看</span></a>`
     ),
-    `<div class="tiles">
+    `<div class="tiles is-slim">
       ${tile(
         "上次备份",
         backup.last_at ? when(backup.last_at) : "还没有",
@@ -283,29 +285,30 @@ function renderOverview() {
         action: byModel && stuck.length ? button("重试", "retry-jobs") : "",
       })}
     </div>`,
-    sideBySide(
-      card(
-        "成员与登录设备",
-        "",
-        state.members
-          .filter((m) => !m.disabled_at)
-          .map((m) => memberLine(m))
-          .concat(
-            state.keys
-              .filter((k) => k.scope === "assistant")
-              .map((k) => row(`${escapeHtml(k.name)} ${tag("AI 助理")}`, keySeen(k), `<a class="btn-mini" href="#ai">管理</a>`))
-          )
-          .join(""),
-        button("邀请成员", "invite")
-      ),
-      card(
-        "最近操作",
-        "新记的账不列在这里",
-        activityRows(state.recent.slice(0, 5)) || `<p class="hint-text">还没有记录</p>`,
-        `<a class="btn-mini" href="#activity">全部记录</a>`
-      )
-    ),
   ].join("");
+  const rest = sideBySide(
+    card(
+      "成员与登录设备",
+      "",
+      state.members
+        .filter((m) => !m.disabled_at)
+        .map((m) => memberLine(m))
+        .concat(
+          state.keys
+            .filter((k) => k.scope === "assistant")
+            .map((k) => row(`${escapeHtml(k.name)} ${tag("AI 助理")}`, keySeen(k), `<a class="btn-mini" href="#ai">管理</a>`))
+        )
+        .join(""),
+      button("邀请成员", "invite")
+    ),
+    card(
+      "最近操作",
+      "新记的账不列在这里",
+      activityRows(state.recent.slice(0, 5)) || `<p class="hint-text">还没有记录</p>`,
+      `<a class="btn-mini" href="#activity">全部记录</a>`
+    )
+  );
+  return [top, renderFlow(), rest];
 }
 
 function memberLine(m) {
@@ -635,7 +638,7 @@ function renderAi() {
     : `<p class="hint-text">还没有交过截图或一句话记账任务。</p>`;
 
   return [
-    pageHead("AI 与助理", "截图和一句话由谁来认，哪些助理能连进来记账"),
+    pageHead("AI 与助理", "截图、语音和一句话由谁来认，哪些助理能连进来记账"),
     sideBySide(
       card(
         "识别模型",
@@ -1764,7 +1767,7 @@ document.addEventListener("drop", (e) => {
 
 document.addEventListener("signed-out", () => location.replace("/?next=admin"));
 document.addEventListener("admin-rerender", () => {
-  shown = "";
+  shown = { section: "", blocks: [] };
   render();
 });
 document.addEventListener("admin-reload", guarded(refresh));

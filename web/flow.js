@@ -1,4 +1,4 @@
-// 运转全景：一笔账从手机、截图、助理那里进来，一路被识别、筛掉不算的、对一遍有没有重复、归好类，最后汇进账本。
+// 运转全景：一笔账从手机、截图、语音、助理那里进来，一路被识别、筛掉不算的、对一遍有没有重复、归好类，最后汇进账本。
 //
 // 画面上的每个光点都是一笔真实的账。打开时把账本从第一笔开始重新“入库”一遍，之后轮流重演最近几次记账；
 // 开着的时候隔几秒问一次服务器，手机上刚记的账几秒后就会流进来。
@@ -12,6 +12,7 @@ import { UI_ICONS, getCategoryVisual } from "./icons.js";
 import { when, yuan } from "./parts.js";
 
 const POLL_MS = 4000;
+const NAP_MS = 3 * 60_000; // 这么久没人动鼠标键盘，就先停下，省电
 const PATIENCE = 45; // 正在识别的最多等这么多秒，再久就先演别的
 const BACKLOG = 6; // 一下子攒了比这更多没演的，就不演了，直接更新数字
 const SLIP_LINES = 5; // 小票上一次看得见几行
@@ -19,20 +20,26 @@ const SCAN = 1.9; // 光从小票上扫过去要多少秒
 const REWIND = 600 * Math.PI; // 画面上的摆动都是这么多秒的整数分之一，往回拨这么久看不出来
 
 const NAMES = {
-  manual: "手机手记", assistant: "AI 助理", csv_import: "账单导入", ai_image: "拍截图", ai_text: "一句话",
+  manual: "手机手记", assistant: "AI 助理", csv_import: "账单导入", ai_image: "拍截图", ai_voice: "语音记账", ai_text: "一句话",
   inbox: "收件箱", read: "AI 识别", sift: "筛一遍", check: "对一遍", sort: "归类",
   held: "等你点头", backup: "自动备份", hints: "漏记提醒",
   overlap: "重复", family: "互转", income: "收入", repayment: "还款", refund: "退款",
 };
 const ICONS = {
   manual: UI_ICONS.phone, assistant: UI_ICONS.assistant, csv_import: UI_ICONS.uploadCsv, ai_image: UI_ICONS.image,
-  ai_text: UI_ICONS.chat, inbox: UI_ICONS.inboxRecords, read: UI_ICONS.sparkle, sift: UI_ICONS.sieve,
+  ai_voice: UI_ICONS.mic, ai_text: UI_ICONS.chat, inbox: UI_ICONS.inboxRecords, read: UI_ICONS.sparkle, sift: UI_ICONS.sieve,
   check: UI_ICONS.compare, sort: UI_ICONS.sortInto, held: UI_ICONS.handUp, backup: UI_ICONS.backup, hints: UI_ICONS.bell,
 };
 const SIDE_JOBS = ["held", "backup", "hints"];
 /** 没有另记一笔，是因为 */
 const BECAUSE = { overlap: "已经记过", family: "家里人互转", income: "是收入", repayment: "还款、理财", refund: "是退款" };
 const SIFTED = { overlap: "记过了，不再记", family: "家里人互转，不记", income: "是收入，不记", repayment: "不是花掉的，不记", refund: "是退款，不另记" };
+/** 要识别的三种素材，交上来、送进收件箱、正在认、认出来时各怎么说 */
+const HANDED = {
+  ai_image: { did: (n) => `传了 ${n} 张`, told: (n) => `传了 ${n} 张截图`, got: (n) => `收到 ${n} 张`, busy: "正在看图", found: (n) => `认出 ${n} 行` },
+  ai_voice: { did: () => "说了一段", told: () => "说了一段话", got: () => "收到录音", busy: "正在听录音", found: (n) => `听出 ${n} 笔` },
+  ai_text: { did: () => "写了一句", told: () => "写了一句话", got: () => "收到一句话", busy: "正在读这句话", found: (n) => `认出 ${n} 笔` },
+};
 const HOLD = { duplicate: "像是记过了", transfer: "大额转给个人", refund: "整笔退了" };
 
 const count = (n) => n.toLocaleString("zh-CN");
@@ -101,11 +108,13 @@ export const renderFlow = () => `
 
 let days = 0;
 let latest = null; // 上次取到的数据
-let view = null; // 开着的全景图。离开这一栏就整个丢掉
+let view = null; // 开着的全景图。离开概览就整个丢掉
 let welcomed = false; // 开场只演一遍，再回来直接看结果
 
 class Panorama {
-  constructor() {
+  /** changed：账本或收件箱变了、数字也对好了以后叫一声，好让页面上别处的数字跟着变 */
+  constructor(changed) {
+    this.changed = changed;
     this.root = $("flow-panel");
     this.scene = $("flow-scene");
     this.spots = Object.fromEntries([...this.root.querySelectorAll("[data-spot]")].map((el) => [el.dataset.spot, el]));
@@ -122,13 +131,14 @@ class Panorama {
     this.focus = { category: -1, source: -1, level: 0, on: false };
     this.hover = -1;
     this.paused = calm();
+    this.napping = false; // 没人看，先歇着
+    this.seenAt = performance.now(); // 上次有人动鼠标键盘
     this.act = 0; // 正在演第几段，0 是没在演
     this.acts = 0;
     this.restUntil = 0;
     this.nextDrift = 0;
     this.raisedAt = -9; // 上一面旗子什么时候插的
     this.raised = 0;
-    this.dirty = true;
     this.ratio = Math.min(2, devicePixelRatio || 1);
     this.pace = { frames: 0, since: 0, before: 0 };
 
@@ -138,11 +148,11 @@ class Panorama {
     this.sized = new ResizeObserver(() => this.relayout());
     this.sized.observe(this.scene);
     this.sized.observe(this.root);
-    this.watched = new IntersectionObserver(([entry]) => (this.onScreen = entry.isIntersecting));
+    this.watched = new IntersectionObserver(([entry]) => this.shift({ onScreen: entry.isIntersecting }));
     this.watched.observe(this.scene);
     this.showTools();
     this.showDays();
-    this.raf = requestAnimationFrame((t) => this.frame(t));
+    this.shift({});
   }
 
   close() {
@@ -168,7 +178,16 @@ class Panorama {
     for (const event of ["pointerleave", "focusout"]) this.root.addEventListener(event, () => this.lookAt(null), { signal });
     this.scene.addEventListener("pointermove", (e) => this.point(e), { signal });
     this.scene.addEventListener("pointerleave", () => this.point(null), { signal });
-    document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && this.data && this.poll(), { signal });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") return;
+      this.seen();
+      if (this.data) this.poll();
+    }, { signal });
+    let spot = "";
+    for (const event of ["pointermove", "pointerdown", "keydown", "wheel"]) document.addEventListener(event, (e) => {
+      if (event === "pointermove" && spot === (spot = `${e.screenX},${e.screenY}`)) return; // 鼠标没动，是画面在它下面动
+      this.seen();
+    }, { signal, passive: true });
     document.addEventListener("fullscreenchange", () => document.fullscreenElement || this.full(false), { signal });
     const escape = (e) => e.key === "Escape" && $("modal-backdrop").classList.contains("hidden") && this.full(false);
     document.addEventListener("keydown", escape, { signal, capture: true }); // 开着弹窗时按 Esc 是关弹窗
@@ -238,7 +257,7 @@ class Panorama {
     this.turn ??= Math.max(0, this.data.stories.findLastIndex((s) => s.images)); // 先演一次截图，每一站都走得到
     if (opening) {
       this.stop();
-      this.paused = false;
+      this.shift({ paused: false, napping: false });
       this.showTools();
       this.opened = this.time + 0.9;
       this.tally = { left: 0, out: SOURCES.map(() => 0), next: 0, count: 0, yuan: 0, day: 0, shelves: this.shelves.map(() => 0), sources: SOURCES.map(() => 0) };
@@ -274,7 +293,10 @@ class Panorama {
   take({ cursor, arrived, stories, ...queue }) {
     if (this.closed) return;
     const changed = cursor !== this.data.cursor;
+    const line = ({ waiting, retrying, failed }) => `${waiting},${retrying},${failed}`;
+    const moved = line(queue) !== line(this.data);
     Object.assign(this.data, { cursor, ...queue });
+    if (moved) this.changed();
     const done = new Set(stories.map((s) => s.job));
     this.fresh.push(...arrived.filter((a) => !done.has(a.job)).map((a) => ({ ...a, rows: null })), ...stories);
     if (changed && !stories.length && !arrived.length) this.stale = true; // 有人改了账、删了账：不用演，对一遍数就行
@@ -282,6 +304,7 @@ class Panorama {
     if (this.fresh.length && this.settled) {
       if (this.act && !this.acting.live) this.stop(); // 重演先让一让
       if (!this.act) this.restUntil = 0;
+      this.shift({ napping: false }); // 歇着也醒过来演，演完没人看再接着歇
     }
     this.letGo();
     this.describe();
@@ -294,7 +317,7 @@ class Panorama {
     this.stop();
     this.fresh = [];
     this.awaiting.clear();
-    return guarded(() => this.load())();
+    return guarded(() => this.load().then(this.changed))();
   }
 
   /** 等不到结果的就不等了：没认出账来、没连上 AI，或者要等助理来取 */
@@ -317,7 +340,7 @@ class Panorama {
   /** 刚发生的演完了，和服务器上的对一遍数。先问一声有没有更新的，免得刚好夹在中间的那笔没演就算进去了 */
   async settle() {
     await this.poll();
-    if (!this.closed && !this.fresh.length && !this.act) await this.load();
+    if (!this.closed && !this.fresh.length && !this.act) await this.load().then(this.changed);
   }
 
   live(on) {
@@ -357,7 +380,7 @@ class Panorama {
       this.stage.setDots(this.dots);
       this.placeGates();
     }
-    this.dirty = true;
+    this.redraw();
     this.numbers();
     if (turned) this.describe();
     this.root.classList.add("is-ready"); // 每一站都摆好了再揭开
@@ -372,6 +395,7 @@ class Panorama {
     }
     this.scene.style.setProperty("--room", `${Math.round(room)}px`);
     this.root.style.setProperty("--k", this.map.k.toFixed(3));
+    this.scene.style.setProperty("--slot", `${Math.floor(spots.assistant.x - spots.manual.x)}px`); // 窄屏一排入口，每个能占多宽
     $("flow-core").style.cssText = `left:${core.x}px;top:${core.y}px;--r:${core.r * 0.5}px`;
     $("flow-slip").style.cssText = `left:${spots.read.x}px;top:${spots.read.y - spots.read.r}px`;
     $("flow-stopped").style.cssText = `left:${spots.income.x}px;top:${spots.income.y + 5}px`;
@@ -508,8 +532,10 @@ class Panorama {
   rest() {
     const { per_dot, bills } = this.data;
     this.root.classList.remove("is-now");
+    const mouse = matchMedia("(hover: hover)").matches;
+    if (this.napping) return this.tell([`没人动，先歇着。${mouse ? "动一下鼠标" : "碰一下屏幕"}接着演，有新账也会自己醒`]);
     if (!bills.length) return this.tell(["还没有账。记下第一笔，就会从左边流进来"]);
-    const look = matchMedia("(hover: hover)").matches && this.stage ? "，指着它能看到是哪笔" : "，颜色是它归的类";
+    const look = mouse && this.stage ? "，指着它能看到是哪笔" : "，颜色是它归的类";
     this.tell([per_dot > 1 ? `每 ${per_dot} 笔账画一个光点${look}` : `每个光点都是一笔真实的账${look}`]);
   }
 
@@ -535,18 +561,56 @@ class Panorama {
 
   /* ---------- 一帧一帧往前走 ---------- */
 
-  frame(now) {
+  /** 按了暂停、没人看、滚出画面，都不动 */
+  get moving() {
+    return !this.paused && !this.napping && this.onScreen !== false;
+  }
+
+  /** 改这三样都从这里走：停的时候网页元素的动画一起停，不然显卡照样闲不下来 */
+  shift(change) {
+    Object.assign(this, change);
+    this.root.classList.toggle("is-idle", !this.moving);
+    this.redraw();
+  }
+
+  /** 画面变了，至少要重画一次。不动的时候没有循环在跑，要靠它叫醒 */
+  redraw() {
+    this.dirty = true;
+    if (this.raf || this.closed) return;
+    this.last = this.pace.since = 0;
     this.raf = requestAnimationFrame((t) => this.frame(t));
+  }
+
+  frame(now) {
+    this.raf = 0;
     const dt = Math.min(0.05, (now - (this.last || now)) / 1000);
     this.last = now;
-    if (!this.map || this.onScreen === false) return;
+    if (!this.map || this.onScreen === false) return; // 摆好了、滚回来了，会再叫醒
     const { focus } = this;
     const easing = focus.on ? focus.level < 1 : focus.level > 0;
     if (easing) focus.level = Math.min(1, Math.max(0, focus.level + (focus.on ? dt : -dt) * 6));
-    if (!this.paused) this.advance(dt);
-    if (this.dirty || (this.stage && (easing || !this.paused))) this.paint();
+    if (this.moving) this.advance(dt);
+    if (this.dirty || (this.stage && (easing || this.moving))) this.paint();
     this.dirty = false;
-    if (!this.paused) this.keepPace(now);
+    if (this.moving) this.keepPace(now);
+    if (this.moving || easing) this.raf ||= requestAnimationFrame((t) => this.frame(t));
+  }
+
+  /** 有人在：歇着的话接着演 */
+  seen() {
+    this.seenAt = performance.now();
+    if (!this.napping) return;
+    this.shift({ napping: false });
+    this.restUntil = this.time + 0.8;
+    this.rest();
+  }
+
+  /** 演完一段、没有新账时才歇，停下的画面不会卡在半路。当大屏挂着的不歇 */
+  nap() {
+    if (performance.now() - this.seenAt < NAP_MS || this.says.size || this.root.classList.contains("is-full")) return false;
+    this.shift({ napping: true });
+    this.rest();
+    return true;
   }
 
   advance(dt) {
@@ -684,7 +748,8 @@ class Panorama {
     const next = this.fresh.shift();
     if (next) return this.perform(next, true);
     const { stories, working } = this.data;
-    if (stories.length && !working && !this.awaiting.size) this.perform(stories[this.turn++ % stories.length], false);
+    if (working || this.awaiting.size || this.nap()) return;
+    if (stories.length) this.perform(stories[this.turn++ % stories.length], false);
   }
 
   stop() {
@@ -720,30 +785,32 @@ class Panorama {
     const way = this.map.way(kind, 0);
     const pace = this.speed(175);
     const pieces = Math.min(6, Math.max(1, images));
+    const { did, told, got, busy } = HANDED[kind];
+    const shape = { ai_voice: " is-voice", ai_text: " is-words" }[kind] || "";
     const leg = (from, to, delay) => {
       const lasts = (way.cost * (to - from)) / pace;
       for (let i = 0; i < pieces; i++) {
         const lane = ((i % 3) - 1) * 0.8;
         this.later(delay + i * 0.2, () => {
           this.fly(way, { from, to, lasts, size: 3, color: INK.plain, lane, kind });
-          this.ride(`<i class="flow-sheet${images ? "" : " is-words"}"></i>`, way, { from, to, lasts, lane });
+          this.ride(`<i class="flow-sheet${shape}"></i>`, way, { from, to, lasts, lane });
         }, act);
       }
       return delay + (pieces - 1) * 0.2 + lasts;
     };
     this.later(0.05, () => {
       this.hit(kind);
-      this.say(kind, images ? `${who}传了 ${images} 张` : `${who}说了一句`, 4);
-      this.tell([`${who}${images ? `传了 ${images} 张截图` : "说了一句话"}`]);
+      this.say(kind, this.by(who) + did(images), 4);
+      this.tell([who + told(images)]);
     }, act);
     const inbox = leg(0, way.marks.inbox, 0.2);
-    this.later(inbox, () => (this.hit("inbox"), this.say("inbox", images ? `收到 ${images} 张` : "收到一句话")), act);
+    this.later(inbox, () => (this.hit("inbox"), this.say("inbox", got(images))), act);
     const read = leg(way.marks.inbox, way.marks.read, inbox + 0.35);
     this.later(read, () => {
       this.reading = true;
       this.hit("read");
-      this.say("read", images ? "正在看图…" : "正在读这句话…", 60);
-      this.tell([...this.story, images ? "正在看图" : "正在读"]);
+      this.say("read", `${busy}…`, 60);
+      this.tell([...this.story, busy]);
       this.openSlip(story);
     }, act);
     return read + SCAN;
@@ -751,25 +818,29 @@ class Panorama {
 
   /** 识别出来的（或直接记的）一行行往下走，每到一站说一句在做什么 */
   handle(story, start, live) {
-    const { kind, who, rows, count: total } = story;
+    const { kind, who, rows, checked, count: total } = story;
     const act = this.act;
     const read = isRead(kind);
     const pace = this.speed(185);
     const gap = Math.max(0.2, Math.min(0.75, 7 / rows.length));
     const passed = { kept: 0, yuan: 0, dropped: 0, held: 0 };
     let last = start;
+    // 开头这几句说到最后都留着
+    const one = total === 1 ? `「${rows[0].name}」` : ` ${count(total)} 笔`;
+    const opening = read
+      ? [who + HANDED[kind].told(story.images), HANDED[kind].found(total), ...(checked ? ["本人核对过"] : [])]
+      : [{ manual: `${who}在手机上记了${one}`, assistant: `${who}跟助理说了一声，记了${one}`, csv_import: `导入了 ${count(total)} 笔旧账` }[kind]];
 
     if (read) this.later(start, () => {
       this.hit("read");
       this.fillSlip(story);
-      this.say("read", `认出 ${total} 行`, 4);
-      this.tell([`${who}${story.images ? `传了 ${story.images} 张截图` : "说了一句话"}`, `认出 ${total} 行`]);
+      this.say("read", HANDED[kind].found(total), 4);
+      this.tell(opening);
     }, act);
     else this.later(0.05, () => {
       this.hit(kind);
-      const one = total === 1 ? `「${rows[0].name}」` : ` ${count(total)} 笔`;
-      this.say(kind, kind === "csv_import" ? `导入 ${count(total)} 笔` : `${who}记了${total === 1 ? "一" : ` ${count(total)} `}笔`, 4);
-      this.tell([{ manual: `${who}在手机上记了${one}`, assistant: `${who}跟助理说了一声，记了${one}`, csv_import: `导入了 ${count(total)} 笔旧账` }[kind], "分类已经有了，直接进账本"]);
+      this.say(kind, kind === "csv_import" ? `导入 ${count(total)} 笔` : `${this.by(who)}记了${total === 1 ? "一" : ` ${count(total)} `}笔`, 4);
+      this.tell([...opening, "分类已经有了，直接进账本"]);
     }, act);
 
     rows.forEach((row, i) => {
@@ -790,14 +861,14 @@ class Panorama {
         flag.el = this.raise(row, way, { from, lasts, lane, until, end }, read ? this.tear(i) : undefined);
         if (!read) this.tint(flag, shelf);
       }, act);
-      if (read) this.passSteps(row, shelf, at, flag, act);
+      if (read) this.passSteps(row, shelf, at, flag, act, checked);
       this.later(birth + lasts, () => this.land(row, shelf, kind, live, passed), act);
       last = Math.max(last, birth + lasts);
       if (read && i === rows.length - 1) this.later(birth, () => (this.reading = false), act);
     });
     if (read) this.later(start + 0.25 + (rows.length - 1) * gap + 0.7, () => this.closeSlip(true), act);
 
-    this.later(last + 0.3, () => this.tell([...this.story.slice(0, read ? 2 : 1), ...outcome(passed)]), act);
+    this.later(last + 0.3, () => this.tell([...opening, ...outcome(passed)]), act);
     this.later(last + 2.6, () => {
       this.stop();
       this.restUntil = this.time + 1;
@@ -806,7 +877,12 @@ class Panorama {
     }, act);
   }
 
-  passSteps(row, shelf, at, flag, act) {
+  /** 入口下面那句话要不要带上名字：窄屏六个入口挤在一排，带了会折行压到线上，下面的说明里反正有 */
+  by(who) {
+    return this.map.tall ? "" : who;
+  }
+
+  passSteps(row, shelf, at, flag, act, checked) {
     this.later(at("sift"), () => {
       this.hit("sift", 0.8);
       if (row.to in SIFTED) this.say("sift", `${row.name}：${SIFTED[row.to]}`);
@@ -814,7 +890,7 @@ class Panorama {
     if (row.to in SIFTED) return;
     this.later(at("check"), () => {
       this.hit("check", 0.8);
-      this.say("check", row.to === "held" ? `${row.name}：${HOLD[row.why] || "拿不准"}，先问` : "没重复，放行");
+      this.say("check", row.to === "held" ? `${row.name}：${HOLD[row.why] || "拿不准"}，先问` : checked ? "本人核对过" : "没重复，放行");
     }, act);
     if (shelf < 0) return;
     this.later(at("sort"), () => {
@@ -925,18 +1001,20 @@ class Panorama {
 
   /* ---------- 小票：正在识别的那张图 ---------- */
 
-  /** 浮在「AI 识别」上面。光扫过去，一行行认出来，再一行行撕下来往下送。还没等到结果时每行都是灰条 */
-  openSlip({ job, rows, said, images }) {
+  /** 浮在「AI 识别」上面。光扫过去，一行行认出来，再一行行撕下来往下送。还没等到结果时每行都是灰条；语音先是一段声波，听完才有字 */
+  openSlip({ job, kind, rows, said, images }) {
     if (this.map.tall) return;
     this.slipOf = job;
-    const lines = rows?.slice(0, SLIP_LINES) || Array.from({ length: said ? 1 : SLIP_LINES }, () => null);
+    const voice = kind === "ai_voice";
+    const lines = rows?.slice(0, SLIP_LINES) || Array.from({ length: voice ? 2 : said ? 1 : SLIP_LINES }, () => null);
     const slip = $("flow-slip");
     slip.innerHTML = `<div class="flow-stack">
       ${`<i class="flow-under"></i>`.repeat(Math.min(2, Math.max(0, images - 1)))}
-      <div class="flow-paper">
-        ${said ? `<p>“${escapeHtml(said)}”</p>` : ""}
+      <div class="flow-paper${voice ? " is-voice" : ""}">
+        ${voice ? `<div class="flow-wave">${"<i></i>".repeat(19)}<i class="flow-beam"></i></div>` : ""}
+        <p class="flow-said">${said ? saidHtml(said, voice) : ""}</p>
         <div class="flow-lines"><ol>${(rows || lines).map(slipLine).join("")}</ol></div>
-        <i class="flow-beam"></i>
+        ${voice ? "" : `<i class="flow-beam"></i>`}
       </div>
     </div>`;
     slip.className = "flow-slip";
@@ -949,6 +1027,7 @@ class Panorama {
     if (this.map.tall) return;
     if (this.slipOf !== story.job || slip.classList.contains("hidden")) this.openSlip(story);
     if (slip.querySelector("li:empty")) slip.querySelector("ol").innerHTML = story.rows.map(slipLine).join("");
+    if (story.said && slip.querySelector(".flow-said:empty")) slip.querySelector(".flow-said").innerHTML = saidHtml(story.said);
     slip.classList.add("is-done");
   }
 
@@ -987,7 +1066,7 @@ class Panorama {
   lookAt(target) {
     this.focus.on = Boolean(target);
     if (target) Object.assign(this.focus, target);
-    this.dirty = true;
+    this.redraw();
   }
 
   /** 鼠标指着账本里的哪笔 */
@@ -1006,7 +1085,7 @@ class Panorama {
     }
     if (found === this.hover) return;
     this.hover = found;
-    this.dirty = true;
+    this.redraw();
     tip.classList.toggle("hidden", found < 0);
     if (found < 0) return;
     const [s, c, amount, day, name] = this.data.bills[found];
@@ -1019,14 +1098,15 @@ class Panorama {
   }
 
   replay(i) {
-    if (!this.settled) return;
+    const story = this.data.stories[i];
     if (this.paused) this.pause(false);
-    this.perform(this.data.stories[i], false);
+    if (this.settled) return this.perform(story, false);
+    this.turn = i; // 开场还没完：先记着，一完就从点的这条演起
+    this.markReel(story);
   }
 
   pause(on = !this.paused) {
-    this.paused = on;
-    this.dirty = true;
+    this.shift({ paused: on });
     this.showTools();
     if (!on && this.fresh.length) this.restUntil = 0;
   }
@@ -1065,10 +1145,10 @@ class Panorama {
 /** 越贵的点越大，差距收一收：几块钱的看得见，几千块的也不至于盖住别人 */
 const dotSize = (amount) => Math.min(6.4, Math.max(1.05, 0.6 * amount ** 0.29));
 
-/** 这一站现在开着没有：没接 AI 时，截图和一句话那条路是关着的 */
+/** 这一站现在开着没有：没接 AI 时，截图、语音和一句话那条路是关着的 */
 function isOpen(key) {
   const { ai } = state;
-  if (["ai_image", "ai_text", "inbox", "read", "sift", "check", "sort"].includes(key)) return ai?.recognizer !== "none";
+  if (["ai_image", "ai_voice", "ai_text", "inbox", "read", "sift", "check", "sort"].includes(key)) return ai?.recognizer !== "none";
   if (key === "assistant") return Boolean(ai?.assistant?.enabled);
   return true;
 }
@@ -1106,6 +1186,13 @@ const shelfHtml = (s, i) => `
   </button>`;
 
 const slipLine = (row) => (row ? `<li><span>${escapeHtml(row.name)}</span><b>${yuan(row.yuan)}</b></li>` : "<li></li>");
+
+/** 说的那句话。typing 是听写：一个字一个字地出来，光扫完刚好写完 */
+const saidHtml = (said, typing = false) => {
+  const words = [...`“${said}”`];
+  if (!typing) return escapeHtml(words.join(""));
+  return words.map((w, i) => `<span style="animation-delay:${((SCAN * 0.9 * i) / words.length).toFixed(2)}s">${escapeHtml(w)}</span>`).join("");
+};
 
 const reelHtml = (stories) =>
   stories
@@ -1159,16 +1246,39 @@ const ABOUT = {
     ],
     go: ["#import", "去导入"],
   },
+  ai_image: {
+    points: [
+      "订单页、付款凭证、微信和支付宝的账单列表，截下来就能传，一次可以选好几张。",
+      "一单里买了几类东西的，按类别拆成几笔，各归各的类。",
+      "想补一句说明，在记账页点「一句话」写好，再点旁边的相机选图。",
+    ],
+    go: ["/", "去记账页"],
+  },
+  ai_voice: {
+    points: [
+      "在记账页点「语音」说一段，最长一分钟，可以一口气说好几笔。说错了当场改口，只记最后说的。",
+      "每个人可以各选一种：说完直接入账，或者先核对金额和分类再入账。",
+      "原录音和听写都留着，在账单详情里能重新听。",
+    ],
+    go: ["#members", "设置语音记账方式"],
+  },
+  ai_text: {
+    points: [
+      "在记账页点「一句话」，写「插排 89，停车 10」这样的话，一次可以写好几笔。",
+      "发出去就能关掉页面，认出来的金额、用途和分类会自己记上。",
+    ],
+    go: ["/", "去记账页"],
+  },
   inbox: {
     points: [
-      "截图和一句话先放在这里排队，交完就能关掉页面，不用等。",
-      "同一张图传了两遍会认出来，不会再识别一次。",
-      "连不上 AI 时原图一直留着，过一会儿自动再试。",
+      "截图、语音和一句话先放在这里排队，交完就能关掉页面，不用等。",
+      "同一张图、同一段录音传了两遍会认出来，不会再识别一次。",
+      "连不上 AI 时原图和原录音一直留着，过一会儿自动再试。",
     ],
     go: ["/?tab=list", "去看识别记录"],
   },
   read: {
-    points: ["只做一件事：把图上、话里的字读成一行行的账。算不算支出、有没有重复，由后面几站按固定的规则决定。"],
+    points: ["只做一件事：把图上的字、录音里的话读成一行行的账。算不算支出、有没有重复，由后面几站按固定的规则决定。"],
     go: ["#ai", "管理识图模型"],
   },
   sift: {
@@ -1231,7 +1341,7 @@ function factsOf(id) {
   const skipped = (kind) => sum(data.skipped.filter((s) => s[1] === kind).map((s) => s[2]));
   const slot = (name) => models?.slots?.[name]?.model || "没配";
   return {
-    inbox: [["看完的", `${data.seen.jobs} 份，${data.seen.images} 张图`], ["排队的", `${data.waiting + data.working} 份`], ["没连上、等着再试的", `${data.retrying} 份`], ["一直没成的", `${data.failed} 份`]],
+    inbox: [["看完的", `${data.seen.jobs} 份，里面有 ${data.seen.images} 张图、${data.seen.voices} 段语音`], ["排队的", `${data.waiting + data.working} 份`], ["没连上、等着再试的", `${data.retrying} 份`], ["一直没成的", `${data.failed} 份`]],
     read: [["主模型", slot("main")], ["它出错时换", slot("fallback")], ["再不行交给助理", ai?.assistant?.enabled ? ai.assistant.name : "没接"], ["认出来的", `${count(data.seen.rows)} 行`]],
     sift: SKIPS.map((kind) => [BECAUSE[kind], `${skipped(kind)} 行`]),
     check: [["等你点头", `${data.held.count} 笔`], ["打了问号的", `${data.asked} 笔`]],
@@ -1270,10 +1380,10 @@ function openShelf(i) {
 
 /* ================= 给后台页面用的 ================= */
 
-/** 切到这一栏时调用；已经开着就只更新说明（成员、模型、备份那些可能刚改过） */
-export function showFlow() {
+/** 页面上有全景时调用；已经开着就只更新说明（模型、备份那些可能刚改过）。changed 见 Panorama */
+export function showFlow(changed) {
   if (view) return view.describe();
-  view = new Panorama();
+  view = new Panorama(changed);
   view.open(!welcomed);
   welcomed = true;
 }

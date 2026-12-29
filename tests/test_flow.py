@@ -12,6 +12,7 @@ from test_business_rules import Env, at, bill, env, run_tests
 from test_import import csv_of, qianji, upload
 
 from app import flow
+from app.ai import AIUnavailableError, ParsedBillItem
 
 
 async def panorama(e: Env, days: int = 0) -> dict[str, Any]:
@@ -60,14 +61,14 @@ async def test_numbers_match_the_ledger():
         f = await panorama(e)
         assert f["total"] == {"count": 6, "yuan": 538.5} and await e.total() == 538.5
         assert {s["key"]: s["count"] for s in f["sources"]} == {
-            "manual": 2, "assistant": 1, "csv_import": 0, "ai_image": 1, "ai_text": 2,
+            "manual": 2, "assistant": 1, "csv_import": 0, "ai_image": 1, "ai_voice": 1, "ai_text": 1,
         }
         assert [(c["name"], c["count"], c["yuan"]) for c in f["categories"]] == [("固定账单", 1, 460), ("日常吃喝", 5, 78.5)]
-        assert sorted(f["links"]) == [[0, 0, 1], [0, 1, 1], [1, 1, 1], [3, 1, 1], [4, 1, 2]], "每条线连着哪个入口和哪一类"
+        assert sorted(f["links"]) == [[0, 0, 1], [0, 1, 1], [1, 1, 1], [3, 1, 1], [4, 1, 1], [5, 1, 1]], "每条线连着哪个入口和哪一类"
         assert f["per_dot"] == 1 and [b[4] for b in f["bills"]] == ["午饭", "电费", "咖啡", "甲店", "早餐", "买水"], "按记进来的先后"
         assert sum(b[2] for b in f["bills"]) == 538.5
         assert f["held"] == {"count": 1, "yuan": 460} and f["asked"] == 0
-        assert f["seen"] == {"jobs": 3, "images": 2, "rows": 7}, "语音录音文件不计入截图张数"
+        assert f["seen"] == {"jobs": 3, "images": 2, "voices": 1, "rows": 7}, "语音录音文件不计入截图张数"
         assert f["skipped"] == [["ai_image", "family", 1], ["ai_image", "income", 1], ["ai_image", "repayment", 1]]
 
 
@@ -170,6 +171,44 @@ async def test_screenshots_show_up_as_they_are_read():
         assert later["retrying"] == 0
         [whole] = (await panorama(e))["stories"]
         assert list(went(whole)) == ["甲店", "乙店"], "回头再看，还是完整的一次"
+
+
+async def test_voice_has_its_own_way_in():
+    def recording(name: str) -> list[Any]:
+        return [("audio", (f"{name}.m4a", b"\x00\x00\x00\x1cftypM4A \x00\x00\x02\x00" + name.encode(), "audio/mp4"))]
+
+    def hears(words: str, *items: ParsedBillItem) -> Any:
+        return patch("app.pipeline.parse_voice_with_ai", return_value=(words, list(items), "fake"))
+
+    def heard(yuan: int, note: str, tx_type: str = "expense") -> ParsedBillItem:
+        return ParsedBillItem(at(0, "09:00"), yuan * 100, tx_type, "", note, "", "日常吃喝", "high", has_clock=False)
+
+    async with env() as e:
+        cursor = (await panorama(e))["cursor"]
+        # 直接入账：先看到录音交上来，听完了才知道说了什么
+        with patch("app.pipeline.parse_voice_with_ai", side_effect=AIUnavailableError("没连上")):
+            job = (await e.req("POST", "/inbox", files=recording("a"), data={"sync": "1"}))["job_id"]
+        first = await news(e, cursor)
+        assert first["arrived"] == [{"job": job, "kind": "ai_voice", "who": "Alice", "images": 0, "said": ""}]
+        assert first["stories"] == [] and first["retrying"] == 1
+        with hears("买菜38，收了20红包", heard(38, "买菜"), heard(20, "红包", "income")):
+            await e.req("POST", f"/inbox/{job}/retry", 200)
+        [story] = (await news(e, first["cursor"]))["stories"]
+        assert (story["kind"], story["said"], story["images"], story["checked"]) == ("ai_voice", "买菜38，收了20红包", 0, False)
+        assert set(went(story)) == {"买菜", "红包"} and went(story)["红包"] == "income"
+        assert (await panorama(e))["skipped"] == [["ai_voice", "income", 1]]
+
+        # 先核对再入账：重新识别时多听出来的那笔不会记，图上也要看得到它被拦下
+        confirmed = await e.req(
+            "POST", "/inbox/voice-confirm", 201, files=recording("b"),
+            data={"transcript": "停车10", "items": '[{"amount_yuan": 10, "category_name": "车与交通", "note": "停车"}]'},
+        )
+        assert (await panorama(e))["stories"][-1]["checked"] is True
+        with hears("停车10，洗车30", heard(10, "停车"), heard(30, "洗车")):
+            await e.req("POST", f"/inbox/{confirmed['job_id']}/recheck", 200, json={})
+        f = await panorama(e)
+        assert went(f["stories"][-1])["洗车"] == "overlap" and ["ai_voice", "overlap", 1] in f["skipped"]
+        assert [s["count"] for s in f["sources"] if s["key"] == "ai_voice"] == [2] and f["seen"]["voices"] == 2
 
 
 async def test_waiting_for_the_assistant_and_giving_up():
