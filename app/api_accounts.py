@@ -13,7 +13,7 @@ from starlette.routing import Route
 
 from app import admin_prefs
 from app.activity import log
-from app.api_common import as_int, json_body, require_actor, require_admin
+from app.api_common import as_int, json_body, key_owner, require_actor, require_admin
 from app.auth import (
     COOKIE_NAME,
     KEY_SCOPES,
@@ -728,16 +728,6 @@ async def api_member_update(request: Request) -> JSONResponse:
 # === 访问密钥（管理员） ===
 
 
-def _key_owner(conn: Any, scope: str, user_id: Any) -> int | None:
-    """助理密钥可以指定默认替谁记账；备份密钥和谁都无关。"""
-    if scope != "assistant" or user_id in (None, ""):
-        return None
-    member = get_member(conn, as_int(user_id, "user_id"))
-    if member["disabled_at"]:
-        raise HTTPException(status_code=409, detail=f"「{member['name']}」已停用，请选别人")
-    return member["id"]
-
-
 async def api_keys_list(request: Request) -> JSONResponse:
     require_admin(request)
     with request.app.state.db.session() as conn:
@@ -753,7 +743,7 @@ async def api_keys_create(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="scope 只能是 assistant 或 backup")
     name = clean_member_name(body.get("name") or KEY_SCOPES[scope])
     with request.app.state.db.session(actor) as conn:
-        key_id, raw = create_key(conn, scope, name, _key_owner(conn, scope, body.get("user_id")))
+        key_id, raw = create_key(conn, scope, name, key_owner(conn, scope, body.get("user_id")))
         log(conn, "account", f"生成了密钥「{name}」（{KEY_SCOPES[scope]}）")
     return JSONResponse({"id": key_id, "key": raw}, status_code=201)
 
@@ -764,7 +754,7 @@ async def api_key_update(request: Request) -> JSONResponse:
     body = await json_body(request)
     with request.app.state.db.session(actor) as conn:
         key = get_key(conn, int(request.path_params["key_id"]))
-        user_id = _key_owner(conn, key["scope"], body.get("user_id"))
+        user_id = key_owner(conn, key["scope"], body.get("user_id"))
         conn.execute("UPDATE access_keys SET user_id = ? WHERE id = ?", (user_id, key["id"]))
         owner = get_member(conn, user_id)["name"] if user_id else "未指定"
         log(conn, "account", f"「{key['name']}」默认记在谁名下改为：{owner}")
@@ -776,7 +766,8 @@ async def api_key_revoke(request: Request) -> JSONResponse:
     with request.app.state.db.session(actor) as conn:
         key = get_key(conn, int(request.path_params["key_id"]))
         conn.execute("UPDATE access_keys SET revoked_at = ? WHERE id = ?", (now_cst_str(), key["id"]))
-        log(conn, "account", f"停用了密钥「{key['name']}」（{KEY_SCOPES[key['scope']]}）")
+        what = "登录授权接入的助理" if key["origin"] == "oauth" else "密钥"
+        log(conn, "account", f"停用了{what}「{key['name']}」（{KEY_SCOPES[key['scope']]}）")
     return JSONResponse({"ok": True})
 
 

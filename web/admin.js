@@ -650,10 +650,10 @@ function renderAi() {
       ),
       card(
         "AI 助理",
-        "语音音箱、聊天机器人用密钥连进来，只能记账、查账、核对和识别截图",
+        "聊天助理、语音音箱、聊天机器人都能连进来，只能记账、查账、核对和识别截图",
         `${keyRows("assistant") || `<p class="hint-text">还没有接助理</p>`}
-         <p class="hint-text card-note">Skill 是写给助理看的说明书，教它怎么记账、查账和每晚核对。升级柴米以后，重新下载一份给它。</p>`,
-        `<div class="btn-row">${button("下载 Skill", "get-skill")}${button("接入助理", "new-key", "assistant")}</div>`
+         <p class="hint-text card-note">Skill 是写给助理看的说明书，教它怎么记账、查账和每晚核对。升级柴米以后，重新下载一份给它。用 MCP 连的不用 Skill。</p>`,
+        `<div class="btn-row">${button("下载 Skill", "get-skill")}${button("接入助理", "connect")}</div>`
       )
     ),
     card(
@@ -833,13 +833,45 @@ const keyRows = (scope) =>
             ${k.user_id ? "" : `<option value="">没指定，算 ${escapeHtml(activeUsers()[0].name)} 的</option>`}${memberOptions(k.user_id)}
           </select>
         </label>`;
+      const how =
+        k.origin !== "oauth" ? `密钥末 4 位 ${escapeHtml(k.key_hint)}` : k.connected ? "登录授权接入" : "授权已断开，要在助理那边重新连接";
       return row(
         escapeHtml(k.name),
-        `密钥末 4 位 ${escapeHtml(k.key_hint)} · ${keySeen(k)}${scope === "assistant" ? owner : ""}`,
+        `${how} · ${keySeen(k)}${scope === "assistant" ? owner : ""}`,
         button("停用", "revoke-key", k.id, "btn-mini danger")
       );
     })
     .join("");
+
+const mcpAddress = () => `${location.origin}/mcp`;
+
+/** 助理看到的地址和浏览器里的对不上，登录授权就走不通，多半是反向代理少传了东西。对得上就返回空的 */
+async function mcpProblem() {
+  const seen = await fetch("/.well-known/oauth-protected-resource/mcp").then((r) => r.json());
+  if (seen.resource === mcpAddress()) return "";
+  return `柴米以为自己的地址是 ${seen.resource}，和现在打开的不一样，助理会连不上。请让反向代理把 Host 和 X-Forwarded-Proto 传过来，或者在 .env 里写上 WEBAUTHN_ORIGIN=${location.origin}`;
+}
+
+/** 接助理有两条路：支持 MCP 的填个地址就行，其他的用密钥加 Skill */
+async function openConnect() {
+  const reachable = !addressHint(location.origin);
+  const problem = await mcpProblem().catch(() => "");
+  openModal(`
+    <h3>接入 AI 助理</h3>
+    <p class="sheet-text"><strong>Gemini、Claude、ChatGPT 这类支持 MCP 的聊天助理</strong><br />
+      在助理的设置里找到自定义应用或连接器，新建一个，填上这个地址，再按提示登录柴米、点「允许」。不用密钥，要填客户端 ID 的地方都留空。</p>
+    <div class="copy-box">${escapeHtml(mcpAddress())}</div>
+    ${reachable ? "" : `<p class="form-error">这些助理在云端，连不上本机、内网和 http 的地址。请从外网能访问的 https 地址打开后台，再来复制。</p>`}
+    ${problem ? `<p class="form-error">${escapeHtml(problem)}</p>` : ""}
+    <p class="sheet-text"><strong>其他助理</strong><br />
+      语音音箱、自己搭的机器人，或者 MCP 只能填密钥的，生成一把密钥给它。</p>
+    <div class="btn-row">
+      <button type="button" id="mcp-copy-btn" class="btn-primary grow">复制 MCP 地址</button>
+      ${button("用密钥接入", "new-key", "assistant", "btn-outline")}
+      ${button("关闭", "close", "", "btn-outline")}
+    </div>`);
+  $("mcp-copy-btn").onclick = copier(mcpAddress(), "已复制");
+}
 
 /** 助理连过来用的地址，会写进 Skill 里。这台电脑能打开的地址，助理不一定连得上 */
 const skillFields = () => `
@@ -909,13 +941,14 @@ function openKeyForm(scope) {
            ${skillFields()}`
         : ""
     }`;
-  openForm({ title: forAssistant ? "接入 AI 助理" : "让别的设备定时取备份", body, submit: "生成密钥" }, async () => {
+  openForm({ title: forAssistant ? "用密钥接入助理" : "让别的设备定时取备份", body, submit: "生成密钥" }, async () => {
     const download = forAssistant && skillDownload();
+    const mcp = forAssistant && `${origin($("skill-base").value.trim())}/mcp`;
     const { key } = await post("/keys", { scope, name: $("key-name").value, user_id: $("key-owner")?.value });
     const address = `${location.origin}/api/v1`;
     const command = `curl -fOJ -H "Authorization: Bearer ${key}" ${address}/admin/backup`;
     const [text, usage, label] = forAssistant
-      ? [key, "再下载 Skill，两样一起交给助理：Skill 教它怎么用，密钥让它连得上。", "复制密钥"]
+      ? [key, `再下载 Skill，两样一起交给助理：Skill 教它怎么用，密钥让它连得上。助理支持 MCP 的不用 Skill，地址填 ${escapeHtml(mcp)}，请求头填 Authorization: Bearer 加上密钥。`, "复制密钥"]
       : [command, "在那台设备上每天定时运行这条命令，密钥已经写在里面；文件存到运行时所在的文件夹，名字带日期。", "复制命令"];
     openModal(
       `
@@ -1595,6 +1628,7 @@ const ACTIONS = {
     await refresh();
   },
 
+  connect: openConnect,
   "new-key": openKeyForm,
   async "key-owner"(id, select) {
     try {
@@ -1608,7 +1642,8 @@ const ACTIONS = {
   "get-skill": openSkillForm,
   async "revoke-key"(id) {
     const key = state.keys.find((k) => k.id === Number(id));
-    if (!window.confirm(`停用「${key.name}」的密钥？它会立刻连不上，已经记的账不受影响。`)) return;
+    const what = key.origin === "oauth" ? `「${key.name}」` : `「${key.name}」的密钥`;
+    if (!window.confirm(`停用${what}？它会立刻连不上，已经记的账不受影响。`)) return;
     await del(`/keys/${id}`);
     showToast("已停用");
     await refresh();

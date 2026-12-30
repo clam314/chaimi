@@ -147,6 +147,24 @@ def _request_host_name(request: Request, trusted_proxy: bool) -> str:
         return ""
 
 
+def _requested_origin(request: Request, trusted_proxy: bool) -> tuple[str, str, str]:
+    """按请求头还原对方访问的网址，返回 (origin, scheme, hostname)。"""
+
+    def forwarded(name: str) -> str:
+        return request.headers.get(name, "").split(",")[0].strip() if trusted_proxy else ""
+
+    scheme = forwarded("X-Forwarded-Proto") or request.url.scheme
+    host = forwarded("X-Forwarded-Host") or request.headers.get("Host", "").strip() or request.url.netloc
+    return _normalize_origin_url(f"{scheme.lower()}://{host}")
+
+
+def public_origin(request: Request, settings: Settings) -> str:
+    """助理连过来用的网址，MCP 和登录授权拿它当自己的地址。反向代理没说是 https 的，看 .env 里写明的完整地址。"""
+    origin, _, hostname = _requested_origin(request, _is_trusted_proxy(request))
+    pinned, _, pinned_host = _normalize_origin_url(settings.webauthn_origin)
+    return pinned if pinned_host and pinned_host == hostname else origin
+
+
 def inspect_origin(request: Request, settings: Settings) -> OriginInfo:
     """
     判断当前访问地址能不能用通行密钥，以及对应的 rp_id 与 expected_origin。
@@ -175,11 +193,7 @@ def inspect_origin(request: Request, settings: Settings) -> OriginInfo:
             elif ref_scheme == "https" and _proxy_hides_host(req_host):
                 return OriginInfo(False, reason=HOST_HIDDEN)
         if not origin:
-            raw_proto = request.headers.get("X-Forwarded-Proto", "") if trusted else ""
-            proto = (raw_proto or request.url.scheme).split(",")[0].strip().lower()
-            forwarded_host = request.headers.get("X-Forwarded-Host") if trusted else ""
-            host_header = (forwarded_host or request.headers.get("Host") or request.url.netloc).split(",")[0].strip()
-            origin, scheme, hostname = _normalize_origin_url(f"{proto}://{host_header}")
+            origin, scheme, hostname = _requested_origin(request, trusted)
             if not origin:
                 return OriginInfo(False, reason="无法识别当前访问地址")
 

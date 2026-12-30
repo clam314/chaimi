@@ -7,7 +7,7 @@ from typing import Any
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 
-from app.auth import KEY_SCOPES, Actor, find_member, resolve_actor
+from app.auth import KEY_SCOPES, Actor, find_member, get_member, list_keys, resolve_actor
 from app.config import Settings
 from app.ledger import paid_cents
 
@@ -51,10 +51,18 @@ def require_admin(request: Request, *key_scopes: str) -> Actor:
 
 
 def assistant_names(conn: sqlite3.Connection) -> list[str]:
-    rows = conn.execute(
-        "SELECT name FROM access_keys WHERE scope = 'assistant' AND revoked_at = '' ORDER BY id"
-    ).fetchall()
-    return list(dict.fromkeys(r["name"] for r in rows))
+    """现在连得上的助理。登录授权已经断开的不算，否则截图会一直等它来认。"""
+    return list(dict.fromkeys(k["name"] for k in list_keys(conn) if k["scope"] == "assistant" and k["connected"]))
+
+
+def key_owner(conn: sqlite3.Connection, scope: str, user_id: Any) -> int | None:
+    """助理可以指定默认替谁记账；备份密钥和谁都无关。"""
+    if scope != "assistant" or user_id in (None, ""):
+        return None
+    member = get_member(conn, as_int(user_id, "user_id"))
+    if member["disabled_at"]:
+        raise HTTPException(status_code=409, detail=f"「{member['name']}」已停用，请选别人")
+    return member["id"]
 
 
 def recognizer(conn: sqlite3.Connection, settings: Settings) -> str:

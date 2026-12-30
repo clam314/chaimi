@@ -60,8 +60,10 @@ function passkeyUnavailableReason(webauthn, forInvite = false) {
 function finishSignInRedirect(welcomeKind = "") {
   forgetLegacyToken();
   if (welcomeKind && !isStandalone()) sessionStorage.setItem("jz_welcome", welcomeKind);
-  const next = new URLSearchParams(location.search).get("next");
-  location.replace(next === "admin" ? "/admin" : "/");
+  const next = new URLSearchParams(location.search).get("next") || "";
+  // 只回这两处，都是自己的页面。别的一律不认，免得有人拿登录页把人带去别的网站
+  if (next === "admin") location.replace("/admin");
+  else location.replace(next.startsWith("/oauth/authorize?") ? next : "/");
 }
 
 function renderAuth(mode, { sub, name = "", error = "", passwordLogin = authStatus.password_login, webauthn = authStatus.webauthn }) {

@@ -263,6 +263,14 @@ button, input, select, textarea {
 }
 .auth-footer .hint-text { margin: 0; line-height: 1.5; }
 
+/* 助理的授权页，由 app/oauth.py 输出 */
+.auth-brand-mark img { display: block; border-radius: 15px; }
+.auth-card a.btn-outline { display: block; text-decoration: none; }
+.consent-site strong { color: var(--ink); }
+.consent-form { margin-top: 16px; text-align: left; }
+.consent-form .hint-text { margin: 5px 2px 0; line-height: 1.5; }
+.consent-form .form-error { margin: 0 2px 12px; }
+
 /* 密码框右侧的“显示/隐藏” */
 .password-wrap { position: relative; }
 .password-wrap input { padding-right: 58px; }

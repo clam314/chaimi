@@ -28,6 +28,8 @@ jizhang/
 │   ├── ai_settings.py          # 管理后台里保存的模型配置 (data/ai.json)，保存后立即生效
 │   ├── admin_prefs.py          # 管理后台里保存的判定参数和备份计划 (data/preferences.json)，保存后立即生效
 │   ├── admin_stats.py          # 管理后台「支出统计」的数据：分类 × 月份、每月的固定 / 日常 / 大额构成。只读账本
+│   ├── mcp.py                  # MCP 服务端 (/mcp)：支持 MCP 的助理从这里进来，每个工具照原样调一次自己的 HTTP 接口
+│   ├── oauth.py                # 登录授权 (OAuth 2.1)：给填不了密钥的 MCP 助理登记、授权页、换和续通行证
 │   ├── assistant_skill/        # 写给助理看的 Skill：SKILL.md + references/，__init__.py 负责填地址、打包
 │   ├── ai_test.png             # 测试连接用的假账单截图，金额要和 ai.py 里的 _TEST_AMOUNT_CENTS 一致
 │   ├── ledger.py               # 业务规则层：金额/时间校验、商户识别、熟店记忆、重复与退款匹配、按商品拆开、删除/恢复/合并
@@ -76,6 +78,7 @@ jizhang/
     ├── test_business_rules.py  # 业务规则回归测试，每个用例对应一条“总支出必须算对”的规则
     ├── test_goods.py           # 一单里有几类商品：怎么拆，拆开后去重、退款、撤销还对不对
     ├── test_skill.py           # 给助理用的 Skill：格式、地址，提到的接口是不是都在
+    ├── test_mcp.py             # MCP 与登录授权测试：新旧两代协议、每个工具、授权全流程、授权码和通行证被盗用、停用后失效
     ├── test_ai_setup.py        # AI 接入方式测试：模型可不配/可换服务商、外部助理可替换、旧变量名兼容
     ├── test_accounts.py        # 账号、权限、操作记录、备份与升级测试；其中一条会遍历全部接口核对谁能调用
     ├── test_admin.py           # 管理后台测试：改名与停用、换模型、恢复备份、上传备份、操作记录筛选
@@ -99,7 +102,7 @@ jizhang/
 
 ## 3. 数据库 Schema 详解 (`app/db.py`)
 
-数据库默认位于 `DATA_DIR/jizhang.db`，共 13 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 8）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
+数据库默认位于 `DATA_DIR/jizhang.db`，共 16 张表。结构版本记在 `PRAGMA user_version`，对应 `db.SCHEMA_VERSION`（现在是 9）；启动时发现版本低，先由 `backup.open_database()` 原样备份，再在一个事务里升级。
 
 ### 3.1 `users`（家庭成员表）
 | 字段 | 类型 | 说明 |
@@ -203,8 +206,13 @@ jizhang/
 | `name` | `TEXT` | 显示名，如助理的名字 |
 | `key_hash` / `key_hint` | `TEXT` | 密钥的 SHA-256 与末 4 位。原文只在生成时返回一次 |
 | `user_id` | `INTEGER FK` | 助理没说是谁花的时候记给谁；为空则记给第一位成员 |
-| `origin` | `TEXT` | `app`（管理后台生成）或 `env`（从 `.env` 导入，最多一条，由 `sync_env_assistant()` 在启动时同步） |
+| `origin` | `TEXT` | `app`（管理后台生成）、`oauth`（登录授权接进来的，密钥原文谁也没有，只当助理的身份用）或 `env`（从 `.env` 导入，最多一条，由 `sync_env_assistant()` 在启动时同步） |
 | `last_used_at` / `revoked_at` | `TEXT` | 最近使用时间；停用时间，非空即失效 |
+
+**登录授权的三张表**，凭证同样只存 SHA-256，不进 `_LEDGER_TABLES`，恢复备份时不动：
+- `oauth_clients`：来登记过的助理程序和它的回调地址。谁都能登记，所以 `approved_at` 为空（管理员没点过允许）的只留一天、最多 500 个。
+- `oauth_codes`：授权码，5 分钟内有效，只能换一次。被用第二次时，它换出去的通行证全部作废。
+- `oauth_tokens`：通行证，`kind` 为 `access`（24 小时）或 `refresh`（90 天，每次续期重新算）。`key_id` 指向 `access_keys` 里的那个助理，停用它就全部失效。
 
 ### 3.9 `activity`（操作记录）
 | 字段 | 类型 | 说明 |
@@ -238,7 +246,7 @@ jizhang/
 ## 4. 关键模块与代码执行路径详解
 
 ### 4.1 谁来识别与模型调用 (`app/config.py` + `app/ai.py`)
-- **识别方 `api_common.recognizer()`**，由模型配置和启用中的助理密钥推导，不单独存储，生成或停用助理密钥立即生效：
+- **识别方 `api_common.recognizer()`**，由模型配置和现在连得上的助理推导（登录授权已经断开的不算），不单独存储，接入或停用助理立即生效：
 
   | 值 | 条件 | 行为 |
   | :--- | :--- | :--- |
@@ -296,7 +304,7 @@ jizhang/
 - 撤销导入时用 `ledger.forget_expense()` 整条删掉，这样改好文件还能再导一次。**其他账单一律软删除**，要留着参与去重。
 
 ### 4.7 身份、权限与操作记录 (`app/auth.py` + `app/api_common.py` + `app/activity.py`)
-- **`resolve_actor(request, db)`** 把请求头 `Bearer` 或 Cookie 里的凭证换成 `Actor`：登录会话是 `user`，访问密钥是 `assistant` 或 `backup`。
+- **`resolve_actor(request, db)`** 把请求头 `Bearer` 或 Cookie 里的凭证换成 `Actor`：登录会话是 `user`，访问密钥是 `assistant` 或 `backup`，登录授权换来的通行证算它所属的那个 `assistant`。
 - **放行**：每个接口开头调用 `require_actor(request)` 或 `require_admin(request)`。不写参数就只许真人操作，要对助理开放必须写明 `require_actor(request, "assistant")`，所以新接口默认对程序是关着的。
 - **记录**：写库用 `with db.session(actor) as conn:`。账单改动由数据库触发器记下前后内容（`EXPENSE_TRACKED` 里的字段变了才算），会话结束时统一写上操作者并归为一个 `batch`；分类、规则、账号类操作另外调用 `activity.log()` 写一句话。这种会话一开始就占住写锁，**里面不要等网络、不要算密码哈希、不要再开另一个会写库的会话**。
 - **恢复** `activity.undo()`：核对这批账单现在的样子和当时改完的样子完全一致，才还原到改动前；有一笔对不上就整批拒绝。连带改动（`also`）不影响总额，后来又被改过的留着不动。要能马上撤销的接口，用 `conn.batch()` 取到这次操作的编号一起返回。
@@ -304,6 +312,9 @@ jizhang/
 - **通行密钥** `app/webauthn.py`：`inspect_origin()` 判断当前地址能不能用，用不了要说清原因（IP、没有 HTTPS、反向代理没传 `Host`、换了域名）。挑战存在内存里，5 分钟过期、取出即删，每个来源最多留 30 个，免得外人不停地领，把家人正在用的挤掉。
 - **绑定的域名** `rp_id`：第一次绑定时锁定，存在 `preferences.json`，`.env` 的 `WEBAUTHN_RP_ID` 优先。**库里的通行密钥都要属于现在这个域名**，`has_admin()` 和关闭密码登录前的检查都靠这一点；所以 `login-link` 换域名时会清空旧的，删光通行密钥（停用的成员不算）且开着密码登录时自动解锁。
 - **scrypt 每次约 0.1 秒、16 MB**，一律通过 `in_password_thread()` 在单独的线程里算，不能占住事件循环。
+
+- **登录授权** `app/oauth.py`：只有管理员能点允许；网页来源不对的提交一律拒绝。回调地址必须和登记的完全一致（本机程序的端口可以变），必须用 PKCE S256。授权页要写清授权会交给哪个网站，`KNOWN_SITES` 只是让人看得懂，不影响能不能连。续期时**不换新的 refresh token**：谷歌会同时用同一个来续，换掉就断了。
+- **网址由 `webauthn.public_origin()` 决定**，登记、授权、`/mcp` 的 401 都靠它告诉助理去哪儿。反向代理没传 `Host` 或 `X-Forwarded-Proto` 时会给出错的地址，后台「接入助理」会检查并提醒。
 
 ### 4.8 备份与恢复 (`app/backup.py` + `app/restore.py`)
 - **备份**是 `snapshot()`：SQLite 在线备份到临时文件，检查通过才改成正式文件名。除了自动备份，升级前、恢复前、上传的各留最近 3 份，用文件名区分。
@@ -448,6 +459,18 @@ jizhang/
 | `POST` | `/backups/upload` | 管理员 | 请求体就是下载过的 `.zip` 或 `.db`，检查通过后加进清单，返回 `{name}`，不改账本 |
 | `GET` | `/admin/backup` | 管理员，或备份密钥 | 下载完整备份 `.zip`（账本 + 截图），目录结构和 `DATA_DIR` 一样；`?images=0` 只要账本 |
 
+**MCP 与登录授权** (`app/mcp.py`、`app/oauth.py`)，不在 `/api/v1` 下面，路径和返回都由协议规定
+
+| 方法 | 路径 | 谁能用 | 功能说明 |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/mcp` | 只有助理 | MCP（Streamable HTTP），只回普通 JSON，没有会话。`2026-07-28` 版每个请求自带版本，更早的先 `initialize`，都支持。只认请求头里的凭证，不认 Cookie；没带或失效返回 401，并指明去哪儿授权 |
+| `GET` | `/.well-known/oauth-protected-resource`、`/.well-known/oauth-authorization-server` | 公开 | 告诉助理去哪儿登记、授权、换通行证，后面带 `/mcp` 的也认 |
+| `POST` | `/oauth/register` | 公开 | 助理登记自己，返回 `client_id`。每分钟最多 60 次 |
+| `GET` / `POST` | `/oauth/authorize` | 管理员 | 授权页，没登录的先去登录再回来；`POST` 是点了允许或不允许 |
+| `POST` | `/oauth/token`、`/oauth/revoke` | 登记过的助理 | 拿授权码换通行证、续期；作废通行证 |
+
+MCP 的工具在进程内用 `httpx.ASGITransport` 调 `/api/v1`，所以权限、规则和报错都不用另写一遍；`mcp.py` 只管协议、检查参数、把结果收短。加工具就在 `TOOLS` 里加一个，测试会要求每个工具都试过。
+
 ### 4.12 后台里能调的参数 (`app/admin_prefs.py`)
 - 转账核对界线、大额界线、存疑转正时长、家人互转备注词和备份计划，都是 `Settings` 里的字段，用的地方一律读 `settings`，**不要再写成常量**，页面上的说明文字也要用接口给的数。
 - 存在 `data/preferences.json`，不进账本，所以恢复备份不会冲掉。只写保存过的那一类：只改过备份计划的，家人互转备注词仍旧听 `.env` 的。
@@ -470,7 +493,7 @@ jizhang/
 8. **留痕守则**：写库一律用 `db.session(actor)`，不能省掉 `actor`，否则操作记录里只会显示“直接改库”。会话里不做耗时的事。一次改动很多笔的接口要能整批撤销：返回 `conn.batch()`，账单以外的改动写进 `log(…, also=[…])`。
 9. **改表结构守则**：改了 `db.py` 里的表，要把 `SCHEMA_VERSION` 加一、在 `ADDED_COLUMNS` 或 `_migrate()` 里写好旧库怎么升，这样升级前才会自动备份。给 `expenses` 加了影响总额或归属的字段，要同时加进 `EXPENSE_TRACKED` 或 `EXPENSE_SNAPSHOT`，否则恢复时会漏掉它。
 10. **不打扰守则**：漏记提示、待核对都只在人打开网页或问起时出现，不推送。漏记提示宁可少提，加新的提示之前先想清楚会不会误报。
-11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`，改动运转全景时补充 `test_flow.py`，改动按商品拆开时补充 `test_goods.py`。**助理用得到的接口变了，要一并改 `app/assistant_skill/`**，`test_skill.py` 会核对里面提到的接口。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
+11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`，改动运转全景时补充 `test_flow.py`，改动按商品拆开时补充 `test_goods.py`。改动 MCP 和登录授权时补充 `test_mcp.py`。**助理用得到的接口变了，要一并改 `app/assistant_skill/` 和 `app/mcp.py`**，`test_skill.py` 会核对里面提到的接口。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
    ```bash
    for f in web/*.js; do node --input-type=module --check < "$f" || echo "$f 有语法错误"; done
    .venv/bin/python tests/test_e2e.py
@@ -483,4 +506,5 @@ jizhang/
    .venv/bin/python tests/test_flow.py
    .venv/bin/python tests/test_goods.py
    .venv/bin/python tests/test_skill.py
+   .venv/bin/python tests/test_mcp.py
    ```

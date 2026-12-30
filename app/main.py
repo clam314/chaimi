@@ -21,7 +21,7 @@ from starlette.responses import FileResponse, JSONResponse, Response, StreamingR
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from app import activity, admin_prefs, ai_settings, api_accounts, api_admin, api_inbox, api_tidy
+from app import activity, admin_prefs, ai_settings, api_accounts, api_admin, api_inbox, api_tidy, mcp, oauth
 from app.ai import AIUnavailableError, reclassify_expenses_with_ai
 from app.api_common import (
     as_int,
@@ -1395,6 +1395,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
         Route("/api/v1/changes/{batch:int}", api_activity_detail, methods=["GET"]),
         Route("/api/v1/changes/{batch:int}/undo", api_activity_undo, methods=["POST"]),
         Route("/api/v1/uploads/{rel_path:path}", api_serve_upload, methods=["GET"]),
+        *mcp.ROUTES,
+        *oauth.ROUTES,
     ]
 
     WEB_DIR.mkdir(parents=True, exist_ok=True)

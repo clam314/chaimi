@@ -1,7 +1,7 @@
 """
 身份与凭证：通行密钥、成员密码、设备登录、一次性链接、访问密钥，以及登录防爆破。
 
-所有凭证只在生成的那一刻能看到原文，库里一律只存哈希。接口在 api_accounts.py，权限检查在 api_common.py。
+所有凭证只在生成的那一刻能看到原文，库里一律只存哈希。接口在 api_accounts.py，权限检查在 api_common.py，助理的登录授权在 oauth.py。
 """
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class Actor:
         return self.kind == "user" and self.role == "admin"
 
 
-def _after(**delta: int) -> str:
+def time_after(**delta: int) -> str:
     return (datetime.now(CST) + timedelta(**delta)).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -445,7 +445,7 @@ def create_session(conn: sqlite3.Connection, user_id: int, device: str) -> str:
         INSERT INTO auth_tokens (token_hash, user_id, device_label, last_seen_at, expires_at, created_at)
         VALUES (?, ?, ?, ?, ?, ?)
         """,
-        (hash_token(raw), user_id, device[:60], now, _after(days=SESSION_DAYS), now),
+        (hash_token(raw), user_id, device[:60], now, time_after(days=SESSION_DAYS), now),
     )
     return raw
 
@@ -496,7 +496,7 @@ def create_invite(
 
     passkey_only：发给自己的链接只能绑通行密钥，不能设密码。否则拿到一台登录着的手机，不用旧密码就能改密码。
     """
-    raw, expires, now = "jz_i_" + secrets.token_urlsafe(24), _after(hours=INVITE_HOURS), now_cst_str()
+    raw, expires, now = "jz_i_" + secrets.token_urlsafe(24), time_after(hours=INVITE_HOURS), now_cst_str()
     conn.execute("DELETE FROM invites WHERE expires_at <= ? OR name = ? OR user_id = ?", (now, name, user_id))
     conn.execute(
         "INSERT INTO invites (token_hash, user_id, name, passkey_only, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -561,13 +561,18 @@ def create_key(
 
 
 def list_keys(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """origin: app（后台生成的密钥）| env（写在 .env 里的）| oauth（登录授权接进来的）。connected 为假的是授权过期了，要重新连。"""
     rows = conn.execute(
         """
-        SELECT id, scope, name, key_hint, user_id, origin, last_used_at, created_at FROM access_keys
-        WHERE revoked_at = '' ORDER BY id
-        """
+        SELECT id, scope, name, key_hint, user_id, origin, last_used_at, created_at,
+               origin != 'oauth' OR EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.key_id = k.id AND t.expires_at > ?1)
+                   OR EXISTS (SELECT 1 FROM oauth_codes c WHERE c.key_id = k.id AND c.used_at = '' AND c.expires_at > ?1)
+                   AS connected
+        FROM access_keys k WHERE revoked_at = '' ORDER BY id
+        """,
+        (now_cst_str(),),
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [{**dict(r), "connected": bool(r["connected"])} for r in rows]
 
 
 def get_key(conn: sqlite3.Connection, key_id: int) -> sqlite3.Row:
@@ -625,7 +630,7 @@ def resolve_actor(request: Request, db: Database) -> Actor | None:
     raw = extract_raw_token(request)
     if not raw:
         return None
-    digest, now, stale = hash_token(raw), now_cst_str(), _after(minutes=-SEEN_INTERVAL_MINUTES)
+    digest, now, stale = hash_token(raw), now_cst_str(), time_after(minutes=-SEEN_INTERVAL_MINUTES)
     with db.session() as conn:
         user = conn.execute(
             """
@@ -639,7 +644,16 @@ def resolve_actor(request: Request, db: Database) -> Actor | None:
                 conn.execute("UPDATE auth_tokens SET last_seen_at = ? WHERE token_hash = ?", (now, digest))
             return Actor("user", user["name"], user["id"], user["id"], user["name"], user["role"], digest[:16])
 
-        key = conn.execute("SELECT * FROM access_keys WHERE key_hash = ? AND revoked_at = ''", (digest,)).fetchone()
+        # 助理手里的，可能是密钥，也可能是登录授权换来的通行证
+        key = conn.execute(
+            """
+            SELECT * FROM access_keys WHERE revoked_at = '' AND (
+                key_hash = ?1
+                OR id = (SELECT key_id FROM oauth_tokens WHERE token_hash = ?1 AND kind = 'access' AND expires_at > ?2)
+            )
+            """,
+            (digest, now),
+        ).fetchone()
         if not key:
             return None
         if key["last_used_at"] < stale:

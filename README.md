@@ -50,11 +50,15 @@
    - 没列具体商品的支付账单（如微信账单列表），若命中商户记忆规则（如 `特来电 → 车与交通`，或带金额条件的 `物业 ≤ ¥70 → 停车费`），**直接按规则归类，不听模型瞎猜**；看清了商品明细的订单则按实际买的东西归类，不被商户规则生硬覆盖；
    - 常规消费直接入账；只有“只写了拼多多/超市名看不出买啥”会贴个轻标（默认 72 小时不管自动消标保持现状），“向陌生个人转账满 `¥200`（可在后台调）”则暂挂起防总额虚高。
 
-### 2. 接入你自己的外部 AI 助理（Agent）：下载 Skill + 密钥即插即用
+### 2. 接入你自己的外部 AI 助理（Agent）：MCP 填个网址就能连，也能用 Skill + 密钥
 
-柴米不内置聊天机器人外壳，而是提供了标准 HTTP 接口与一键生成的 **Agent Skill 包**。不管你家里用的是常驻智能体、OpenClaw、Claude / GPT Agent、Dify、Coze、n8n 还是自己搭的微信/Telegram/语音机器人，**3 步就能接进来**（详见 [`ASSISTANT_SKILL.md`](./ASSISTANT_SKILL.md)）：
+柴米不内置聊天机器人外壳，而是让你已经在用的助理连进来，有两种接法（详见 [`ASSISTANT_SKILL.md`](./ASSISTANT_SKILL.md)）：
 
-1. 在后台 `/admin#ai` 点 **「接入助理」**，起个名字、选好没指明是谁花时默认记给谁，复制生成的一次性密钥；
+**支持 MCP 的助理**（Gemini、Claude、ChatGPT 的自定义应用或连接器，各种编程工具）：在助理里填上 `https://你的域名/mcp`，客户端 ID 和密钥留空，按提示登录柴米、点「允许」就接好了。只能填请求头的，用下面的密钥，写成 `Authorization: Bearer <密钥>`。
+
+**其他助理**（常驻智能体、OpenClaw、Dify、Coze、n8n，自己搭的微信/Telegram/语音机器人）：用标准 HTTP 接口加一键生成的 **Agent Skill 包**，3 步接进来：
+
+1. 在后台 `/admin#ai` 点 **「接入助理」→「用密钥接入」**，起个名字、选好没指明是谁花时默认记给谁，复制生成的一次性密钥；
 2. 点旁边的 **「下载 Skill」**，填好助理能访问到的服务地址（云端助理填公网 `https` 地址），按平台支持情况选下载 **Skill 包（`.zip`，符合通用 [Agent Skills](https://agentskills.io/specification) 规范）** 或 **单文件说明书（`.md`）**；
 3. 把 **Skill** 和 **密钥** 一起交给助理即可（可同时接多个助理各用各的密钥，随时单独停用；助理密钥被服务端锁死权限，只能记账、查账、核对和拉取待识图，碰不到成员管理、规则配置与备份）。
 
@@ -183,7 +187,7 @@ docker compose logs jizhang   # 找到日志里的 8 位「首次设置口令」
 >     reverse_proxy 127.0.0.1:8000
 > }
 > ```
-> 用 **Nginx** 时要自己加上这几行（不传 `Host` 用不了通行密钥；不传 `X-Forwarded-For`，防密码试错限流会把所有访问当成同一个 IP）：
+> 用 **Nginx** 时要自己加上这几行（不传 `Host` 用不了通行密钥；不传 `Host` 或 `X-Forwarded-Proto`，Gemini 这类要登录授权的助理连不上；不传 `X-Forwarded-For`，防密码试错限流会把所有访问当成同一个 IP）：
 > ```nginx
 > client_max_body_size 20m;
 > location / {
@@ -261,11 +265,11 @@ git pull && docker compose up -d --build
 
 ## 📚 文档与开发说明
 
-- **[`ASSISTANT_SKILL.md`](./ASSISTANT_SKILL.md)**：怎么把外部语音音箱、聊天机器人接进来（写给助理直接加载的 Skill 可在管理后台下载，模板原文在 [`app/assistant_skill/`](./app/assistant_skill/)）。
+- **[`ASSISTANT_SKILL.md`](./ASSISTANT_SKILL.md)**：怎么把 Gemini、Claude、语音音箱、聊天机器人接进来（写给助理直接加载的 Skill 可在管理后台下载，模板原文在 [`app/assistant_skill/`](./app/assistant_skill/)）。
 - **[`docs/REQUIREMENTS.md`](./docs/REQUIREMENTS.md)**：业务边界、收件箱状态流转、拆单与去重/退款抵扣细则（想让其他 AI 接着改代码可以先喂这篇）。
 - **[`docs/CODE_GUIDE.md`](./docs/CODE_GUIDE.md)**：目录结构、SQLite 表与触发器设计、全量 API 速查表。
 
-运行语法检查与 10 套回归测试：
+运行语法检查与 11 套回归测试：
 
 ```bash
 for f in web/*.js; do node --check "$f" || exit 1; done
@@ -273,6 +277,7 @@ for f in web/*.js; do node --check "$f" || exit 1; done
 .venv/bin/python tests/test_business_rules.py
 .venv/bin/python tests/test_goods.py
 .venv/bin/python tests/test_skill.py
+.venv/bin/python tests/test_mcp.py
 .venv/bin/python tests/test_ai_setup.py
 .venv/bin/python tests/test_accounts.py
 .venv/bin/python tests/test_admin.py

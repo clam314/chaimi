@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 CST = timezone(timedelta(hours=8))
 
 # 改了表结构就加一：服务启动时据此判断要不要先备份、再升级
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 
 def now_cst_str() -> str:
@@ -199,6 +199,38 @@ CREATE TABLE IF NOT EXISTS access_keys (
     last_used_at TEXT NOT NULL DEFAULT '',
     revoked_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
+);
+
+-- 用登录授权接进来的助理（Gemini 这类只认 OAuth 的），见 oauth.py。助理本身是 access_keys 里 origin = 'oauth' 的一行，
+-- 停用那一行，它手里的通行证就都不认了。client 是助理的服务器自己来登记的，approved_at 为空的还没有人允许过，过一天就清掉
+CREATE TABLE IF NOT EXISTS oauth_clients (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    secret_hash TEXT NOT NULL DEFAULT '',
+    redirect_uris TEXT NOT NULL,
+    approved_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+-- 点了允许后交给助理的一次性授权码，几分钟内换成通行证
+CREATE TABLE IF NOT EXISTS oauth_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE,
+    key_id INTEGER NOT NULL REFERENCES access_keys(id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    challenge TEXT NOT NULL,
+    used_at TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL
+);
+
+-- 通行证。kind: access（带着它来访问）| refresh（用它换新的 access）。code_hash 是由哪个授权码换来的，收回时一起收回
+CREATE TABLE IF NOT EXISTS oauth_tokens (
+    token_hash TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    client_id TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE,
+    key_id INTEGER NOT NULL REFERENCES access_keys(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL
 );
 
 -- 操作记录。topic: expense（账单改动，由触发器写入）| ledger（分类与规则）| account（成员、设备、密钥、备份）

@@ -1,7 +1,7 @@
 """
 给 AI 助理用的 Skill（SKILL.md 是通用格式，见 agentskills.io）：教它怎么记账、查账、每晚复核、代为识别截图。
 
-说明书就是同目录下的几个 .md，改接口时一并更新。下载时把里面的 {{BASE_URL}} 换成这台服务器的地址。
+说明书就是同目录下的几个 .md，改接口时一并更新；用 MCP 连的助理看不到它，规矩另写在 app/mcp.py 里，也要一起改。下载时把里面的 {{BASE_URL}} 换成这台服务器的地址。
 """
 from __future__ import annotations
 
