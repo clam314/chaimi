@@ -539,8 +539,11 @@ export async function renderAccountCards() {
   );
 
   if (isAdmin) {
-    const backup = await api("/api/v1/backups").catch((err) => ({ error: err.message }));
-    const [problem] = adminProblems(backup, state.ai);
+    const [backup, review] = await Promise.all([
+      api("/api/v1/backups").catch((err) => ({ error: err.message })),
+      api("/api/v1/review").catch(() => ({})), // 读不到就先不提醒，别的照常显示
+    ]);
+    const [problem] = adminProblems(backup, state.ai, review);
     rows.push(
       {
         title: "管理后台",

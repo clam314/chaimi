@@ -53,7 +53,7 @@ Object.assign(state, {
   memberAuth: null,
   keys: [],
   models: null, // { slots: { main, fallback }, problems, saved, env_available }
-  review: null, // 每晚复核：{ by, time, last, error, running, assistants }，last 是识别模型的，助理各记各的
+  review: null, // 每晚复核：{ by, time, last, error, running, assistants, problem }，last 是识别模型的，助理各记各的
   modelTests: {}, // main / fallback -> 最近一次“测试连接”的结果
   backup: null,
   showAllBackups: false,
@@ -240,7 +240,7 @@ function stuckJobs() {
 }
 
 function renderOverview() {
-  const { backup, toReview, ai } = state;
+  const { backup, toReview, ai, review } = state;
   const oldest = (items) => when(items.map((x) => x.created_at).sort()[0]);
   const tile = (label, value, hint, { href = "", action = "", isWarn = false, isPending = false } = {}) => `
     <div class="tile ${isWarn ? "is-warn" : ""}">
@@ -266,7 +266,7 @@ function renderOverview() {
 
   const top = [
     pageHead("概览"),
-    ...adminProblems(backup, ai).map(
+    ...adminProblems(backup, ai, review).map(
       (p) => `<a class="notice is-alert" href="#${p.section}">${escapeHtml(p.text)}<span class="notice-go">去看看</span></a>`
     ),
     `<div class="tiles is-slim">
@@ -673,7 +673,7 @@ const REVIEWERS = { assistant: "AI 助理", model: "识别模型", off: "关闭"
 
 /** 复核做到哪了，没人在做的要说出来 */
 function reviewProgress() {
-  const { by, time, last, error, running, assistants } = state.review;
+  const { by, time, last, error, running, assistants, problem } = state.review;
   if (by === "off") return "";
   const line = (text, isAlert = false) => `<p class="hint-text card-note ${isAlert ? "is-alert" : ""}">${text}</p>`;
   if (by === "assistant") {
@@ -688,7 +688,7 @@ function reviewProgress() {
         button("看它的操作", "log-of", `assistant:${a.id}`)
       )
     );
-    return visits.join("") + (absent ? line(`${absent}没有来复核过`) : "");
+    return visits.join("") + (problem ? line(escapeHtml(problem), true) : "") + (absent ? line(`${absent}没有来复核过`) : "");
   }
   if (!state.models.slots.main && !state.models.slots.fallback) return line("识别模型已经不用了，现在没有人在复核", true);
   if (running) return line("正在复核…");

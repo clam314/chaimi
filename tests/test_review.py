@@ -135,6 +135,60 @@ async def test_each_assistant_is_shown_with_what_it_did():
         assert "小管家" not in await seen(), "停用的不再列"
 
 
+async def test_nobody_doing_it_is_a_problem():
+    async with env() as e:
+        reviewer = e.app.state.reviewer
+
+        async def problem() -> str:
+            return (await e.req("GET", "/review", 200))["problem"]
+
+        def ago(hours: float) -> str:
+            return review._text(datetime.now(CST) - timedelta(hours=hours))
+
+        def connected(hours: float) -> None:
+            with e.app.state.db.session() as conn:
+                conn.execute("UPDATE access_keys SET created_at = ?", (ago(hours),))
+
+        assert await problem() == "", "刚接上的，先等它一晚"
+        connected(31)
+        assert await problem() == "每晚复核没有人做：「AI 助理」还没有来过"
+        reviewer._note(switched_at=ago(5))
+        assert await problem() == "", "刚换过来的，也等一晚"
+        reviewer._note(switched_at=ago(50))
+
+        new = (await e.req("POST", "/keys", 201, json={"name": "音箱"}))["id"]
+        connected(72)
+        assert "「AI 助理」「音箱」都还没有来过" in await problem()
+        await e.req("GET", "/review-queue", 200, params={"recent_days": 2}, headers=e.assistant)
+        assert await problem() == "", "有一个在做就行"
+        main = next(iter(reviewer._visits()))
+        reviewer._note(visits={main: ago(29)})
+        assert await problem() == "", "晚几个小时来不算漏"
+        last = ago(31)
+        reviewer._note(visits={main: last, str(new): ago(60)})
+        assert await problem() == f"每晚复核停了：「AI 助理」{last[5:16]} 来过以后，没有助理再来", "来过又停了的，说最近的那个"
+
+        for key in (main, new):
+            await e.req("DELETE", f"/keys/{key}", 200)
+        assert await problem() == "每晚复核没有人做：现在没有接助理"
+        reviewer.settings.review_state_path.unlink()
+        assert await problem() == "", "从来没接过助理、也没选过的，不用一直提醒"
+
+        await e.images([bill(at(0, "08:00"), 10, "", "甲")])
+        await by_model(e)
+        assert await problem() == "", "还没到点"
+        with model_says(error=ValueError("坏了")):
+            await e.req("POST", "/review/run", 503)
+        assert (await problem()).startswith("每晚复核上次没做成：")
+        await run_now(e)
+        assert await problem() == "", "做成了就不提醒了"
+        with patch.object(reviewer.settings, "ai_models", []):
+            assert "识别模型已经不用了" in await problem()
+        reviewer.last_error = "坏了"
+        await e.req("PUT", "/review", 200, json={"by": "off"})
+        assert await problem() == "", "自己关掉的不提醒"
+
+
 async def test_the_model_fixes_what_is_clear_and_asks_about_the_rest():
     async with env() as e:
         await e.manual(89, at(0, "11:00"), note="插排", category_name="居家百货")

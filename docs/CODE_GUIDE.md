@@ -262,7 +262,7 @@ jizhang/
 - **入口函数**：`parse_with_ai(settings, reference_time, categories, image_file, raw_text)`，**一次只识别一张截图或一句话**；多图由 `InboxProcessor` 逐张调用（并发 3）。
 - **调用链**：`_ask_models` 按顺序逐个尝试 → `_call_model` 按协议分发，瞬时故障重试 1 次，4xx 直接换下一个 → `_call_gemini`（`generateContent` + `responseSchema`）或 `_call_openai_compatible`（`chat/completions` + Base64 Data URI）。
 - **兼容差异的处理**：各家对 OpenAI 格式的支持程度不同，因此不发送 `temperature`；`response_format` 被 400/422 拒绝时去掉重发并记住；`_parse_json_reply` 容忍代码围栏、`<think>` 与客套话；结构不对（缺 `items`）算该模型失败，不能当成“没有账单”。
-- **每晚复核 (`app/review.py`)**：由谁来做是 `settings.review_by`（`assistant` / `model` / `off`），规则见 REQUIREMENTS 3.6。`Reviewer` 只在 `model` 时干活：`_to_check()` 挑出没有人定过的，`review_bills_with_ai()` 只提意见，`_apply()` 核对后在一次操作里落库。上次什么时候做的存在 `data/review.json`，不进账本。助理来没来过，是从它带着 `recent_days` 调 `/review-queue` 看出来的，按密钥分开记；来了以后一小时内算同一趟，那一趟改了几笔从操作记录里数，只点了“确认”、账本身没变的不算。
+- **每晚复核 (`app/review.py`)**：由谁来做是 `settings.review_by`（`assistant` / `model` / `off`），规则见 REQUIREMENTS 3.6。`Reviewer` 只在 `model` 时干活：`_to_check()` 挑出没有人定过的，`review_bills_with_ai()` 只提意见，`_apply()` 核对后在一次操作里落库。上次什么时候做的存在 `data/review.json`，不进账本。助理来没来过，是从它带着 `recent_days` 调 `/review-queue` 看出来的，按密钥分开记；来了以后一小时内算同一趟，那一趟改了几笔从操作记录里数，只点了“确认”、账本身没变的不算。没人在做的由 `_problem()` 写成一句话，后台首页和手机设置页都从 `adminProblems()` 里显示它。
 - **模型给的值一个都不能信**：`normalize_parsed_items()` 逐行收拾。金额带着 `¥`、逗号、“元”也认，超过 `ledger.MAX_BILL_CENTS` 的当成没读到金额，跳过那一行；日期不存在或年份离谱的，按提交那天算；切成半个的 emoji 去掉，它存不进数据库。一行坏了不能连累同一张图里的其他行。
 - **全部失败 (`AIUnavailableError`)**：由 `InboxProcessor.process_job` 捕获并将任务置为 `waiting_retry`。对外错误信息一律经 `describe_ai_error()` 脱敏，不要直接输出 `str(exc)`；密钥只放请求头。
 
@@ -449,7 +449,7 @@ jizhang/
 | `GET` | `/ai` | 管理员 | 主模型和备用模型的配置（密钥只给末 4 位）、配置问题、是否以后台保存的为准 |
 | `PUT` / `DELETE` | `/ai/{slot}` | 管理员 | `slot` 为 `main` 或 `fallback`。`PUT` 保存 `{protocol, base_url, model, api_key}`，立即生效；`DELETE` 不再使用这一个 |
 | `POST` | `/ai/{slot}/test` | 管理员 | 用假账单截图试一遍，返回 `{ok, message, seconds}`，不保存 |
-| `GET` / `PUT` | `/review` | 管理员 | 每晚复核：由谁来做 `by`（`assistant` / `model` / `off`）、几点、识别模型上次的结果 `last`、没做成的原因 `error`、每个助理上次来的时间和改了几笔 `assistants`。`PUT` 传 `{by}`，没配识别模型时选 `model` 返回 409 |
+| `GET` / `PUT` | `/review` | 管理员 | 每晚复核：由谁来做 `by`（`assistant` / `model` / `off`）、几点、识别模型上次的结果 `last`、没做成的原因 `error`、每个助理上次来的时间和改了几笔 `assistants`、没有人在做时要提醒的话 `problem`（没事是空的）。`PUT` 传 `{by}`，没配识别模型时选 `model` 返回 409 |
 | `POST` | `/review/run` | 管理员 | 现在就让识别模型看一遍最近两天的，看完才返回。不是由它来做时返回 409，没做成返回 503 |
 | `DELETE` | `/ai` | 管理员 | 删掉后台保存的配置，改回用 `.env` 里的 |
 | `GET` / `POST` | `/backups` | 管理员 | 备份清单、上次备份时间、失败原因、上次存到别处的时间；立即备份 |

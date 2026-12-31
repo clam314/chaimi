@@ -104,11 +104,12 @@ export async function signOut() {
 /* ================= 服务器状况 ================= */
 
 /** 要管理员处理的问题。手机设置页的入口只提醒第一件，管理后台首页全部列出。section 是后台里对应的栏目。 */
-export function adminProblems(backup, ai) {
+export function adminProblems(backup, ai, review) {
   const found = ai.problems.map((p) => ({ section: "ai", text: `AI 配置有问题：${p}` }));
   if (backup.error) found.unshift({ section: "backup", text: `上次备份失败：${backup.error}` });
   else if (backup.last_at && isBackupLate(backup))
     found.unshift({ section: "backup", text: `${when(backup.last_at)} 之后没有再备份成` });
+  if (review.problem) found.push({ section: "ai", text: review.problem });
   return found;
 }
 

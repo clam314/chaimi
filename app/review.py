@@ -30,6 +30,7 @@ REVIEW_ACTOR = Actor("system", "每晚复核")
 START = (21, 30)
 CHECK_INTERVAL_SECONDS = 300
 RETRY_AFTER = timedelta(hours=1)
+ABSENT = timedelta(hours=30)  # 每晚来一次的，隔了这么久还没再来，就是漏了一晚
 VISIT = timedelta(hours=1)  # 助理来一趟算这么久：这段时间里再来看也是同一趟，动过的账都算这一趟处理的
 RECENT = timedelta(days=2)
 LOOK_BACK = timedelta(days=7)  # 停了很久才又开，最多往回看这么久，不去翻老账
@@ -156,7 +157,9 @@ class Reviewer:
                         """,
                         (key["id"], came_at, _text(datetime.fromisoformat(came_at) + VISIT)),
                     ).fetchone()[0]
-                out.append({"id": key["id"], "name": key["name"], "came_at": came_at, "changed": changed})
+                out.append(
+                    {"id": key["id"], "name": key["name"], "created_at": key["created_at"], "came_at": came_at, "changed": changed}
+                )
         return sorted(out, key=lambda a: a["came_at"], reverse=True)
 
     def switched(self) -> None:
@@ -165,14 +168,37 @@ class Reviewer:
         self._note(switched_at=now_cst_str())
 
     def status(self) -> dict[str, Any]:
+        assistants = self._assistants()
         return {
             "by": self.settings.review_by,
             "time": "{:02d}:{:02d}".format(*START),
             "last": self._read().get("last"),
-            "assistants": self._assistants(),
+            "assistants": assistants,
             "error": self.last_error,
             "running": self.running,
+            "problem": self._problem(assistants),
         }
+
+    def _problem(self, assistants: list[dict[str, Any]]) -> str:
+        """该有人复核却没人做的，说清是怎么回事，后台首页和手机设置页照着提醒。没事、关掉了的是空的。"""
+        if self.settings.review_by == "model":
+            if not self.settings.ai_models:
+                return "每晚复核没有人做：识别模型已经不用了"
+            return f"每晚复核上次没做成：{self.last_error}" if self.last_error else ""
+        if self.settings.review_by != "assistant":
+            return ""
+        switched_at = self._read().get("switched_at", "")
+        if not assistants:  # 默认就是交给助理，从来没接过助理的人不用一直提醒
+            return "每晚复核没有人做：现在没有接助理" if switched_at or self._visits() else ""
+        # 刚接上、刚换过来的，先等它一晚。接了几个的，有一个在做就行
+        latest = max([switched_at, *(a["came_at"] or a["created_at"] for a in assistants)])
+        if latest > _text(datetime.now(CST) - ABSENT):
+            return ""
+        last = assistants[0]  # 最近来过的排在最前
+        if last["came_at"]:
+            return f"每晚复核停了：「{last['name']}」{last['came_at'][5:16]} 来过以后，没有助理再来"
+        names = "".join(f"「{a['name']}」" for a in assistants)
+        return f"每晚复核没有人做：{names}{'都' if len(assistants) > 1 else ''}还没有来过"
 
     # === 由识别模型来做 ===
 
