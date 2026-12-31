@@ -258,6 +258,7 @@ label:is(.btn-primary, .btn-outline, .btn-mini):has(:focus-visible) {
 }
 .rule-row:has(+ .card-note) { border-bottom: none; } /* 说明自己带着一条虚线 */
 .field-group .hint-text { margin: 5px 2px 0; }
+.review-by { margin-bottom: 13px; }
 
 .notice {
   display: flex;

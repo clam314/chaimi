@@ -550,22 +550,20 @@ def delete_expense(conn: sqlite3.Connection, expense_id: int, refund_at: str = "
         """,
         (exp["status"], exp["review_kind"], exp["refund_at"], now_cst_str(), expense_id),
     )
+    asked = "(status = 'pending_confirm' OR needs_review = 1) AND review_kind = 'duplicate'"  # 后一种已经计入，只是问一句
     left = next((b for b in payment_of(conn, exp) if b["id"] != expense_id and b["status"] != "deleted"), None)
     if left:  # 同一单里还有别的商品留着：疑似和这一单重复的改为对照剩下的，不能放行，否则整单又算了一遍
         conn.execute(
-            """
-            UPDATE expenses SET duplicate_of_id = ?
-            WHERE duplicate_of_id = ? AND status = 'pending_confirm' AND review_kind = 'duplicate'
-            """,
-            (left["id"], expense_id),
+            f"UPDATE expenses SET duplicate_of_id = ? WHERE duplicate_of_id = ? AND {asked}", (left["id"], expense_id)
         )
     elif exp["review_kind"] == "refund":
         # 因为整笔退款而移除的：疑似同一笔的那条不能跟着放行，否则退掉的钱又算回来了
         conn.execute(
-            """
+            f"""
             UPDATE expenses SET review_kind = 'refund', refund_at = ?, updated_at = ?,
-                review_reason = '疑似同一笔的那条已按全额退款移除，这条也没有计入，请确认是不是退了'
-            WHERE duplicate_of_id = ? AND status = 'pending_confirm' AND review_kind = 'duplicate'
+                review_reason = '疑似同一笔的那条已按全额退款移除，这条' ||
+                    CASE status WHEN 'active' THEN '目前仍计入' ELSE '也没有计入' END || '，请确认是不是退了'
+            WHERE duplicate_of_id = ? AND {asked}
             """,
             (exp["refund_at"], now_cst_str(), expense_id),
         )
@@ -608,6 +606,14 @@ def _release_duplicates(conn: sqlite3.Connection, expense_id: int) -> None:
         SET status = 'active', needs_review = 1, review_kind = 'released',
             review_reason = '原先疑似重复的那笔已删除，这笔已改为正式计入', updated_at = ?
         WHERE duplicate_of_id = ? AND status = 'pending_confirm' AND review_kind = 'duplicate'
+        """,
+        (now_cst_str(), expense_id),
+    )
+    # 本来就已经计入、只是问一句是不是记重了的：另一笔没了，也就不用问了
+    conn.execute(
+        """
+        UPDATE expenses SET needs_review = 0, review_kind = '', review_reason = '', updated_at = ?
+        WHERE duplicate_of_id = ? AND status = 'active' AND needs_review = 1 AND review_kind = 'duplicate'
         """,
         (now_cst_str(), expense_id),
     )

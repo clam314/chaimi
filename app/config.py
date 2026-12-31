@@ -183,6 +183,7 @@ class Settings:
     large_transfer_yuan: int = 200
     major_expense_yuan: int = 300
     review_expire_hours: int = 72
+    review_by: str = "assistant"  # 每晚复核由谁来做：assistant | model | off，见 review.py
     password_login_enabled: bool = field(
         default_factory=lambda: _env("PASSWORD_LOGIN_ENABLED", "true").lower() not in ("0", "false", "no", "off")
     )
@@ -245,6 +246,10 @@ class Settings:
     @property
     def prefs_path(self) -> Path:
         return self.data_dir / "preferences.json"
+
+    @property
+    def review_state_path(self) -> Path:
+        return self.data_dir / "review.json"
 
     @property
     def uploads_dir(self) -> Path:

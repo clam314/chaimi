@@ -242,6 +242,7 @@ ADMIN_ONLY = {
     "GET /preferences", "PUT /preferences",
     "PUT /auth/policy",
     "POST /storage/cleanup",
+    "GET /review", "PUT /review", "POST /review/run",
     "GET /flow", "GET /flow/news",
     "GET /members", "POST /members/invites", "DELETE /members/invites/1", "PATCH /members/1",
     "GET /keys", "POST /keys", "PATCH /keys/1", "DELETE /keys/1",

@@ -26,7 +26,7 @@ jizhang/
 │   ├── webauthn.py             # WebAuthn (Passkey) 协议层：来源与域名校验、一次性挑战管理、CBOR/COSE 公钥解析与签名验证
 │   ├── ai.py                   # 模型调用层：Gemini / OpenAI 兼容两种协议、按配置顺序切换 + 历史重分类批处理 + 测试连接
 │   ├── ai_settings.py          # 管理后台里保存的模型配置 (data/ai.json)，保存后立即生效
-│   ├── admin_prefs.py          # 管理后台里保存的判定参数和备份计划 (data/preferences.json)，保存后立即生效
+│   ├── admin_prefs.py          # 管理后台里保存的判定参数、备份计划和每晚复核由谁来做 (data/preferences.json)，保存后立即生效
 │   ├── admin_stats.py          # 管理后台「支出统计」的数据：分类 × 月份、每月的固定 / 日常 / 大额构成。只读账本
 │   ├── mcp.py                  # MCP 服务端 (/mcp)：支持 MCP 的助理从这里进来，每个工具照原样调一次自己的 HTTP 接口
 │   ├── oauth.py                # 登录授权 (OAuth 2.1)：给填不了密钥的 MCP 助理登记、授权页、换和续通行证
@@ -34,6 +34,7 @@ jizhang/
 │   ├── ai_test.png             # 测试连接用的假账单截图，金额要和 ai.py 里的 _TEST_AMOUNT_CENTS 一致
 │   ├── ledger.py               # 业务规则层：金额/时间校验、商户识别、熟店记忆、重复与退款匹配、按商品拆开、删除/恢复/合并
 │   ├── pipeline.py             # 收件箱异步任务调度器、定时自愈重试循环、去重与分级落库流水线、重新识别时的逐行对照
+│   ├── review.py               # 每晚复核：到点让识别模型把归好类的账再看一遍，记下上次什么时候做的
 │   ├── hints.py                # 漏记提示：断档的日子、没出现的固定账单。只读账本，不靠 AI
 │   ├── importer.py             # 导入别的软件导出的 CSV：认表头、预览、写入
 │   ├── activity.py             # 操作记录：查看谁改了什么、把一次操作恢复回去
@@ -82,6 +83,7 @@ jizhang/
     ├── test_ai_setup.py        # AI 接入方式测试：模型可不配/可换服务商、外部助理可替换、旧变量名兼容
     ├── test_accounts.py        # 账号、权限、操作记录、备份与升级测试；其中一条会遍历全部接口核对谁能调用
     ├── test_admin.py           # 管理后台测试：改名与停用、换模型、恢复备份、上传备份、操作记录筛选
+    ├── test_review.py          # 每晚复核测试：由谁来做能换，模型只动它该动的，没做成时账一笔不变
     ├── test_tidy.py            # 账单整理测试：部分退款、识别记录与重新识别、漏记提示、批量整理、合并分类
     ├── test_import.py          # 导入 CSV 测试：各家格式、预览、疑似重复、整批撤销
     └── test_flow.py            # 运转全景测试：数字和账本对得上，每一行去了哪，新动静只报一次
@@ -260,6 +262,7 @@ jizhang/
 - **入口函数**：`parse_with_ai(settings, reference_time, categories, image_file, raw_text)`，**一次只识别一张截图或一句话**；多图由 `InboxProcessor` 逐张调用（并发 3）。
 - **调用链**：`_ask_models` 按顺序逐个尝试 → `_call_model` 按协议分发，瞬时故障重试 1 次，4xx 直接换下一个 → `_call_gemini`（`generateContent` + `responseSchema`）或 `_call_openai_compatible`（`chat/completions` + Base64 Data URI）。
 - **兼容差异的处理**：各家对 OpenAI 格式的支持程度不同，因此不发送 `temperature`；`response_format` 被 400/422 拒绝时去掉重发并记住；`_parse_json_reply` 容忍代码围栏、`<think>` 与客套话；结构不对（缺 `items`）算该模型失败，不能当成“没有账单”。
+- **每晚复核 (`app/review.py`)**：由谁来做是 `settings.review_by`（`assistant` / `model` / `off`），规则见 REQUIREMENTS 3.6。`Reviewer` 只在 `model` 时干活：`_to_check()` 挑出没有人定过的，`review_bills_with_ai()` 只提意见，`_apply()` 核对后在一次操作里落库。上次什么时候做的存在 `data/review.json`，不进账本。助理来没来过，是从它带着 `recent_days` 调 `/review-queue` 看出来的，按密钥分开记；来了以后一小时内算同一趟，那一趟改了几笔从操作记录里数，只点了“确认”、账本身没变的不算。
 - **模型给的值一个都不能信**：`normalize_parsed_items()` 逐行收拾。金额带着 `¥`、逗号、“元”也认，超过 `ledger.MAX_BILL_CENTS` 的当成没读到金额，跳过那一行；日期不存在或年份离谱的，按提交那天算；切成半个的 emoji 去掉，它存不进数据库。一行坏了不能连累同一张图里的其他行。
 - **全部失败 (`AIUnavailableError`)**：由 `InboxProcessor.process_job` 捕获并将任务置为 `waiting_retry`。对外错误信息一律经 `describe_ai_error()` 脱敏，不要直接输出 `str(exc)`；密钥只放请求头。
 
@@ -390,7 +393,7 @@ jizhang/
 | `PATCH` | `/expenses/{id}` | 助理 | 修改单笔支出字段；退了一部分的只传 `{"refunded_yuan": 30}`，付款金额不变、计入的自动减少；支持 `save_merchant_rule: true` 同步写入记忆字典。不传 `status` 就不改变是否计入：挂起的仍旧挂起，已删除的返回 409；`{"status": "active"}` 才是同意计入或恢复 |
 | `DELETE` | `/expenses/{id}` | 助理 | 软删除账单 (`status='deleted'`) |
 | `POST` | `/expenses/{id}/restore` | 助理 | 撤销软删除，恢复到删除前的状态 |
-| `GET` | `/review-queue` | 助理 | 获取所有待核对记录（含撞车对照的原账单 `duplicate_target`）；传 `?recent_days=2` 附带近期发生或近期录入的全部已入账流水供外部助理全局复核 |
+| `GET` | `/review-queue` | 助理 | 获取所有待核对记录（含撞车对照的原账单 `duplicate_target`）；传 `?recent_days=2` 附带近期发生或近期录入的全部已入账流水供外部助理全局复核。`nightly_review` 是每晚复核由谁来做，不是 `assistant` 时助理就不用往下做 |
 | `POST` | `/expenses/{id}/resolve` | 助理 | 裁决存疑账单：`action` 支持 `confirm` / `update`（可改全部字段）/ `merge_into_existing` / `discard`，可选 `save_merchant_rule`；已被处理过的返回 409 |
 | `GET` | `/stats/monthly` | 助理 | 统计看板接口：`?month=YYYY-MM` 按月统计或 `?month=YYYY` 按年统计，含环比（本期未结束时只比同期）、每日/月度时间序列 `series`、`structure`（日均和月均，从第一笔账那天算起；日常与大额拆分，单笔满 `major_threshold_yuan` 或属于 `fixed_category` 的算大额）、待确认未计入金额、各分类占比与同期增减 `diff_yuan` 及类内按备注聚合的 `top_items`、成员分布、Top 10 大额单笔 |
 | `POST` | `/categories` | 管理员 | 新增一级分类 |
@@ -400,7 +403,7 @@ jizhang/
 | `PATCH` | `/merchant-rules/{id}` | 管理员 | 修改一条规则，只传要改的；金额上下限传空就是不限 |
 | `DELETE` | `/merchant-rules/{id}` | 管理员 | 删除一条规则 |
 | `GET` | `/export/csv` | 管理员 | 导出带 UTF-8 BOM 的 Excel 友好 CSV 账单文件；可用 `from`、`to`、`user_id` 只导一部分，不写就是全部 |
-| `GET` | `/activity`（别名 `/changes`） | 成员 | 操作记录，新的在前（网页端统一走 `/changes`，避开浏览器广告拦截扩展对 `/activity` 关键词的误杀）。默认略去单纯的新记账，`?all=1` 全部显示；`?before=<上一页最后一条的 id>` 往下翻；可用 `?topic=expense\|ledger\|account`、`?by=user:3\|assistant\|system` 筛选 |
+| `GET` | `/activity`（别名 `/changes`） | 成员 | 操作记录，新的在前（网页端统一走 `/changes`，避开浏览器广告拦截扩展对 `/activity` 关键词的误杀）。默认略去单纯的新记账，`?all=1` 全部显示；`?before=<上一页最后一条的 id>` 往下翻；可用 `?topic=expense\|ledger\|account`、`?by=user:3\|assistant\|assistant:5\|system` 筛选（冒号后面是成员或密钥的 id） |
 | `GET` | `/activity/{id}`（别名 `/changes/{id}`） | 成员 | 一次操作的全部明细（列表里每次最多显示 6 条） |
 | `POST` | `/activity/{id}/undo`（别名 `/changes/{id}/undo`） | 成员 | 把这次操作恢复回去；其中有账单后来又被改过则返回 409 |
 | `GET` | `/uploads/{rel_path}` | 助理 | 鉴权读取上传的账单凭证图片 |
@@ -446,6 +449,8 @@ jizhang/
 | `GET` | `/ai` | 管理员 | 主模型和备用模型的配置（密钥只给末 4 位）、配置问题、是否以后台保存的为准 |
 | `PUT` / `DELETE` | `/ai/{slot}` | 管理员 | `slot` 为 `main` 或 `fallback`。`PUT` 保存 `{protocol, base_url, model, api_key}`，立即生效；`DELETE` 不再使用这一个 |
 | `POST` | `/ai/{slot}/test` | 管理员 | 用假账单截图试一遍，返回 `{ok, message, seconds}`，不保存 |
+| `GET` / `PUT` | `/review` | 管理员 | 每晚复核：由谁来做 `by`（`assistant` / `model` / `off`）、几点、识别模型上次的结果 `last`、没做成的原因 `error`、每个助理上次来的时间和改了几笔 `assistants`。`PUT` 传 `{by}`，没配识别模型时选 `model` 返回 409 |
+| `POST` | `/review/run` | 管理员 | 现在就让识别模型看一遍最近两天的，看完才返回。不是由它来做时返回 409，没做成返回 503 |
 | `DELETE` | `/ai` | 管理员 | 删掉后台保存的配置，改回用 `.env` 里的 |
 | `GET` / `POST` | `/backups` | 管理员 | 备份清单、上次备份时间、失败原因、上次存到别处的时间；立即备份 |
 | `PUT` | `/backups/schedule` | 管理员 | 改自动备份的计划：`{enabled, interval_days, hour, keep_days}`，只传要改的 |
@@ -472,7 +477,7 @@ jizhang/
 MCP 的工具在进程内用 `httpx.ASGITransport` 调 `/api/v1`，所以权限、规则和报错都不用另写一遍；`mcp.py` 只管协议、检查参数、把结果收短。加工具就在 `TOOLS` 里加一个，测试会要求每个工具都试过。
 
 ### 4.12 后台里能调的参数 (`app/admin_prefs.py`)
-- 转账核对界线、大额界线、存疑转正时长、家人互转备注词和备份计划，都是 `Settings` 里的字段，用的地方一律读 `settings`，**不要再写成常量**，页面上的说明文字也要用接口给的数。
+- 转账核对界线、大额界线、存疑转正时长、家人互转备注词、每晚复核由谁来做和备份计划，都是 `Settings` 里的字段，用的地方一律读 `settings`，**不要再写成常量**，页面上的说明文字也要用接口给的数。
 - 存在 `data/preferences.json`，不进账本，所以恢复备份不会冲掉。只写保存过的那一类：只改过备份计划的，家人互转备注词仍旧听 `.env` 的。
 - 先写文件、写成了才生效；启动时哪一项不对就只忽略那一项。
 - 要多加一个参数：在 `config.py` 加字段和默认值，在 `_FIELDS` 里写明名字和怎么检查。
@@ -493,7 +498,7 @@ MCP 的工具在进程内用 `httpx.ASGITransport` 调 `/api/v1`，所以权限�
 8. **留痕守则**：写库一律用 `db.session(actor)`，不能省掉 `actor`，否则操作记录里只会显示“直接改库”。会话里不做耗时的事。一次改动很多笔的接口要能整批撤销：返回 `conn.batch()`，账单以外的改动写进 `log(…, also=[…])`。
 9. **改表结构守则**：改了 `db.py` 里的表，要把 `SCHEMA_VERSION` 加一、在 `ADDED_COLUMNS` 或 `_migrate()` 里写好旧库怎么升，这样升级前才会自动备份。给 `expenses` 加了影响总额或归属的字段，要同时加进 `EXPENSE_TRACKED` 或 `EXPENSE_SNAPSHOT`，否则恢复时会漏掉它。
 10. **不打扰守则**：漏记提示、待核对都只在人打开网页或问起时出现，不推送。漏记提示宁可少提，加新的提示之前先想清楚会不会误报。
-11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`，改动运转全景时补充 `test_flow.py`，改动按商品拆开时补充 `test_goods.py`。改动 MCP 和登录授权时补充 `test_mcp.py`。**助理用得到的接口变了，要一并改 `app/assistant_skill/` 和 `app/mcp.py`**，`test_skill.py` 会核对里面提到的接口。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
+11. **回归验证命令**：每次修改完成后，必须执行以下命令并确保零报错通过；改动业务规则时同步补充 `test_business_rules.py` 用例，改动账号、权限、备份时补充 `test_accounts.py`，改动管理后台和恢复时补充 `test_admin.py`，改动退款、识别记录、漏记提示和批量整理时补充 `test_tidy.py`，改动导入时补充 `test_import.py`，改动运转全景时补充 `test_flow.py`，改动按商品拆开时补充 `test_goods.py`。改动 MCP 和登录授权时补充 `test_mcp.py`，改动每晚复核时补充 `test_review.py`。**助理用得到的接口变了，要一并改 `app/assistant_skill/` 和 `app/mcp.py`**，`test_skill.py` 会核对里面提到的接口。测试都用临时目录，不会碰 `./data` 里的账本，所以 `app/main.py` 只有在服务真正启动时才能打开账本（见文件末尾的 `__getattr__`）：
    ```bash
    for f in web/*.js; do node --input-type=module --check < "$f" || echo "$f 有语法错误"; done
    .venv/bin/python tests/test_e2e.py
@@ -507,4 +512,5 @@ MCP 的工具在进程内用 `httpx.ASGITransport` 调 `/api/v1`，所以权限�
    .venv/bin/python tests/test_goods.py
    .venv/bin/python tests/test_skill.py
    .venv/bin/python tests/test_mcp.py
+   .venv/bin/python tests/test_review.py
    ```

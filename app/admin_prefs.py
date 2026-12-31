@@ -1,5 +1,5 @@
 """
-在管理后台里保存的自动备份策略与记账/统计规则参数。
+在管理后台里保存的自动备份策略、每晚复核由谁做，以及记账/统计规则参数。
 
 存放在 data/preferences.json 中，修改后立即在内存生效，无需重启服务；
 不写入账本 SQLite 表，因此从历史备份恢复账单时不会冲掉当前服务器的备份计划与运行参数。
@@ -23,6 +23,7 @@ logger = logging.getLogger("jizhang.prefs")
 VALID_INTERVALS = (1, 3, 7, 14)
 VALID_KEEP_DAYS = (7, 14, 30, 90, 180)
 VALID_EXPIRE_HOURS = (0, 24, 48, 72, 168)
+REVIEWERS = {"assistant": "由 AI 助理来做", "model": "由识别模型来做", "off": "关闭"}
 
 
 def _whole(label: str, low: int, high: int) -> Callable[[Any], int]:
@@ -55,6 +56,12 @@ def _switch(val: Any) -> bool:
     return val
 
 
+def _reviewer(val: Any) -> str:
+    if not isinstance(val, str) or val not in REVIEWERS:
+        raise ValueError("每晚复核只能选 assistant（AI 助理）、model（识别模型）或 off（关闭）")
+    return val
+
+
 def _rp_id(val: Any) -> str:
     if not isinstance(val, str):
         raise ValueError("域名格式不对")
@@ -77,6 +84,9 @@ _FIELDS: dict[str, dict[str, tuple[str, Callable[[Any], Any]]]] = {
         "major_expense_yuan": ("major_expense_yuan", _whole("大额支出分界线", 20, 100000)),
         "review_expire_hours": ("review_expire_hours", _one_of("存疑自动转正时长请选择预设项", VALID_EXPIRE_HOURS)),
         "couple_aliases": ("couple_aliases", clean_aliases),
+    },
+    "review": {
+        "by": ("review_by", _reviewer),
     },
     "auth": {
         "password_login_enabled": ("password_login_enabled", _switch),
@@ -170,6 +180,11 @@ def save_rule_prefs(settings: Settings, body: dict[str, Any]) -> str:
         f"更新记账规则参数：个人转账 ≥¥{settings.large_transfer_yuan} 核对，统计大额 ≥¥{settings.major_expense_yuan}，"
         f"存疑{f' {hours} 小时自动消标' if hours else '不自动消标'}"
     )
+
+
+def save_reviewer(settings: Settings, body: dict[str, Any]) -> str:
+    _save(settings, "review", body)
+    return f"每晚复核设为：{REVIEWERS[settings.review_by]}"
 
 
 def save_auth_prefs(settings: Settings, body: dict[str, Any]) -> None:

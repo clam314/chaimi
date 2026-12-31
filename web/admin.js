@@ -53,6 +53,7 @@ Object.assign(state, {
   memberAuth: null,
   keys: [],
   models: null, // { slots: { main, fallback }, problems, saved, env_available }
+  review: null, // 每晚复核：{ by, time, last, error, running, assistants }，last 是识别模型的，助理各记各的
   modelTests: {}, // main / fallback -> 最近一次“测试连接”的结果
   backup: null,
   showAllBackups: false,
@@ -77,13 +78,14 @@ async function loadState() {
     storage: null,
   });
   const get = (path) => api(`/api/v1${path}`);
-  const [meta, people, { devices }, { passkeys }, { keys }, models, backup, review, inbox, activity] = await Promise.all([
+  const [meta, people, { devices }, { passkeys }, { keys }, models, review, backup, queue, inbox, activity] = await Promise.all([
     get("/meta"),
     get("/members"),
     get("/devices?all=1"),
     get("/passkeys?all=1"),
     get("/keys"),
     get("/ai"),
+    get("/review"),
     get("/backups").catch(noBackupInfo), // 磁盘出了问题时，正要靠这个页面看到原因
     get("/review-queue"),
     get("/inbox/recent"),
@@ -102,8 +104,9 @@ async function loadState() {
     passkeys,
     keys,
     models,
+    review,
     backup,
-    toReview: review.items,
+    toReview: queue.items,
     jobs: inbox.jobs,
     recent: activity.items,
   });
@@ -638,7 +641,7 @@ function renderAi() {
     : `<p class="hint-text">还没有交过截图或一句话记账任务。</p>`;
 
   return [
-    pageHead("AI 与助理", "截图、语音和一句话由谁来认，哪些助理能连进来记账"),
+    pageHead("AI 与助理", "截图、语音和一句话由谁来认，晚上由谁复核，哪些助理能连进来记账"),
     sideBySide(
       card(
         "识别模型",
@@ -656,6 +659,7 @@ function renderAi() {
         `<div class="btn-row">${button("下载 Skill", "get-skill")}${button("接入助理", "connect")}</div>`
       )
     ),
+    reviewCard(),
     card(
       "识别队列与近期记录",
       "未完成的任务全部置顶，下方展示最近 25 次提交；点「详情」可看原图与逐行去向",
@@ -663,6 +667,56 @@ function renderAi() {
       byModel && stuck.length ? button(`全部重试 (${stuck.length})`, "retry-jobs", "", "btn-primary") : ""
     ),
   ].join("");
+}
+
+const REVIEWERS = { assistant: "AI 助理", model: "识别模型", off: "关闭" };
+
+/** 复核做到哪了，没人在做的要说出来 */
+function reviewProgress() {
+  const { by, time, last, error, running, assistants } = state.review;
+  if (by === "off") return "";
+  const line = (text, isAlert = false) => `<p class="hint-text card-note ${isAlert ? "is-alert" : ""}">${text}</p>`;
+  if (by === "assistant") {
+    if (!assistants.length) return line("还没有接助理，现在没有人在复核", true);
+    const came = assistants.filter((a) => a.came_at);
+    const absent = assistants.filter((a) => !a.came_at).map((a) => `「${escapeHtml(a.name)}」`).join("");
+    if (!came.length) return line(`${absent}${assistants.length > 1 ? "都" : ""}还没有来复核过，现在没有人在复核`, true);
+    const visits = came.map((a) =>
+      row(
+        escapeHtml(a.name),
+        `上次复核：${when(a.came_at)}，${a.changed ? `改了 ${a.changed} 笔` : "没有改账"}`,
+        button("看它的操作", "log-of", `assistant:${a.id}`)
+      )
+    );
+    return visits.join("") + (absent ? line(`${absent}没有来复核过`) : "");
+  }
+  if (!state.models.slots.main && !state.models.slots.fallback) return line("识别模型已经不用了，现在没有人在复核", true);
+  if (running) return line("正在复核…");
+  if (error) return line(`上次没做成，账都没有动，到点会自动再做。${escapeHtml(error)}`, true);
+  if (!last) return line(`还没有复核过，到 ${time} 开始第一次`);
+  const found = [last.fixed && `改了 ${last.fixed} 笔的分类`, last.asked && `${last.asked} 笔放进了待核对`].filter(Boolean);
+  const seen = last.looked ? `看了 ${last.looked} 笔，${found.join("，") || "都没问题"}` : "没有新记的账要看";
+  return line(`上次复核：${when(last.at)}，${last.by ? `${escapeHtml(last.by)} ` : ""}${seen}`);
+}
+
+function reviewCard() {
+  const { by, time, running } = state.review;
+  const { main, fallback } = state.models.slots;
+  const what = {
+    assistant: `助理每晚看一遍最近两天的账：明显归错的直接改，拿不准的合成一条消息问你们。要在助理那边设好每晚 ${time} 的定时任务，它的说明书里写了怎么做。`,
+    model: `每晚 ${time}，由 ${escapeHtml((main || fallback)?.model || "识别模型")} 把当天认出来的账再看一遍：明显归错的直接改，拿不准的放进手机上的「待核对」，不发消息。你们自己选的、改过的分类它都不动。这些账，还有金额相近、用来查重的账，文字会发给它。`,
+    off: "认完就算，不看第二遍。识别时就拿不准的，照样会放进「待核对」。",
+  };
+  const choice = (key) =>
+    `<button type="button" class="seg-btn ${key === by ? "active" : ""}" aria-pressed="${key === by}" data-do="review-by" data-id="${key}">${REVIEWERS[key]}</button>`;
+  return card(
+    "每晚复核",
+    "识别时已经归好类的账，晚上再看一遍，挑出归错的和记重的",
+    `<div class="seg-control review-by" role="group" aria-label="每晚复核由谁来做">${Object.keys(REVIEWERS).map(choice).join("")}</div>
+     <p class="sheet-text">${what[by]}</p>
+     ${reviewProgress()}`,
+    by === "model" && (main || fallback) && !running ? button("现在复核一次", "review-now") : ""
+  );
 }
 
 async function openJobDetail(jobId) {
@@ -1386,12 +1440,15 @@ const LOG_KINDS = [
 
 function renderActivity() {
   const { show, by, items, hasMore } = state.log;
+  const helpers = state.keys.filter((k) => k.scope === "assistant");
   const people = [
     ["", "所有人"],
     ...state.users.map((u) => [`user:${u.id}`, `${u.name}${u.is_active ? "" : "（已停用）"}`]),
     ["assistant", "AI 助理"],
+    ...helpers.map((k) => [`assistant:${k.id}`, `AI 助理 · ${k.name}`]),
     ["system", "自动识别等后台任务"],
   ];
+  if (!people.some(([v]) => v === by)) people.push([by, "AI 助理（已停用）"]); // 正筛着它的时候把它停用了
   const select = (label, name, options, current) => `
     <select class="pill-select" aria-label="${label}" data-change="${name}">
       ${options.map(([v, text]) => `<option value="${v}" ${v === current ? "selected" : ""}>${escapeHtml(text)}</option>`).join("")}
@@ -1482,6 +1539,25 @@ const ACTIONS = {
       await refresh();
       const left = stuckJobs().length;
       showToast(left ? `还有 ${left} 份没识别成，原图都在，会自动再试` : "都识别好了");
+    }),
+  async "review-by"(by) {
+    if (by === state.review.by) return;
+    if (by === "model" && !state.models.slots.main && !state.models.slots.fallback) {
+      return showToast("还没有识别模型，先在上面添加一个");
+    }
+    await api("/api/v1/review", { method: "PUT", json: { by } });
+    showToast(by === "off" ? "已关闭每晚复核" : `每晚复核改由${REVIEWERS[by]}来做`);
+    await refresh();
+  },
+  "review-now": (_, btn) =>
+    whileBusy(btn, "正在复核…", async () => {
+      try {
+        const { done } = await post("/review/run");
+        const found = [done.fixed && `改了 ${done.fixed} 笔`, done.asked && `${done.asked} 笔要你们看一眼`].filter(Boolean);
+        showToast(done.looked ? `看了 ${done.looked} 笔，${found.join("，") || "都没问题"}` : "最近两天没有要复核的账", "", null, 6000);
+      } finally {
+        await refresh();
+      }
     }),
   "inspect-job": (id) => openJobDetail(Number(id)),
   "zoom-job-pic": (_, btn) => btn.classList.toggle("is-full"),
@@ -1757,6 +1833,10 @@ const ACTIONS = {
   },
   "log-show": (_, select) => filterLog({ show: select.value }),
   "log-by": (_, select) => filterLog({ by: select.value }),
+  async "log-of"(who) {
+    await filterLog({ show: "", by: who });
+    location.hash = "activity";
+  },
   "older-log": (_, btn) =>
     whileBusy(btn, "正在读取…", async () => {
       const { items } = state.log;

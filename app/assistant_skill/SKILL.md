@@ -24,6 +24,7 @@ description: 家庭账本「柴米」的使用方法：用 HTTP 接口记账、�
 - `categories`：现在用的分类，`ai_hint` 是什么该归到哪一类的说明。只用 `is_active` 为 `true` 的
 - `actor.user_name`：没说是谁花的时候，会记给这个人
 - `ai.recognizer`：截图由谁识别，见「收到账单截图」和「定时任务」
+- `ai.nightly_review`：每晚复核由谁来做，见「定时任务」
 
 分类和成员随时可能改，不要背下来一直用。
 
@@ -118,7 +119,7 @@ curl -X POST "{{BASE_URL}}/api/v1/inbox" -H "Authorization: Bearer $CHAIMI_TOKEN
 
 你的平台能定时运行，就设好这两件；不能定时，就在家里人叫你做的时候做。
 
-- **每晚一次（建议 21:30）**：核对存疑的账单，按 [每晚复核](references/nightly-review.md) 做
+- **每晚一次（建议 21:30）**：核对存疑的账单，按 [每晚复核](references/nightly-review.md) 做。由谁来做，家里人在后台随时会改，所以任务一直留着，每次照第一步返回的 `nightly_review` 决定做不做
 - **每 5 到 10 分钟一次**：只在 `/meta` 的 `ai.recognizer` 是 `assistant`、而且你看得懂图片时才需要，按 [代为识别截图](references/recognize-images.md) 做。是 `model` 时服务器自己会认，每晚复核时顺带看一眼就行
 
 ## 出错时

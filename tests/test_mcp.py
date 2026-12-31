@@ -184,8 +184,12 @@ def test_tool_descriptions_hold_together():
         for word in re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", t.about):
             if word.split("_")[0] in ("get", "list", "add", "search", "update", "delete", "restore", "resolve", "submit", "mark", "skip"):
                 assert word in _REAL_TOOLS, f"{t.name} 的说明里提到了不存在的工具 {word}"
+    # MCP 接进来的助理看不到 Skill，每晚复核要做什么得在这里说全
+    review = next(t.about for t in mcp.TOOLS if t.name == "list_review_queue")
+    assert "21:30" in mcp.INSTRUCTIONS and "list_review_queue" in mcp.INSTRUCTIONS and "update_expense" in review
+    assert "nightly_review" in mcp.INSTRUCTIONS and all(by in review for by in ("nightly_review", "assistant", "model", "off"))
     for word in re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", mcp.INSTRUCTIONS):
-        assert word in _REAL_TOOLS | fields, word
+        assert word in _REAL_TOOLS | fields | {"nightly_review"}, word
 
 
 async def test_keeping_the_books():
@@ -287,12 +291,21 @@ async def test_nightly_review_and_hints():
         assert kinds["duplicate"]["duplicate_target"]["note"] == "午饭" and kinds["transfer"]["status"] == "pending_confirm"
         assert len(queue["recent_active_expenses"]) == 2 and "recent_active_expenses" not in await tool(e, "list_review_queue")
 
+        # 说明里让助理做的：明显归错的直接改，还能记住这家店。改完不该再问，别的待核对也不受影响
+        noodles = next(b for b in queue["recent_active_expenses"] if b.get("note") == "午饭")
+        fixed = await tool(e, "update_expense", id=noodles["id"], category_name="孩子")
+        assert fixed["expense"]["category_name"] == "孩子" and (await tool(e, "list_review_queue"))["count"] == 3
+
         await tool(e, "resolve_expense", id=kinds["transfer"]["id"], action="discard")
         await tool(e, "resolve_expense", id=kinds["duplicate"]["id"], action="merge_into_existing")
         done = await tool(e, "resolve_expense", id=kinds["category"]["id"], action="update", category_name="居家百货", note="插排")
         assert done["expense"]["status"] == "active" and done["expense"]["note"] == "插排" and "needs_review" not in done["expense"]
         assert (await tool(e, "list_review_queue"))["count"] == 0 and await e.total() == 124
         assert "处理过" in await refused(e, "resolve_expense", id=kinds["transfer"]["id"], action="confirm")
+
+        assert queue["nightly_review"] == "assistant"
+        await e.req("PUT", "/review", 200, json={"by": "off"})
+        assert (await tool(e, "list_review_queue", recent_days=2))["nightly_review"] == "off", "关掉了要让它知道"
 
         assert set(await tool(e, "list_missing_hints")) == {"gaps", "bills", "muted"}
         days = {"user_name": "小波", "date_from": "2026-11-03", "date_to": "2026-11-05"}

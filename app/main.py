@@ -63,6 +63,7 @@ from app.ledger import (
     split_bill,
 )
 from app.pipeline import InboxProcessor
+from app.review import Reviewer
 
 logger = logging.getLogger("jizhang")
 
@@ -224,6 +225,7 @@ async def api_meta(request: Request) -> JSONResponse:
                 "models": [{"role": m.role, "model": m.model, "host": m.host} for m in settings.ai_models],
                 "problems": settings.ai_problems,
                 "assistant": {"enabled": bool(assistants), "name": "、".join(assistants)},
+                "nightly_review": settings.review_by,
             },
             "auth": {
                 "password_login": settings.password_login_enabled,
@@ -469,8 +471,9 @@ async def api_review_queue(request: Request) -> JSONResponse:
     """
     返回当前所有待核对条目（已入账但分类存疑 + 暂挂起未入账的疑似重复/大额未知转账）。
     若传入 ?recent_days=2，同时附带近 N 天全部已入账流水供外部助理做晚间全局跨账单复核。
+    nightly_review 是每晚复核由谁来做：不是 assistant 的，助理按时来了也到此为止。
     """
-    require_actor(request, "assistant")
+    actor = require_actor(request, "assistant")
     db: Database = request.app.state.db
     expire_hours = request.app.state.settings.review_expire_hours
     if expire_hours > 0:
@@ -516,8 +519,11 @@ async def api_review_queue(request: Request) -> JSONResponse:
             ).fetchall()
             recent_context = [serialize_expense(x) for x in recent_rows]
 
-    payload: dict[str, Any] = {"count": len(items), "items": items}
+    review_by = request.app.state.settings.review_by
+    payload: dict[str, Any] = {"count": len(items), "items": items, "nightly_review": review_by}
     if recent_days > 0:
+        if actor.kind == "assistant" and review_by == "assistant":
+            request.app.state.reviewer.assistant_came(actor.ref_id)
         payload["recent_active_expenses"] = recent_context
     return JSONResponse(payload)
 
@@ -1347,6 +1353,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
     db = open_database(cfg)
     processor = InboxProcessor(db, cfg)
     backups = BackupKeeper(db, cfg)
+    reviewer = Reviewer(db, cfg)
     for warning in cfg.config_warnings():
         logger.warning("配置提醒：%s", warning)
     with db.session() as conn:
@@ -1360,7 +1367,9 @@ def create_app(settings: Settings | None = None) -> Starlette:
     async def lifespan(app: Starlette):
         processor.start_background_loop()
         backups.start()
+        reviewer.start()
         yield
+        reviewer.stop()
         backups.stop()
         processor.stop_background_loop()
 
@@ -1429,6 +1438,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
     app.state.db = db
     app.state.processor = processor
     app.state.backups = backups
+    app.state.reviewer = reviewer
     app.state.login_throttle = LoginThrottle()
     app.state.challenges = ChallengeStore()
     return app

@@ -44,7 +44,7 @@ claude mcp add --transport http chaimi https://jz.example.com/mcp --header "Auth
    - **Skill 包（.zip）**：里面是一个 `chaimi` 文件夹，按通用的 [Agent Skills](https://agentskills.io/specification) 格式写的。助理能导入 Skill 就用它。有的平台要求 `SKILL.md` 放在压缩包最外层，导入失败时，解压后把 `chaimi` 里面的内容重新压缩一次。
    - **一个文件（.md）**：内容一样，合在一起。助理不能导入 Skill 的，把它贴进助理的说明、指令或知识库。
 4. 把 Skill 和密钥都交给助理。它能存环境变量或密钥的，就存成 `CHAIMI_TOKEN`；不能的，单独告诉它。
-5. 它能定时运行的话，让它照 Skill 里的「定时任务」设好每晚复核。
+5. 它能定时运行的话，让它照 Skill 里的「定时任务」设好每晚复核。不想让它复核的，在「AI 与助理」的「每晚复核」里换成识别模型或关掉，它下次来就知道不用做了，不用去删它的任务。
 
 接好后对它说“看看柴米里这个月花了多少”，答得上来就是通了。
 

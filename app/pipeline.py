@@ -281,6 +281,14 @@ def preview_classify(conn: sqlite3.Connection, item: ParsedBillItem) -> tuple[in
     return cid, by_id[cid], item.note or rule["default_note"]
 
 
+def always_applies(rule: dict[str, Any]) -> bool:
+    """
+    人教过的规则一定照办。内置品牌规则只在“看不出买了什么”时兜底：山姆买的奶粉应归孩子，不能因为是山姆就归吃喝；
+    但带金额区间的（小额物业=停车费）是 AI 不掌握的经验，也始终生效。
+    """
+    return rule["origin"] == "user" or rule["min_amount_cents"] is not None or rule["max_amount_cents"] is not None
+
+
 def classify(conn: sqlite3.Connection, item: ParsedBillItem) -> tuple[int, str, dict[str, Any] | None]:
     """这一行该归到哪个分类，返回 (分类 ID, 备注, 用上的商户规则)。"""
     category_id = active_category_id(conn, item.category_name)  # 识别之后分类可能停用了，不能再往里记
@@ -290,12 +298,8 @@ def classify(conn: sqlite3.Connection, item: ParsedBillItem) -> tuple[int, str, 
     if item.parts:
         return category_id, item.note, None  # 看得清买了哪几类东西，就按商品分，不按店名归到一类
     rule = match_merchant_rule(conn, item.merchant, item.note, item.amount_cents)
-    if rule and rule["origin"] != "user":
-        # 内置品牌规则只在“看不出买了什么”时兜底：山姆买的奶粉应归孩子，不能因为是山姆就归吃喝。
-        # 带金额区间的内置规则（小额物业=停车费）是 AI 不掌握的经验，始终生效。
-        bounded = rule["min_amount_cents"] is not None or rule["max_amount_cents"] is not None
-        if item.note and item.confidence == "high" and not bounded:
-            rule = None
+    if rule and not always_applies(rule) and item.note and item.confidence == "high":
+        rule = None
     if not rule:
         return category_id, item.note, None
     conn.execute("UPDATE merchant_rules SET hit_count = hit_count + 1 WHERE id = ?", (rule["id"],))

@@ -1,4 +1,4 @@
-"""管理后台的接口：AI 模型、助理用的 Skill、备份与恢复、导入账单。成员、设备和密钥在 api_accounts.py，操作记录在 main.py。"""
+"""管理后台的接口：AI 模型、每晚复核、助理用的 Skill、备份与恢复、导入账单。成员、设备和密钥在 api_accounts.py，操作记录在 main.py。"""
 from __future__ import annotations
 
 import itertools
@@ -17,12 +17,13 @@ from starlette.routing import Route
 
 from app import admin_prefs, admin_stats, ai_settings, assistant_skill, flow, importer, restore
 from app.activity import log
-from app.ai import check_model
+from app.ai import AIUnavailableError, check_model
 from app.api_common import as_int, json_body, require_admin
 from app.auth import Actor
 from app.backup import DOWNLOADED, BackupError, BackupKeeper, list_backups
 from app.config import AIModel
 from app.db import CST
+from app.review import Reviewer, ReviewBusy, ReviewStopped
 
 # === AI 模型 ===
 
@@ -91,6 +92,53 @@ async def api_ai_test(request: Request) -> JSONResponse:
     started = time.monotonic()
     ok, message = await check_model(model, request.app.state.settings.ai_timeout_seconds)
     return JSONResponse({"ok": ok, "message": message, "seconds": round(time.monotonic() - started, 1)})
+
+
+# === 每晚复核 ===
+
+
+async def api_review_status(request: Request) -> JSONResponse:
+    """每晚复核由谁做；识别模型上次的结果、没做成的原因；每个助理上次什么时候来的。"""
+    require_admin(request)
+    return JSONResponse(request.app.state.reviewer.status())
+
+
+async def api_review_save(request: Request) -> JSONResponse:
+    """{"by": "assistant" | "model" | "off"}，马上生效。换成识别模型的，从下一个晚上做起。"""
+    actor, state = require_admin(request), request.app.state
+    body, before = await json_body(request), state.settings.review_by
+    if body.get("by") == "model" and not state.settings.ai_models:
+        raise HTTPException(status_code=409, detail="还没有识别模型，先在「识别模型」里添加一个")
+    if "by" not in body:
+        raise HTTPException(status_code=400, detail="缺少 by")
+    try:
+        detail = admin_prefs.save_reviewer(state.settings, body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"没能保存：{exc.strerror or exc}")
+    if state.settings.review_by != before:  # 选的还是原来那个，不能把今晚这次往后推
+        state.reviewer.switched()
+        with state.db.session(actor) as conn:
+            log(conn, "ledger", detail)
+    return JSONResponse(state.reviewer.status())
+
+
+async def api_review_run(request: Request) -> JSONResponse:
+    """不等到晚上，现在就让识别模型把最近两天的看一遍。等它看完才返回。"""
+    require_admin(request)
+    reviewer: Reviewer = request.app.state.reviewer
+    if request.app.state.settings.review_by != "model":
+        raise HTTPException(status_code=409, detail="每晚复核现在不是由识别模型来做")
+    try:
+        done = await reviewer.run()
+    except ReviewBusy:
+        raise HTTPException(status_code=409, detail="正在复核，等一会儿再看")
+    except ReviewStopped:
+        raise HTTPException(status_code=409, detail="复核刚刚换了人来做，这次没有改账")
+    except AIUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=f"没做成，账都没有动。{exc}")
+    return JSONResponse({**reviewer.status(), "done": done})
 
 
 # === 备份与恢复 ===
@@ -350,6 +398,9 @@ ROUTES = [
     Route("/api/v1/ai/{slot}", api_ai_save, methods=["PUT"]),
     Route("/api/v1/ai/{slot}", api_ai_remove, methods=["DELETE"]),
     Route("/api/v1/ai/{slot}/test", api_ai_test, methods=["POST"]),
+    Route("/api/v1/review", api_review_status, methods=["GET"]),
+    Route("/api/v1/review", api_review_save, methods=["PUT"]),
+    Route("/api/v1/review/run", api_review_run, methods=["POST"]),
     Route("/api/v1/backups", api_backup_status, methods=["GET"]),
     Route("/api/v1/backups", api_backup_run, methods=["POST"]),
     Route("/api/v1/backups/schedule", api_backup_schedule, methods=["PUT"]),

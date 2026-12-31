@@ -8,7 +8,12 @@
 curl -H "Authorization: Bearer $CHAIMI_TOKEN" "{{BASE_URL}}/api/v1/review-queue?recent_days=2"
 ```
 
-`items` 是等着核对的账单，`count` 是几笔。先看 `status`：
+先看 `nightly_review`，它是家里人选的，每晚复核由谁来做：
+
+- `assistant`：归你，往下做
+- `model`：柴米自己会做；`off`：家里人关掉了。定时来的就到此为止，什么都不要改，也不要发消息。家里人当面叫你核对的，照常往下做
+
+`items` 是等着核对的账单，`count` 是几笔。看 `status`：
 
 - `active`：**已经算进总支出**，只是有地方拿不准
 - `pending_confirm`：**还没算进去**，等人点头
