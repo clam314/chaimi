@@ -1,4 +1,5 @@
 // 运转全景：一笔账从手机、截图、语音、助理那里进来，一路被识别、筛掉不算的、对一遍有没有重复、归好类，最后汇进账本。
+// 进了账本还没完：每晚复核把最近的取出来再看一遍，归错的换到该去的那一类。
 //
 // 画面上的每个光点都是一笔真实的账。打开时把账本从第一笔开始重新“入库”一遍，之后轮流重演最近几次记账；
 // 开着的时候隔几秒问一次服务器，手机上刚记的账几秒后就会流进来。
@@ -9,7 +10,7 @@ import { $, api, escapeHtml, guarded, openModal, state } from "./core.js";
 import { SKIPS, SOURCES, STEPS, dice, drawMap, homes, isRead, pileHome } from "./flow-map.js";
 import { INK, MAX_ARCS, createStage, drawStill } from "./flow-stage.js";
 import { UI_ICONS, getCategoryVisual } from "./icons.js";
-import { when, yuan } from "./parts.js";
+import { DAY_MS, elapsed, when, yuan } from "./parts.js";
 
 const POLL_MS = 4000;
 const NAP_MS = 3 * 60_000; // 这么久没人动鼠标键盘，就先停下，省电
@@ -17,20 +18,22 @@ const PATIENCE = 45; // 正在识别的最多等这么多秒，再久就先演�
 const BACKLOG = 6; // 一下子攒了比这更多没演的，就不演了，直接更新数字
 const SLIP_LINES = 5; // 小票上一次看得见几行
 const SCAN = 1.9; // 光从小票上扫过去要多少秒
+const GLANCED = 10; // 复核时没问题的账，最多演这么多笔
 const REWIND = 600 * Math.PI; // 画面上的摆动都是这么多秒的整数分之一，往回拨这么久看不出来
 
 const NAMES = {
   manual: "手机手记", assistant: "AI 助理", csv_import: "账单导入", ai_image: "拍截图", ai_voice: "语音记账", ai_text: "一句话",
   inbox: "收件箱", read: "AI 识别", sift: "筛一遍", check: "对一遍", sort: "归类",
-  held: "等你点头", backup: "自动备份", hints: "漏记提醒",
+  held: "等你点头", review: "每晚复核", backup: "自动备份", hints: "漏记提醒",
   overlap: "重复", family: "互转", income: "收入", repayment: "还款", refund: "退款",
 };
 const ICONS = {
   manual: UI_ICONS.phone, assistant: UI_ICONS.assistant, csv_import: UI_ICONS.uploadCsv, ai_image: UI_ICONS.image,
   ai_voice: UI_ICONS.mic, ai_text: UI_ICONS.chat, inbox: UI_ICONS.inboxRecords, read: UI_ICONS.sparkle, sift: UI_ICONS.sieve,
-  check: UI_ICONS.compare, sort: UI_ICONS.sortInto, held: UI_ICONS.handUp, backup: UI_ICONS.backup, hints: UI_ICONS.bell,
+  check: UI_ICONS.compare, sort: UI_ICONS.sortInto, held: UI_ICONS.handUp, review: UI_ICONS.moon, backup: UI_ICONS.backup, hints: UI_ICONS.bell,
 };
-const SIDE_JOBS = ["held", "backup", "hints"];
+const SIDE_JOBS = ["held", "review", "backup", "hints"];
+const SIDE_INK = { held: INK.held, review: INK.moon, backup: INK.ember, hints: INK.ember };
 /** 没有另记一笔，是因为 */
 const BECAUSE = { overlap: "已经记过", family: "家里人互转", income: "是收入", repayment: "还款、理财", refund: "是退款" };
 const SIFTED = { overlap: "记过了，不再记", family: "家里人互转，不记", income: "是收入，不记", repayment: "不是花掉的，不记", refund: "是退款，不另记" };
@@ -290,15 +293,16 @@ class Panorama {
     if (!this.closed) this.polling = setTimeout(() => this.poll(), POLL_MS);
   }
 
-  take({ cursor, arrived, stories, ...queue }) {
+  take({ cursor, arrived, stories, review, ...queue }) {
     if (this.closed) return;
+    const news = this.reviewNews(review);
     const changed = cursor !== this.data.cursor;
     const line = ({ waiting, retrying, failed }) => `${waiting},${retrying},${failed}`;
     const moved = line(queue) !== line(this.data);
-    Object.assign(this.data, { cursor, ...queue });
+    Object.assign(this.data, { cursor, review, ...queue });
     if (moved) this.changed();
     const done = new Set(stories.map((s) => s.job));
-    this.fresh.push(...arrived.filter((a) => !done.has(a.job)).map((a) => ({ ...a, rows: null })), ...stories);
+    this.fresh.push(...arrived.filter((a) => !done.has(a.job)).map((a) => ({ ...a, rows: null })), ...stories, ...news);
     if (changed && !stories.length && !arrived.length) this.stale = true; // 有人改了账、删了账：不用演，对一遍数就行
     if ((this.fresh.length && this.paused) || this.fresh.length > BACKLOG) return this.catchUp();
     if (this.fresh.length && this.settled) {
@@ -308,8 +312,17 @@ class Panorama {
     }
     this.letGo();
     this.describe();
-    const busy = this.awaiting.size || this.acting?.live; // 刚发生的那笔演完了自己会对数；重演的不用等它
+    const busy = this.awaiting.size || this.fresh.length || this.acting?.live; // 刚发生的那笔演完了自己会对数；重演的不用等它
     if (this.stale && this.settled && (this.paused || !busy)) this.catchUp();
+  }
+
+  /** 刚有人来复核，或者来了以后又改了几笔（助理是边看边改的）：只演还没演过的 */
+  reviewNews(review) {
+    const had = this.data.review;
+    if (!review) return [];
+    if (had?.at !== review.at) return elapsed(review.at) < DAY_MS / 24 ? [review] : []; // 换了人来做时，给的是他以前那次，不算刚发生
+    const rows = review.rows.slice(had.rows.length);
+    return rows.length ? [{ ...review, rows, count: rows.length, more: true }] : [];
   }
 
   /** 不演了，数字直接更新 */
@@ -374,7 +387,7 @@ class Panorama {
       this.stage.resize(w, h, this.ratio);
       this.stage.setPaths(this.map.points, this.map.rows);
       this.shelves.forEach((s, i) => this.stage.setColor(i, s.glow));
-      for (const [name, hex] of [["plain", "#FFE6C8"], ["held", "#FAB219"], ["dropped", "#8E8379"], ["ember", "#FF8A3C"]])
+      for (const [name, hex] of [["plain", "#FFE6C8"], ["held", "#FAB219"], ["dropped", "#8E8379"], ["ember", "#FF8A3C"], ["moon", "#BCD0FF"]])
         this.stage.setColor(INK[name], hex);
       this.stage.setStrands(this.strands());
       this.stage.setDots(this.dots);
@@ -426,6 +439,13 @@ class Panorama {
     });
     for (const [source, kind] of data.skipped) add(map.way(source, kind), INK.dropped, 2, 0.12);
     if (isOpen("ai_image")) add(map.way("ai_image", "held"), INK.held, 2, data.held.count ? 0.2 : 0.07);
+    add(map.way("review"), INK.moon, isOpen("review") ? 3 : 1, isOpen("review") ? 0.22 : 0.07);
+    for (const { from, to } of data.review?.rows || []) { // 上次复核给哪几笔换了类
+      const [out, back] = [this.shelfOf.get(from), this.shelfOf.get(to)];
+      if (from === to || out === undefined || back === undefined) continue;
+      add(map.way("out", out), out, 1, 0.2);
+      add(map.way("back", back), back, 1, 0.2);
+    }
     if (!map.tall) {
       shelves.forEach((s, c) => s.count && add(map.way("shelf", c), c, 2, 0.3));
       for (const name of ["backup", "hints"]) add(map.way(name), INK.ember, 1, 0.22);
@@ -475,7 +495,7 @@ class Panorama {
     this.stage.gates.count = this.gates.length;
     this.gates.forEach((key, i) => {
       const { x, y, r } = spots[key];
-      this.stage.gates.set(i, [x, y, r, key === "held" ? INK.held : key === "backup" || key === "hints" ? INK.ember : INK.plain]);
+      this.stage.gates.set(i, [x, y, r, SIDE_INK[key] ?? INK.plain]);
     });
   }
 
@@ -496,6 +516,7 @@ class Panorama {
       held: this.map?.tall ? `等你看 ${held.count}` : held.count ? `${held.count} 笔 ${roughly(held.yuan)}` : "现在没有",
       backup: backup?.error ? "上次没备份成" : backup?.last_at ? when(backup.last_at) : "还没备份过",
       hints: "哪天忘了会问一句",
+      review: reviewIdle(this.data),
     };
     for (const step of ["inbox", "read"]) if (!isOpen("ai_image")) this.idle[step] = "没接 AI，没开";
     for (const [key, el] of Object.entries(this.spots)) {
@@ -504,6 +525,7 @@ class Panorama {
     }
     this.spots.held.classList.toggle("has-some", held.count > 0);
     this.spots.backup.classList.toggle("is-alert", Boolean(backup?.error));
+    this.spots.review.classList.toggle("is-alert", Boolean(state.review.problem));
   }
 
   write(key, text) {
@@ -699,7 +721,7 @@ class Panorama {
     const { stage, map } = this;
     if (!stage) return drawStill($("flow-canvas"), { map, dots: this.dots, strands: this.strands(), colors: this.shelves.map((s) => s.glow), ratio: this.ratio });
     this.gates.forEach((key, i) => {
-      const scan = key === "read" && (this.data.working || this.reading) ? 1 : 0;
+      const scan = (key === "read" && (this.data.working || this.reading)) || (key === "review" && (this.data.reviewing || this.reviewing)) ? 1 : 0;
       stage.gates.set(i, [Math.max(this.busy[key] || 0, scan * 0.9), this.hits[key] ?? -99, key === "held" ? -1 : scan, isOpen(key) ? 1 : 0.35], 4);
     });
     const arcs = new Float32Array(map.arcs.flatMap(([a, b], c) => [a, b, c, this.heat[c]]));
@@ -755,7 +777,7 @@ class Panorama {
   stop() {
     this.act = 0;
     this.acting = null;
-    this.reading = false;
+    this.reading = this.reviewing = false;
     this.riders.forEach((r) => r.el.remove());
     this.riders = [];
     this.closeSlip();
@@ -769,6 +791,7 @@ class Panorama {
     this.markReel(story);
     this.root.classList.toggle("is-now", live);
     const { kind, rows } = story;
+    if (kind === "review") return this.review(story, live);
     const ready = isRead(kind) ? this.arrive(story) : 0.3;
     if (rows) this.handle(story, ready, live);
     else {
@@ -858,7 +881,7 @@ class Panorama {
         this.fly(way, { from, to: 1, lasts, size: Math.max(2.8, dotSize(row.yuan)), color, lane, kind });
         const until = shelf >= 0 ? way.marks.mouth : way.marks[row.to === "held" ? "check" : "sift"];
         const end = shelf >= 0 ? "" : row.to === "held" ? "is-held" : "is-dropped"; // 被拦下的划掉，要问的变黄
-        flag.el = this.raise(row, way, { from, lasts, lane, until, end }, read ? this.tear(i) : undefined);
+        flag.el = this.raise(row, way, { from, lasts, lane, until, end }, { torn: read ? this.tear(i) : undefined });
         if (!read) this.tint(flag, shelf);
       }, act);
       if (read) this.passSteps(row, shelf, at, flag, act, checked);
@@ -868,13 +891,110 @@ class Panorama {
     });
     if (read) this.later(start + 0.25 + (rows.length - 1) * gap + 0.7, () => this.closeSlip(true), act);
 
-    this.later(last + 0.3, () => this.tell([...opening, ...outcome(passed)]), act);
+    this.finish(last, () => [...opening, ...outcome(passed)], live);
+  }
+
+  /** 演到 last 就完了：说一句结果，歇一会儿。刚发生的还要对一遍数 */
+  finish(last, story, live) {
+    this.later(last + 0.3, () => this.tell(story()), this.act);
     this.later(last + 2.6, () => {
       this.stop();
       this.restUntil = this.time + 1;
       if ((live || this.stale) && !this.fresh.length) guarded(() => this.settle())();
       else this.rest();
+    }, this.act);
+  }
+
+  /** 每晚复核：最近的账从账本里取出来再看一遍，没问题的放回去，归错的换到该去的那一类 */
+  review(story, live) {
+    const { who, rows, looked, more } = story; // more 是这一趟里后来又改的，前面看账的那段已经演过了
+    const act = this.act;
+    const saw = more ? "边看边改" : looked === 0 ? "没有新记的账要看" : `把${looked ? ` ${count(looked)} 笔账` : "最近的账"}再看一遍`;
+    const asked = rows.filter((r) => r.why).length;
+    const found = [rows.length > asked && `改了 ${rows.length - asked} 笔`, asked && `${asked} 笔拿不准，先问你`].filter(Boolean);
+    if (!found.length && looked !== 0 && !(live && looked === null)) found.push("都没问题"); // 助理刚来，还没看完，先不下结论
+    this.later(0.05, () => {
+      this.reviewing = true;
+      this.hit("review");
+      this.say("review", saw, 60);
+      this.tell([`${who}来复核`, saw]);
     }, act);
+
+    const { bills } = this.data;
+    const glanced = more ? [] : this.glanced(story);
+    let last = 1;
+    glanced.forEach((i, n) => {
+      const shelf = this.place[bills[i][1]];
+      const start = 0.4 + n * 0.17;
+      this.later(start, () => this.stage?.flash(i, this.time), act);
+      const seen = this.shuttle("out", shelf, start, bills[i][2]);
+      last = Math.max(last, this.shuttle("back", shelf, seen + 0.35, bills[i][2]));
+    });
+    const gap = Math.max(0.35, Math.min(1.5, 9 / (rows.length || 1)));
+    let decided = 0;
+    rows.forEach((row, n) => {
+      const [from, to] = [this.shelfOf.get(row.from), this.shelfOf.get(row.to)];
+      const flag = (shelf, from, end) => (way, lasts) => this.later(lasts * from, () => {
+        const el = this.raise(row, way, { from, lasts: lasts * (1 - from), until: 0.94, end }, { aside: true });
+        if (el) this.tint({ el }, shelf);
+        if (el && row.why && end) el.classList.add(end);
+      }, act);
+      const seen = this.shuttle("out", from, 0.4 + glanced.length * 0.1 + n * gap, row.yuan, flag(from, 0, row.to === "gone" ? "is-dropped" : ""));
+      decided = Math.max(seen + 0.4, decided + gap); // 一笔一笔地说，不抢话
+      this.later(decided, () => {
+        this.hit("review");
+        this.say("review", `${row.name}：${verdict(row)}`, 60);
+      }, act);
+      const landed = this.shuttle("back", to, decided, row.yuan, flag(to, 0.22, row.why ? "is-held" : "")); // 离开这一站再插旗子，免得盖住图标
+      this.later(landed, () => this.putBack(row, from, to, live), act);
+      last = Math.max(last, landed);
+    });
+    this.later(last, () => {
+      this.reviewing = false;
+      this.say("review", found.join("，") || saw, 2.4);
+    }, act);
+    this.finish(last, () => [`${who}来复核`, saw, ...found], live);
+  }
+
+  /** 那次复核还看过哪些没问题的：之前两天里记进来的。识别模型只看认出来的，手记的它不看 */
+  glanced({ at, looked, rows }) {
+    const { bills, from } = this.data;
+    const today = (new Date(at.slice(0, 10)) - new Date(from)) / DAY_MS;
+    const most = looked === null ? GLANCED : Math.min(GLANCED, looked - rows.length);
+    const near = bills.flatMap(([s, , amount, day, name], i) => {
+      const its = day <= today && day >= today - 1 && (looked === null || isRead(SOURCES[s]));
+      return its && !rows.some((r) => r.name === name && r.yuan === amount) ? [i] : [];
+    });
+    return most > 0 ? near.slice(-most) : [];
+  }
+
+  /** 在账本和复核之间飞一趟，返回什么时候到。没有这条路就当已经到了：本来就没计入的，或者原来那一类已经空了 */
+  shuttle(leg, shelf, start, amount, ride = () => {}) {
+    const way = this.map.way(leg, shelf);
+    if (!way || shelf === undefined) return start;
+    const lasts = way.cost / this.speed(190);
+    this.later(start, () => {
+      this.fly(way, { from: 0, to: 1, lasts, size: Math.max(2.6, dotSize(amount)), color: shelf, lane: 0, kind: "review" });
+      ride(way, lasts);
+    }, this.act);
+    return start + lasts;
+  }
+
+  /** 看完放回账本 */
+  putBack(row, from, to, live) {
+    if (to !== undefined) {
+      this.heat[to] = 1;
+      this.warm = Math.min(1.6, this.warm + 0.35);
+      this.stage?.ripple(this.time, to);
+    }
+    if (!live) return;
+    const { tally } = this;
+    if (from !== undefined) tally.shelves[from] -= row.yuan;
+    if (to !== undefined) tally.shelves[to] += row.yuan;
+    const more = (typeof row.to === "number") - (typeof row.from === "number"); // 去掉一笔是 -1，原来没计入、现在计入的是 1
+    tally.count += more;
+    tally.yuan += more * row.yuan;
+    this.numbers();
   }
 
   /** 入口下面那句话要不要带上名字：窄屏六个入口挤在一排，带了会折行压到线上，下面的说明里反正有 */
@@ -967,7 +1087,7 @@ class Panorama {
       const spread = label ? Math.min(1, Math.max(0, t - (way.marks.sort ?? 0)) * 25) : 1;
       const [x, y] = this.map.at(way, Math.min(t, until), lane * spread);
       el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
-      const box = label && { x, y: y - label.up - label.h / 2, w: label.w, h: label.h };
+      const box = label && { x: x + label.dx, y: y + label.dy, w: label.w, h: label.h };
       if (t < until && !(box && shown.some((b) => covers(b, box)))) {
         if (box) shown.push(box);
         return true;
@@ -979,17 +1099,22 @@ class Panorama {
     this.riders = onward.reverse();
   }
 
-  /** 给光点插一面写着是哪笔账的小旗子。挤在一起时错开高低，太密就隔几个插一面。rise 是从下面多远的地方升上来 */
-  raise(row, way, trip, torn) {
-    if (this.map.tall || this.riders.length > 7 || this.time - this.raisedAt < 0.42) return null;
+  /** 给光点插一面写着是哪笔账的小旗子。挤在一起时错开高低，太密就隔几个插一面。torn 是从小票上撕下来的地方，aside 是写在光点左边：复核贴着画面顶上，上面没地方插 */
+  raise(row, way, trip, { torn, aside = false } = {}) {
+    if (this.map.tall || this.riders.length > 7 || (!aside && this.time - this.raisedAt < 0.42)) return null;
+    const name = `<span>${escapeHtml(row.name)} <b>${yuan(row.yuan)}</b></span>`;
+    if (aside) {
+      const el = this.ride(`<div class="flow-flag is-aside">${name}</div>`, way, trip);
+      const { offsetWidth: w, offsetHeight: h } = el.firstElementChild;
+      this.riders.at(-1).label = { dx: -14 * this.map.k - w / 2, dy: 0, w, h };
+      return el;
+    }
     this.raisedAt = this.time;
     const up = (34 + (++this.raised % 3) * 26) * this.map.k;
     const rise = torn === undefined ? 8 : torn + up + 11 * this.map.k;
-    const el = this.ride(
-      `<div class="flow-flag" style="--up:${up}px;--rise:${rise}px"><span>${escapeHtml(row.name)} <b>${yuan(row.yuan)}</b></span></div>`,
-      way, trip
-    );
-    this.riders.at(-1).label = { up, w: el.firstElementChild.offsetWidth, h: el.firstElementChild.offsetHeight };
+    const el = this.ride(`<div class="flow-flag" style="--up:${up}px;--rise:${rise}px">${name}</div>`, way, trip);
+    const { offsetWidth: w, offsetHeight: h } = el.firstElementChild;
+    this.riders.at(-1).label = { dx: 0, dy: -up - h / 2, w, h };
     return el;
   }
 
@@ -1150,7 +1275,34 @@ function isOpen(key) {
   const { ai } = state;
   if (["ai_image", "ai_voice", "ai_text", "inbox", "read", "sift", "check", "sort"].includes(key)) return ai?.recognizer !== "none";
   if (key === "assistant") return Boolean(ai?.assistant?.enabled);
+  if (key === "review") return state.review.by === "model" || (state.review.by === "assistant" && state.review.assistants.length > 0);
   return true;
+}
+
+/** 每晚复核平时写着什么。该做没做成的要说出来，详细的点开看 */
+function reviewIdle({ review, reviewing }) {
+  const { by, problem, error } = state.review;
+  if (reviewing) return "正在再看一遍…";
+  if (problem) return by === "model" && error ? "上次没做成" : "现在没有人在做";
+  if (!isOpen("review")) return by === "off" ? "没开" : "没接助理，没开";
+  return review ? `${when(review.at)} ${reviewFound() || "都没问题"}` : "归错的再挑一遍";
+}
+
+/** 上次复核的结果。数字和「AI 与助理」里写的一样 */
+function reviewFound() {
+  const { by, last, assistants } = state.review;
+  const { fixed, asked } = by === "model" ? last || {} : { fixed: assistants[0]?.changed };
+  return [fixed && `改了 ${fixed} 笔`, asked && `问了 ${asked} 笔`].filter(Boolean).join("，").replaceAll(" ", "\u00a0"); // 折行时数字和字不拆开
+}
+
+/** 复核时这一笔怎么处理的。from、to、why 见 review.py 的 story() */
+function verdict({ from, to, why }) {
+  const name = (id) => state.categories.find((c) => c.id === id)?.name || "原来那类";
+  if (why) return why === "duplicate" ? "像是记了两遍，先问" : "拿不准分类，先问";
+  if (to === "gone") return "记重了或不该算，去掉";
+  if (to === "held") return "先不计入，等你点头";
+  if (from === "held") return "该算，计入";
+  return from === to ? "内容改好了" : `${name(from)} → ${name(to)}`;
 }
 
 /** 从某天起第几天，写成 2026年8月12日 */
@@ -1194,19 +1346,25 @@ const saidHtml = (said, typing = false) => {
   return words.map((w, i) => `<span style="animation-delay:${((SCAN * 0.9 * i) / words.length).toFixed(2)}s">${escapeHtml(w)}</span>`).join("");
 };
 
+/** 一次记账或复核，几个字说完 */
+function brief({ kind, who, images, count: total, rows }) {
+  if (kind === "review") return total ? `复核挑出 ${total} 笔` : "复核没挑出错";
+  return `${who} ${images ? `${images} 张截图` : total === 1 ? rows[0].name : `${total} 笔`}`;
+}
+
 const reelHtml = (stories) =>
   stories
     .map(
       (s, i) => `
       <button type="button" class="flow-chip" data-do="flow-story" data-id="${i}">
-        ${ICONS[s.kind]}<span>${escapeHtml(s.who)}${s.images ? ` ${s.images} 张截图` : s.count === 1 ? ` ${escapeHtml(s.rows[0].name)}` : ` ${s.count} 笔`}</span>
+        ${ICONS[s.kind]}<span>${escapeHtml(brief(s))}</span>
         <time>${when(s.at)}</time>
       </button>`
     )
     .join("");
 
 /** 画面看不了、或者要抄数字时用的表 */
-function figuresHtml({ sources, skipped, total }, shelves) {
+function figuresHtml({ sources, skipped, total, review }, shelves) {
   const table = (title, rows) => `
     <table><caption>${title}</caption><tbody>
       ${rows.map(([name, ...cells]) => `<tr><th scope="row">${escapeHtml(name)}</th>${cells.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}
@@ -1216,6 +1374,7 @@ function figuresHtml({ sources, skipped, total }, shelves) {
     ${table("从哪里进来", [...sources.map((s) => [NAMES[s.key], `${count(s.count)} 笔`, yuan(s.yuan)]), ["一共", `${count(total.count)} 笔`, yuan(total.yuan)]])}
     ${table("归到哪一类", shelves.filter((s) => s.count).map((s) => [s.name, `${count(s.count)} 笔`, yuan(s.yuan)]))}
     ${table("认出来但没有另记", byKind.map(([k, n]) => [BECAUSE[k], `${count(n)} 行`]))}
+    ${review ? table(`${when(review.at)} 复核`, review.rows.length ? review.rows.map((r) => [r.name, verdict(r), yuan(r.yuan)]) : [["都没问题"]]) : ""}
   </div>`;
 }
 
@@ -1308,6 +1467,14 @@ const ABOUT = {
     points: ["这几笔拿不准该不该算，还没计入总额。点「重复」就合并，点「计入」就进账本。"],
     go: ["/?tab=list", "去核对"],
   },
+  review: {
+    points: [
+      "进了账本还会再看一遍，每晚一次：挑出归错类的，和同一笔钱记了两遍的。",
+      "有十足把握的直接改分类，在操作记录里能撤销；拿不准的只问，不动账。",
+      "由助理做、由识别模型做，或者关掉，都可以选。",
+    ],
+    go: ["#ai", "选由谁来复核"],
+  },
   core: {
     points: [
       "所有的账最后都汇到这里。总额只算确认计入的，退掉的钱已经减去。",
@@ -1350,7 +1517,20 @@ function factsOf(id) {
     core: [["笔数", count(data.total.count)], ["金额", yuan(data.total.yuan)], ["分类", `${shelves.filter((s) => s.count).length} 个`]],
     backup: [["上一次", backup?.last_at ? when(backup.last_at) : "还没有"], ["留着", `${backup?.count ?? 0} 份`], ...(backup?.error ? [["没备份成", backup.error]] : [])],
     hints: [],
+    review: reviewFacts(data.review),
   }[id];
+}
+
+function reviewFacts(review) {
+  const { by, problem, assistants } = state.review;
+  const who = { off: "关掉了", model: "识别模型", assistant: assistants.map((a) => a.name).join("、") || "AI 助理，还没接" }[by];
+  return [
+    ["由谁来做", who],
+    ...(problem ? [["现在", problem]] : []),
+    ...(review ? [["上一次", `${when(review.at)}${assistants.length > 1 && by === "assistant" ? ` ${review.who}` : ""}`]] : []),
+    ...(review ? [["结果", [review.looked !== null && `看了 ${count(review.looked)} 笔`, reviewFound() || "没有要改的"].filter(Boolean).join("，")]] : []),
+    ...(review?.rows || []).slice(0, 6).map((r) => [`${r.name} ${yuan(r.yuan)}`, verdict(r)]),
+  ];
 }
 
 const sheet = (title, facts, points, go) =>

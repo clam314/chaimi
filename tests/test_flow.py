@@ -10,6 +10,7 @@ from unittest.mock import patch
 from test_accounts import names
 from test_business_rules import Env, at, bill, env, run_tests
 from test_import import csv_of, qianji, upload
+from test_review import bills, by_model, run_now
 
 from app import flow
 from app.ai import AIUnavailableError, ParsedBillItem
@@ -234,6 +235,85 @@ async def test_an_import_is_one_story():
         assert (story["kind"], story["count"], len(story["rows"])) == ("csv_import", 70, flow.MAX_STORY_ROWS)
         f = await panorama(e)
         assert f["sources"][2]["count"] == 70 and f["stories"] == [], "导入的旧账在光点里，不逐批重演"
+
+
+# === 每晚复核 ===
+
+
+def moved(review: dict[str, Any]) -> dict[str, Any]:
+    """复核的每一笔从哪一类到哪一类，和要问人的原因"""
+    return {r["name"]: (r["from"], r["to"], r["why"]) for r in review["rows"]}
+
+
+async def test_the_nightly_review_is_a_story_too():
+    async with env() as e:
+        cats = {c["name"]: c["id"] for c in (await e.req("GET", "/meta"))["categories"]}
+        food, kid = cats["日常吃喝"], cats["孩子"]
+        await e.images([bill(at(0, "08:00"), 268, note="奶粉"), bill(at(0, "08:10"), 45, note="绘本"), bill(at(0, "08:20"), 12, note="早饭")])
+        await by_model(e)
+        f = await panorama(e)
+        assert f["review"] is None and f["reviewing"] is False and len(f["stories"]) == 1, "还没复核过"
+
+        have = await bills(e)
+        await run_now(
+            e, {"id": have["奶粉"]["id"], "verdict": "fix", "category_name": "孩子"},
+            {"id": have["绘本"]["id"], "verdict": "ask", "category_name": "孩子"},
+        )
+        n = await news(e, f["cursor"])
+        assert n["stories"] == [] and n["review"]["count"] == 2, "复核不是新记的账，单独给出来"
+        f = await panorama(e)
+        assert f["review"] == n["review"] and f["stories"][-1] == f["review"], "也排进最近几次里轮流演"
+        assert (f["review"]["kind"], f["review"]["who"], f["review"]["looked"]) == ("review", "识别模型", 3)
+        assert moved(f["review"]) == {"奶粉": (food, kid, ""), "绘本": (food, food, "category")}, "打了问号的没改账，也要看得到"
+
+        # 人回答过的、撤销了的，都不再是现在的样子
+        await e.resolve(have["绘本"]["id"], "confirm")
+        assert list(moved((await panorama(e))["review"])) == ["奶粉"]
+        [change] = [i for i in (await e.req("GET", "/changes"))["items"] if i["actor_name"] == "每晚复核"]
+        await e.req("POST", f"/activity/{change['id']}/undo", 200)
+        assert (await panorama(e))["review"]["rows"] == []
+
+        with e.db.session() as conn:
+            conn.execute("UPDATE expenses SET created_at = ?", (at(9, "08:00"),))
+        await run_now(e)
+        f = await panorama(e)
+        assert f["review"]["looked"] == 0 and {s["kind"] for s in f["stories"]} == {"ai_image"}, "一笔都没看的不用演"
+        await e.req("PUT", "/review", 200, json={"by": "off"})
+        assert (await panorama(e))["review"] is None, "关掉了"
+
+
+async def test_what_the_assistant_did_on_its_visit():
+    async with env() as e:
+        cats = {c["name"]: c["id"] for c in (await e.req("GET", "/meta"))["categories"]}
+        food, kid = cats["日常吃喝"], cats["孩子"]
+        await e.images([
+            bill(at(0, "08:00"), 268, note="奶粉"), bill(at(0, "08:10"), 9, note="早饭"), bill(at(0, "08:20"), 5, note="多记的"),
+            bill(at(0, "08:30"), 800, "转账给某人", tx_type="transfer"), bill(at(0, "08:40"), 7, note="后来删掉"),
+        ])
+        have = {**await bills(e), "转账给某人": (await e.queue())[0]}
+
+        async def patch_as_assistant(name: str, **body: Any) -> None:
+            await e.req("PATCH", f"/expenses/{have[name]['id']}", 200, headers=e.assistant, json=body)
+
+        await patch_as_assistant("早饭", note="早餐")
+        assert (await panorama(e))["review"] is None, "平时帮着改账不算复核"
+        with e.db.session() as conn:  # 上面这次改动是来复核以前的事
+            conn.execute("UPDATE activity SET at = ?", (at(1, "08:00"),))
+        await e.req("GET", "/review-queue", 200, params={"recent_days": 2}, headers=e.assistant)
+        f = await panorama(e)
+        assert (f["review"]["who"], f["review"]["looked"], f["review"]["rows"]) == ("AI 助理", None, []) and f["stories"][-1]["kind"] == "review"
+
+        await patch_as_assistant("奶粉", category_name="固定账单")
+        await patch_as_assistant("奶粉", category_name="孩子")
+        await patch_as_assistant("后来删掉", category_name="孩子")
+        await e.resolve(have["多记的"]["id"], "discard", headers=e.assistant)
+        await e.resolve(have["转账给某人"]["id"], "confirm", headers=e.assistant)
+        await e.req("PATCH", f"/expenses/{have['早饭']['id']}", 200, json={"category_name": "孩子"})
+        await e.req("DELETE", f"/expenses/{have['后来删掉']['id']}", 200)
+        review = (await news(e, f["cursor"]))["review"]
+        assert review["at"] == f["review"]["at"] and moved(review) == {
+            "奶粉": (food, kid, ""), "多记的": (food, "gone", ""), "转账给某人": ("held", food, ""),
+        }, "改了两次的只看最初和最后；自己改的、后来删掉的不算"
 
 
 if __name__ == "__main__":

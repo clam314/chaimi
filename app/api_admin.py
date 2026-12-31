@@ -342,15 +342,18 @@ async def api_flow(request: Request) -> JSONResponse:
     """「运转全景」的数据：账从哪来、途中拦下什么、归到哪。?days=7 只看最近 7 天记进来的，不给就是全部。"""
     require_admin(request)
     days = min(3650, max(0, as_int(request.query_params.get("days", "0"), "days")))
+    reviewer: Reviewer = request.app.state.reviewer
     with request.app.state.db.session() as conn:
-        return JSONResponse(flow.snapshot(conn, days))
+        return JSONResponse({**flow.snapshot(conn, days, reviewer.story(conn)), "reviewing": reviewer.running})
 
 
 async def api_flow_news(request: Request) -> JSONResponse:
-    """全景图开着时隔几秒来问一次：上次之后又记了什么，收件箱在忙什么。"""
+    """全景图开着时隔几秒来问一次：上次之后又记了什么，收件箱在忙什么，复核做到哪了。"""
     require_admin(request)
+    reviewer: Reviewer = request.app.state.reviewer
     with request.app.state.db.session() as conn:
-        return JSONResponse(flow.news(conn, request.query_params.get("after", "")))
+        news = flow.news(conn, request.query_params.get("after", ""))
+        return JSONResponse({**news, "review": reviewer.story(conn), "reviewing": reviewer.running})
 
 
 async def api_admin_stats(request: Request) -> JSONResponse:

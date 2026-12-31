@@ -118,8 +118,8 @@ class Env:
         body = {"amount_yuan": yuan, "category_name": "日常吃喝", "occurred_at": when, **extra}
         return (await self.req("POST", "/expenses", 201, json=body))["expense"]
 
-    async def resolve(self, eid: int, action: str, expect: int = 200, **extra: Any) -> dict[str, Any]:
-        return await self.req("POST", f"/expenses/{eid}/resolve", expect, json={"action": action, **extra})
+    async def resolve(self, eid: int, action: str, expect: int = 200, headers: dict[str, str] | None = None, **extra: Any) -> dict[str, Any]:
+        return await self.req("POST", f"/expenses/{eid}/resolve", expect, json={"action": action, **extra}, headers=headers or self.hdr)
 
 
 @asynccontextmanager

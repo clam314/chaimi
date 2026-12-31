@@ -103,6 +103,7 @@ function wideSpots(w, h) {
   const low = core.y + Math.min(196 * k, (h - core.y) * 0.74);
   SKIPS.forEach((key, i) => (spots[key] = { x: spots.sift.x + (i - 2.3) * 33 * k, y: low }));
   spots.held = { x: mix(spots.check.x, spots.sort.x, 0.72), y: low - 20 * k, r: 24 * k };
+  spots.review = { x: core.x, y: (core.y - r - 34) / 2, r: 17 * k }; // 悬在账本正上方，34 是分类的线绕圈时最远到哪
   spots.backup = { x: core.x - r * 0.62, y: h - 30 * k, r: 15 * k };
   spots.hints = { x: core.x + r * 0.42, y: h - 30 * k, r: 15 * k };
   return { spots, k, mouth: Math.PI, listX: w - list };
@@ -119,6 +120,7 @@ function tallSpots(w, h) {
   const side = Math.max(w - 34, w * 0.9);
   SKIPS.forEach((key, i) => (spots[key] = { x: side + (i - 2) * 7, y: spots.sift.y + 14 }));
   spots.held = { x: side, y: mix(spots.check.y, spots.sort.y, 0.62), r: 13 };
+  spots.review = { x: Math.max(34, core.x - r - 96), y: h - 52, r: 14 };
   return { spots, k: 1, mouth: -Math.PI / 2 };
 }
 
@@ -141,6 +143,7 @@ function slices(shares) {
 /**
  * w、h 是画面大小，tall 是窄屏，shares 是各分类占多少（从多到少）。
  * way(入口, 分类下标 / 没记的原因 / "held") 是那条线，way("shelf", 分类下标) 是从账本到右边清单的。
+ * 每晚复核：way("out", 分类下标) 从账本里取出来，way("back", 分类下标) 看完放回去，way("review") 是圈外那一段来回。
  */
 export function drawMap({ w, h, tall, shares }) {
   const { spots, k, mouth, listX } = tall ? tallSpots(w, h) : wideSpots(w, h);
@@ -200,6 +203,8 @@ export function drawMap({ w, h, tall, shares }) {
   }
   routes.set("csv_import:held", leave("csv_import").to(spots.held.x, spots.held.y, 0, 1, { tint: 1 }));
 
+  for (const [name, route] of toReview(core, spots.review, shares.map((_, c) => mouth + (arcs[c][0] + arcs[c][1]) / 2))) routes.set(name, route);
+
   // 分类清单和账本对齐居中；画面矮时整个往上挪，免得最后一类挤出底边
   const step = Math.min(46 * k, (h - 24) / shares.length);
   const top = Math.min(core.y - (step * (shares.length - 1)) / 2, h - 24 * k - step * (shares.length - 1));
@@ -249,6 +254,31 @@ function toShelf(core, mouth, arcs, c, x, y) {
     route.turn(route.dx / d, route.dy / d);
   }
   return route.to(x, y, 1, 0, { out: 0.45, into: 0.45 });
+}
+
+/** 每晚复核的来回：账沿着圈里绕到离它最近的边上，出去绕它一圈，再从旁边进来，回到该在的那一类。angles 是各分类在圈上的方向 */
+function toReview(core, { x, y }, angles) {
+  const door = Math.atan2(y - core.y, x - core.x);
+  const [exit, entry] = [door - 0.2, door + 0.2];
+  const [ox, oy] = [Math.cos(door), Math.sin(door)]; // 从账本往外
+  const rim = (a) => [core.x + Math.cos(a) * core.r * 1.04, core.y + Math.sin(a) * core.r * 1.04, Math.cos(a), Math.sin(a)];
+  const nearest = (a) => door + Math.atan2(Math.sin(a - door), Math.cos(a - door)); // 哪边近走哪边
+  const home = (a, r) => [core.x + Math.cos(a) * core.r * r, core.y + Math.sin(a) * core.r * r];
+  const inside = (t) => mix(0.82, 0.63, smooth(0, 0.3, t)); // 从光点铺开的地方走到里面那圈空道上
+  const leave = (route) => route.to(x, y, -oy, ox, { mark: "review", out: 0.5, into: 0.5 });
+  const enter = (route) => {
+    const [ex, ey, dx, dy] = rim(entry);
+    route.slow = true;
+    return route.to(ex, ey, -dx, -dy, { out: 0.5, into: 0.5 });
+  };
+  const routes = new Map([["review", enter(leave(new Route(...rim(exit), 3)))]]);
+  angles.map(nearest).forEach((angle, c) => {
+    const out = new Route(...home(angle, 0.82), -Math.cos(angle), -Math.sin(angle), 2, 1);
+    routes.set(`out:${c}`, leave(out.around(core, (t) => [mix(angle, exit, smooth(0, 0.85, t)), core.r * mix(inside(t), 1.04, smooth(0.72, 1, t))])));
+    const back = enter(new Route(x, y, -oy, ox, 2, 1));
+    routes.set(`back:${c}`, back.around(core, (t) => [mix(entry, angle, smooth(0.15, 1, t)), core.r * mix(inside(1 - t), 1.04, smooth(0.28, 0, t))]));
+  });
+  return routes;
 }
 
 /* ================= 每笔账落在哪 ================= */

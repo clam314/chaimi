@@ -17,10 +17,12 @@ import sqlite3
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.activity import bill_changes
 from app.ai import AIUnavailableError, Finding, review_bills_with_ai
 from app.auth import Actor, list_keys
 from app.config import Settings
 from app.db import CST, Database, now_cst_str
+from app.flow import MAX_STORY_ROWS
 from app.ledger import match_merchant_rule, money, paid_cents
 from app.pipeline import MODEL_ACTOR, always_applies
 
@@ -37,6 +39,7 @@ LOOK_BACK = timedelta(days=7)  # 停了很久才又开，最多往回看这么�
 BILLS_AT_ONCE = 60
 MAX_OTHERS = 200
 MAX_ASKS = 5  # 一次最多问这么多笔，待核对里堆满了就没人看了
+ASKED = "复核时"  # 复核时问的都这样开头，和识别时就拿不准的分得开
 
 
 class ReviewBusy(Exception):
@@ -200,6 +203,59 @@ class Reviewer:
         names = "".join(f"「{a['name']}」" for a in assistants)
         return f"每晚复核没有人做：{names}{'都' if len(assistants) > 1 else ''}还没有来过"
 
+    # === 给运转全景看的 ===
+
+    def story(self, conn: sqlite3.Connection) -> dict[str, Any] | None:
+        """
+        现在归它做的那一方上次复核的经过，写成运转全景里的一个 story（见 flow.py）。关掉了、还没做过的是 None。
+
+        rows 里 from 是原来的分类，to 是看完以后的；"held" 是没计入、等人点头，"gone" 是去掉了。why 是拿不准、要问人的原因。
+        looked 是看了几笔，助理看了几笔它不说，是 None。
+        """
+        by_model = self.settings.review_by == "model"
+        if by_model:
+            last = self._read().get("last")
+            if not last:
+                return None
+            who, at, until, looked = REVIEW_ACTOR, last["at"], "9999", last["looked"]
+        else:
+            assistants = self._assistants() if self.settings.review_by == "assistant" else []
+            if not assistants or not assistants[0]["came_at"]:
+                return None
+            key = assistants[0]  # 最近来过的排在最前
+            who, at, looked = Actor("assistant", key["name"], key["id"]), key["came_at"], None
+            until = _text(datetime.fromisoformat(at) + VISIT)
+        changed = conn.execute(
+            """
+            SELECT * FROM activity WHERE topic = 'expense' AND before_json != '' AND undone_at = ''
+              AND actor_kind = ? AND (actor_id = ? OR (actor_id IS NULL AND actor_name = ?)) AND at BETWEEN ? AND ?
+            ORDER BY id
+            """,
+            (who.kind, who.ref_id, who.name, at, until),
+        ).fetchall()
+        rows = [
+            {"name": after["note"] or after["merchant"] or "一笔账", "yuan": after["amount_cents"] / 100,
+             "from": _place(before), "to": _place(after), "why": ""}
+            for bill_id, (before, after) in bill_changes(changed).items()
+            if after["status"] == "deleted" or conn.execute(  # 后来删掉的不再演
+                "SELECT 1 FROM expenses WHERE id = ? AND status != 'deleted'", (bill_id,)
+            ).fetchone()
+        ]
+        if by_model:  # 只打了问号的没有改账，操作记录里没有，要看账单上还挂着的
+            rows += [
+                {"name": b["note"] or b["merchant"] or "一笔账", "yuan": b["amount_cents"] / 100,
+                 "from": _place(b), "to": _place(b), "why": b["review_kind"]}
+                for b in conn.execute(
+                    """
+                    SELECT * FROM expenses WHERE status = 'active' AND needs_review = 1
+                      AND review_reason LIKE ? || '%' AND updated_at >= ? ORDER BY id
+                    """,
+                    (ASKED, at),
+                )
+            ]
+        return {"job": None, "kind": "review", "who": "识别模型" if by_model else who.name, "at": at, "images": 0, "said": "",
+                "looked": looked, "count": len(rows), "rows": rows[:MAX_STORY_ROWS]}
+
     # === 由识别模型来做 ===
 
     async def run_if_due(self, now: datetime | None = None) -> bool:
@@ -325,11 +381,11 @@ class Reviewer:
                     continue
                 elif f.verdict == "ask":
                     if better or f.reason:
-                        ask(b, "category", "复核时" + (f"觉得更像「{f.category_name}」" if better else "拿不准分类") + _because(f))
+                        ask(b, "category", ASKED + (f"觉得更像「{f.category_name}」" if better else "拿不准分类") + _because(f))
                 elif twin and twin["id"] not in asked and _may_be_same(b, twin) and unchanged(twin):
                     also = "" if twin["status"] == "pending_confirm" else "，目前两笔都已计入"
                     said = twin["note"] or twin["merchant"] or "另一笔"
-                    ask(b, "duplicate", f"复核时觉得和「{said}」{money(paid_cents(twin))} 是同一笔{also}{_because(f)}", twin["id"])
+                    ask(b, "duplicate", f"{ASKED}觉得和「{said}」{money(paid_cents(twin))} 是同一笔{also}{_because(f)}", twin["id"])
         return done
 
     # === 每晚自动运行 ===
@@ -354,6 +410,11 @@ class Reviewer:
         if self._task is not None:
             self._task.cancel()
             self._task = None
+
+
+def _place(bill: Any) -> int | str:
+    """这笔账在全景图上的哪里"""
+    return {"pending_confirm": "held", "deleted": "gone"}.get(bill["status"], bill["category_id"])
 
 
 def _because(finding: Finding) -> str:

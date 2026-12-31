@@ -44,7 +44,7 @@ def _batch_rows(conn: sqlite3.Connection, batch: int) -> list[sqlite3.Row]:
     return conn.execute(f"SELECT * FROM activity WHERE {_IN_BATCH} ORDER BY id", (batch, batch)).fetchall()
 
 
-def _bill_changes(rows: list[sqlite3.Row]) -> dict[int, tuple[dict[str, Any] | None, dict[str, Any]]]:
+def bill_changes(rows: list[sqlite3.Row]) -> dict[int, tuple[dict[str, Any] | None, dict[str, Any]]]:
     """账单 ID -> (改动前, 改动后)。一次操作可能对同一笔账改了几步，只取最初和最后的样子；新记的账没有“改动前”。"""
     changes: dict[int, tuple[dict[str, Any] | None, dict[str, Any]]] = {}
     for r in rows:
@@ -114,7 +114,7 @@ class Wording:
 
 
 def _render(rows: list[sqlite3.Row], words: Wording, max_lines: int = MAX_LINES) -> dict[str, Any]:
-    bills = _bill_changes(rows)
+    bills = bill_changes(rows)
     changes = list(bills.values())
     gone = any(eid in words.purged and _was_there(before) for eid, (before, _) in bills.items())
     title = "；".join(r["detail"] for r in rows if r["detail"])
@@ -195,7 +195,7 @@ def undo(conn: sqlite3.Connection, batch: int) -> None:
     商户记忆这类连带改动不影响总额，后来又改过的就留着不动。
     """
     rows = _batch_rows(conn, batch)
-    changes, side = _bill_changes(rows), _side_changes(rows)
+    changes, side = bill_changes(rows), _side_changes(rows)
     if not changes and not side:
         raise LedgerError("这条记录没有可以恢复的账单", 404)
     if rows[0]["undone_at"]:

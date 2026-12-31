@@ -10,8 +10,8 @@ const TAIL = 12; // 拖尾分几节
 const STRAND_STEPS = 110;
 export const MAX_ARCS = 12;
 /** 分类以外的几种颜色，排在分类后面 */
-export const INK = { plain: MAX_ARCS, held: MAX_ARCS + 1, dropped: MAX_ARCS + 2, ember: MAX_ARCS + 3 };
-const COLORS = MAX_ARCS + 4;
+export const INK = { plain: MAX_ARCS, held: MAX_ARCS + 1, dropped: MAX_ARCS + 2, ember: MAX_ARCS + 3, moon: MAX_ARCS + 4 };
+const COLORS = MAX_ARCS + 5;
 const WAVES = 4;
 
 const SHARED = `#version 300 es
@@ -467,7 +467,7 @@ export function drawStill(canvas, { map, dots, strands, colors, ratio }) {
   Object.assign(canvas, { width: w * ratio, height: h * ratio });
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
-  const color = (i) => colors[i] || { [INK.held]: "#FAB219", [INK.dropped]: "#8E8379" }[i] || "#FFE6C8";
+  const color = (i) => colors[i] || { [INK.held]: "#FAB219", [INK.dropped]: "#8E8379", [INK.moon]: "#BCD0FF" }[i] || "#FFE6C8";
   ctx.scale(ratio, ratio);
   ctx.globalCompositeOperation = "lighter";
   for (const s of strands) {

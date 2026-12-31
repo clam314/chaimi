@@ -344,6 +344,7 @@ jizhang/
 - **停下来**：按了暂停、3 分钟没人动（`NAP_MS`）、滚出画面，都要停。这三样一律用 `shift()` 改，它会连同网页元素的动画一起停；停着时没有循环在跑，改了画面要调 `redraw()`，不然看不到变化。
 - **按“什么时候记进来的”统计**，不是消费日期，所以和统计页的月份对不上是正常的。总数只算 `active`，和总额口径一致。
 - **一次记账是一个 story**：谁、从哪个入口，以及每一行最后去了哪（`to`：分类 ID、`held` 等人点头，或没另记一笔的原因）。新增一种“识别出来但不记”的结果时，要在 `flow.SKIPPED` 里归进五类原因之一，否则那一行不会出现在画面上。
+- **每晚复核也是一个 story**，`kind` 是 `review`，由 `Reviewer.story()` 给出：每一行多一个 `from`，从账本里的哪一类取出来的；`to` 除了分类 ID 和 `held`，还可以是 `gone`（去掉了）。改了账的从操作记录里取；只打了问号的不进操作记录（`needs_review` 不在 `EXPENSE_TRACKED` 里），按 `review_reason` 开头的 `ASKED` 从账单上找，所以复核时写原因一律用它开头。助理是边看边改的，网页比对两次的 `rows`，只演多出来的。
 - **入口**有六个：手机手记、AI 助理、账单导入、拍截图、语音记账、一句话。`bills` 用下标指代入口，所以 `flow.SOURCES` 和 `flow-map.js` 的 `SOURCES` 必须一样、顺序也一样；加入口时，`flow.js` 里的 `NAMES`、`ICONS`、`ABOUT` 也要各补一条，漏了 `ABOUT` 点开那一站会报错。
 - **分工**：`flow-map.js` 只算位置，`flow-stage.js` 只管画，`flow.js` 决定什么时候流什么。每条线事先算成 128 个点存进一张贴图，光点的位置在显卡里按时间查表，几百个同时飞也不占脚本时间；账单超过 900 笔时一个光点代表好几笔（`per_dot`）。
 - **画不了的时候**：不支持 WebGL 2 就画一张静态图；系统开了“减弱动态效果”的，不飞、不重演，数字照常更新。
@@ -443,8 +444,8 @@ jizhang/
 | :--- | :--- | :--- | :--- |
 | `GET` | `/admin/stats` | 管理员 | 「支出统计」的数据：`?window=6m`、`12m` 或某一年 `2026`，`?user_id=` 只看一个人。时间段截止到最近有账的月份，填了将来日期的账不会把它往后推；月均从这个人第一笔账那个月算起 |
 | `GET` / `PUT` | `/preferences` | 管理员 | 判定参数，见 4.12。`PUT` 只传要改的，有一项不对就整个不存 |
-| `GET` | `/flow` | 管理员 | 「运转全景」整张图的数据，`?days=7`、`30` 或 `0`（全部），按记进来的时间算：总数 `total`、各入口 `sources`、各分类 `categories`、每一笔 `bills`、认出却没另记的 `skipped`、收件箱现状、等人确认的 `held`、最近几次记账 `stories`，以及接着问新动静用的 `cursor` |
-| `GET` | `/flow/news` | 管理员 | `?after=<上一次的 cursor>`：之后刚交上来的素材 `arrived`、记完的 `stories`、收件箱现状，和新的 `cursor`。`cursor` 不对返回 400 |
+| `GET` | `/flow` | 管理员 | 「运转全景」整张图的数据，`?days=7`、`30` 或 `0`（全部），按记进来的时间算：总数 `total`、各入口 `sources`、各分类 `categories`、每一笔 `bills`、认出却没另记的 `skipped`、收件箱现状、等人确认的 `held`、最近几次记账 `stories`、上次每晚复核 `review`（没做过、关掉了是 `null`）、是不是正在复核 `reviewing`，以及接着问新动静用的 `cursor` |
+| `GET` | `/flow/news` | 管理员 | `?after=<上一次的 cursor>`：之后刚交上来的素材 `arrived`、记完的 `stories`、收件箱现状、`review` 和 `reviewing`（同上），和新的 `cursor`。`cursor` 不对返回 400 |
 | `GET` | `/assistant-skill` | 管理员、助理 | 下载给助理用的 Skill：`?format=zip`（默认）或 `md`，`?base=` 是助理连过来用的地址，只留协议、主机和端口，不给就用现在访问的。不含密钥和家里的信息 |
 | `GET` | `/ai` | 管理员 | 主模型和备用模型的配置（密钥只给末 4 位）、配置问题、是否以后台保存的为准 |
 | `PUT` / `DELETE` | `/ai/{slot}` | 管理员 | `slot` 为 `main` 或 `fallback`。`PUT` 保存 `{protocol, base_url, model, api_key}`，立即生效；`DELETE` 不再使用这一个 |

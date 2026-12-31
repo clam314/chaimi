@@ -30,8 +30,8 @@ MAX_STORY_ROWS = 60
 RECENT_STORIES = 8
 
 
-def snapshot(conn: sqlite3.Connection, days: int) -> dict[str, Any]:
-    """整张图的数据。days 是最近几天（含今天），0 表示从头到现在。"""
+def snapshot(conn: sqlite3.Connection, days: int, review: dict[str, Any] | None = None) -> dict[str, Any]:
+    """整张图的数据。days 是最近几天（含今天），0 表示从头到现在。review 是上次每晚复核，见 Reviewer.story()。"""
     conn.execute("BEGIN")  # 几次查询看的是同一刻的账本，数字才对得上，也不会漏掉夹在中间记进来的
     since = (datetime.now(CST) - timedelta(days=days - 1)).strftime("%Y-%m-%d 00:00:00") if days else ""
     return {
@@ -53,7 +53,8 @@ def snapshot(conn: sqlite3.Connection, days: int) -> dict[str, Any]:
             FROM merchant_rules
             """
         ).fetchone()),
-        "stories": recent_stories(conn),
+        "stories": sorted(recent_stories(conn) + ([review] if review and review["looked"] != 0 else []), key=lambda s: s["at"]),
+        "review": review,
     }
 
 
@@ -146,6 +147,7 @@ def _job_source(job: sqlite3.Row) -> str:
 #
 # 每次记账是一个 story：谁、什么时候、从哪个入口（kind），以及 rows 里每一行最后去了哪（to）——
 # 分类 ID 是进了账本，"held" 是等人点头，其余是没另记一笔的原因（SKIPPED 的值）。
+# 每晚复核也是一个 story，kind 是 "review"，由 review.py 给出：它的每一行还有 from，从账本里的哪一类取出来的。
 
 
 def recent_stories(conn: sqlite3.Connection) -> list[dict[str, Any]]:
