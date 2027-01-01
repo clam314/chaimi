@@ -339,12 +339,14 @@ async def api_import(request: Request) -> JSONResponse:
 
 
 async def api_flow(request: Request) -> JSONResponse:
-    """「运转全景」的数据：账从哪来、途中拦下什么、归到哪。?days=7 只看最近 7 天记进来的，不给就是全部。"""
+    """「运转全景」的数据：账从哪来、途中拦下什么、归到哪。?period=month 只看本月的，year 是全年，不给就是全部。"""
     require_admin(request)
-    days = min(3650, max(0, as_int(request.query_params.get("days", "0"), "days")))
+    period = request.query_params.get("period", "all")
+    if period not in flow.PERIODS:
+        raise HTTPException(status_code=400, detail="period 只能是 month（本月）、year（全年）或 all（全部）")
     reviewer: Reviewer = request.app.state.reviewer
     with request.app.state.db.session() as conn:
-        return JSONResponse({**flow.snapshot(conn, days, reviewer.story(conn)), "reviewing": reviewer.running})
+        return JSONResponse({**flow.snapshot(conn, period, reviewer.story(conn)), "reviewing": reviewer.running})
 
 
 async def api_flow_news(request: Request) -> JSONResponse:

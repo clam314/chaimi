@@ -45,6 +45,10 @@ const HANDED = {
 };
 const HOLD = { duplicate: "像是记过了", transfer: "大额转给个人", refund: "整笔退了" };
 
+/** 看哪段时间的账，按消费日期算，和 flow.py 的 PERIODS 一样 */
+const PERIODS = { month: "本月", year: "全年", all: "全部" };
+const SPAN = { month: "本月", year: "今年", all: "" }; // 写进句子里时这样叫
+
 const count = (n) => n.toLocaleString("zh-CN");
 const roughly = (n) => `¥${Math.round(n).toLocaleString("zh-CN")}`;
 const sum = (list) => list.reduce((a, b) => a + b, 0);
@@ -72,9 +76,9 @@ export const renderFlow = () => `
     <header class="flow-bar">
       <strong class="flow-name">运转全景</strong>
       <span id="flow-live" class="flow-live">实时</span>
-      <div class="flow-range" role="group" aria-label="看哪段时间记进来的">
-        ${[[7, "近 7 天"], [30, "近 30 天"], [0, "全部"]]
-          .map(([n, text]) => `<button type="button" data-do="flow-days" data-id="${n}">${text}</button>`)
+      <div class="flow-range" role="group" aria-label="看哪段时间的账">
+        ${Object.entries(PERIODS)
+          .map(([key, text]) => `<button type="button" data-do="flow-period" data-id="${key}">${text}</button>`)
           .join("")}
       </div>
       <div class="flow-tools">
@@ -109,7 +113,7 @@ export const renderFlow = () => `
 
 /* ================= 画面 ================= */
 
-let days = 0;
+let period = "month"; // 平时先关心这个月
 let latest = null; // 上次取到的数据
 let view = null; // 开着的全景图。离开概览就整个丢掉
 let welcomed = false; // 开场只演一遍，再回来直接看结果
@@ -154,7 +158,7 @@ class Panorama {
     this.watched = new IntersectionObserver(([entry]) => this.shift({ onScreen: entry.isIntersecting }));
     this.watched.observe(this.scene);
     this.showTools();
-    this.showDays();
+    this.showPeriod();
     this.shift({});
   }
 
@@ -217,7 +221,7 @@ class Panorama {
 
   /** 刚打开。没连上就隔几秒再试，不让人对着一块黑的干等 */
   async open(opening) {
-    if (!opening && latest?.days === days) this.show(latest); // 切回来时先照上次的画，再去取新的
+    if (!opening && latest?.period === period) this.show(latest); // 切回来时先照上次的画，再去取新的
     try {
       await this.load({ opening });
     } catch {
@@ -230,8 +234,8 @@ class Panorama {
 
   /** opening：从第一笔开始重新入库一遍；否则直接是记好的样子 */
   async load({ opening = false } = {}) {
-    const data = await api(`/api/v1/flow?days=${days}`);
-    if (this.closed || data.days !== days) return;
+    const data = await api(`/api/v1/flow?period=${period}`);
+    if (this.closed || data.period !== period) return;
     this.live(true);
     this.show(data, opening);
     clearTimeout(this.polling);
@@ -239,18 +243,29 @@ class Panorama {
   }
 
   show(data, opening = false) {
+    const anew = opening || this.data?.dates !== data.dates;
     this.data = latest = data;
     this.shelves = shelve(data.categories);
     this.shelfOf = new Map(this.shelves.flatMap((s, i) => s.ids.map((id) => [id, i])));
     this.place = data.categories.map((c) => this.shelfOf.get(c.id)); // bills 里的分类下标 -> 右边清单第几行
     this.heat = this.shelves.map(() => 0);
+    if (anew) { // 换了时间范围，或者要从头来：正在演的、等着演的都算在新取的数里了
+      this.stop();
+      this.stage?.clear(); // 还在飞的光点记的是原来那张图上的线
+      this.events = [];
+      this.busy = {};
+      this.hits = {};
+      this.fresh = [];
+      this.awaiting.clear();
+      this.turn = undefined;
+    }
     this.build(opening && !calm() && this.stage && data.bills.length > 0);
   }
 
   build(opening) {
     $("flow-shelves").innerHTML = this.shelves.map(shelfHtml).join("");
     this.rowsOfShelf = [...$("flow-shelves").children].map((el) => el.querySelector(".flow-shelf-num"));
-    this.showDays();
+    this.showPeriod();
     $("flow-reel").innerHTML = reelHtml(this.data.stories);
     $("flow-figures").querySelector("div").innerHTML = figuresHtml(this.data, this.shelves);
     this.settled = !opening;
@@ -259,7 +274,6 @@ class Panorama {
     $("flow-latest").textContent = "";
     this.turn ??= Math.max(0, this.data.stories.findLastIndex((s) => s.images)); // 先演一次截图，每一站都走得到
     if (opening) {
-      this.stop();
       this.shift({ paused: false, napping: false });
       this.showTools();
       this.opened = this.time + 0.9;
@@ -272,6 +286,8 @@ class Panorama {
     }
     this.relayout(true);
     this.describe();
+    this.hover = undefined; // 鼠标底下可能换了一笔
+    this.point(this.pointer);
   }
 
   totals() {
@@ -293,7 +309,7 @@ class Panorama {
     if (!this.closed) this.polling = setTimeout(() => this.poll(), POLL_MS);
   }
 
-  take({ cursor, arrived, stories, review, ...queue }) {
+  take({ cursor, today, arrived, stories, review, ...queue }) {
     if (this.closed) return;
     const news = this.reviewNews(review);
     const changed = cursor !== this.data.cursor;
@@ -304,6 +320,7 @@ class Panorama {
     const done = new Set(stories.map((s) => s.job));
     this.fresh.push(...arrived.filter((a) => !done.has(a.job)).map((a) => ({ ...a, rows: null })), ...stories, ...news);
     if (changed && !stories.length && !arrived.length) this.stale = true; // 有人改了账、删了账：不用演，对一遍数就行
+    if (today !== this.data.today) this.stale = true; // 开着过了夜：“今天”成了昨天，本月也可能换了一个月
     if ((this.fresh.length && this.paused) || this.fresh.length > BACKLOG) return this.catchUp();
     if (this.fresh.length && this.settled) {
       if (this.act && !this.acting.live) this.stop(); // 重演先让一让
@@ -380,7 +397,7 @@ class Panorama {
     if (!force && this.map && this.map.w === w && this.map.h === h) return;
     const turned = this.map && this.map.tall !== tall;
     const total = sum(this.shelves.map((s) => s.yuan)) || 1;
-    this.map = { ...drawMap({ w, h, tall, shares: this.shelves.map((s) => s.yuan / total || 0) }), w, h };
+    this.map = { ...drawMap({ w, h, tall, shares: this.shelves.map((s) => (s.count ? s.yuan / total || 1e-6 : 0)) }), w, h };
     this.placeLabels();
     this.makeDots();
     if (this.stage) {
@@ -462,11 +479,14 @@ class Panorama {
     const pace = this.speed(460);
     const start = (part) => (this.settled ? -1000 : this.opened + spread * part);
     const spots = homes(map, bills.map((b) => this.place[b[1]]));
+    this.departures = bills.map((_, i) => i).sort((a, b) => bills[a][3] - bills[b][3]); // 开场按日子先后出发
+    const turn = [];
+    this.departures.forEach((i, n) => (turn[i] = n));
     const scale = map.core.r / 155;
     this.dots = bills.map(([s, c, amount], i) => {
       const way = map.way(SOURCES[s], this.place[c]);
       return {
-        path: way.row, birth: start(i / bills.length), lasts: (way.cost / pace) * (0.92 + roll() * 0.2),
+        path: way.row, birth: start(turn[i] / bills.length), lasts: (way.cost / pace) * (0.92 + roll() * 0.2),
         lane: map.lane(this.place[c]) + (roll() - 0.5) * 0.2, size: dotSize(amount) * scale, color: this.place[c],
         home: spots[i], source: s,
       };
@@ -540,6 +560,13 @@ class Panorama {
     this.says.set(key, this.time + hold);
   }
 
+  hush(key) {
+    this.says.delete(key);
+    this.spots[key].classList.remove("is-on");
+    if (this.idle[key]) this.write(key, this.idle[key]);
+    else this.numbers();
+  }
+
   hit(key, busy = 1) {
     this.hits[key] = this.time;
     this.busy[key] = Math.max(this.busy[key] || 0, busy);
@@ -553,10 +580,11 @@ class Panorama {
 
   rest() {
     const { per_dot, bills } = this.data;
+    const span = SPAN[this.data.period];
     this.root.classList.remove("is-now");
     const mouse = matchMedia("(hover: hover)").matches;
     if (this.napping) return this.tell([`没人动，先歇着。${mouse ? "动一下鼠标" : "碰一下屏幕"}接着演，有新账也会自己醒`]);
-    if (!bills.length) return this.tell(["还没有账。记下第一笔，就会从左边流进来"]);
+    if (!bills.length) return this.tell([`${span}还没有账。记下第一笔，就会从左边流进来`]);
     const look = mouse && this.stage ? "，指着它能看到是哪笔" : "，颜色是它归的类";
     this.tell([per_dot > 1 ? `每 ${per_dot} 笔账画一个光点${look}` : `每个光点都是一笔真实的账${look}`]);
   }
@@ -566,7 +594,8 @@ class Panorama {
     $("flow-total").textContent = tally.yuan >= 1e6 ? roughly(tally.yuan) : yuan(tally.yuan);
     $("flow-count").textContent = `${count(tally.count)} 笔`;
     this.rowsOfShelf.forEach((el, i) => {
-      const text = this.shelves[i].count ? `${roughly(tally.shelves[i])} · ${Math.round((tally.shelves[i] / (tally.yuan || 1)) * 100)}%` : "";
+      el.parentElement.classList.toggle("is-empty", !this.filled(i));
+      const text = this.filled(i) ? `${roughly(tally.shelves[i])} · ${Math.round((tally.shelves[i] / (tally.yuan || 1)) * 100)}%` : "";
       if (el.textContent !== text) el.textContent = text;
     });
     SOURCES.forEach((key, i) => this.says.has(key) || this.write(key, isOpen(key) || tally.sources[i] ? `${count(tally.sources[i])} 笔` : "没开"));
@@ -579,6 +608,16 @@ class Panorama {
       this.spots[kind].classList.toggle("is-empty", !n);
     });
     $("flow-stopped").textContent = `拦下 ${count(Math.round(stopped * part))}`; // 窄屏放不下五个格子，合成一个数
+  }
+
+  /** 这一类在这段时间里有没有账，刚落进来的也算 */
+  filled(shelf) {
+    return this.shelves[shelf].count > 0 || this.tally.shelves[shelf] > 0;
+  }
+
+  /** 这一笔在不在正看着的这段时间里 */
+  counts(row) {
+    return row.day.startsWith(this.data.dates);
   }
 
   /* ---------- 一帧一帧往前走 ---------- */
@@ -644,11 +683,7 @@ class Panorama {
       due.sort((a, b) => a.at - b.at).forEach((e) => (e.act && e.act !== this.act) || e.run());
     }
     for (const [key, until] of this.says) {
-      if (until > this.time) continue;
-      this.says.delete(key);
-      this.spots[key].classList.remove("is-on");
-      if (this.idle[key]) this.write(key, this.idle[key]);
-      else this.numbers();
+      if (until <= this.time) this.hush(key);
     }
     const fade = Math.exp(-dt * 2.1);
     for (const key of Object.keys(this.busy)) this.busy[key] *= fade;
@@ -667,13 +702,13 @@ class Panorama {
     this.events.push({ at: this.time + delay, run, act });
   }
 
-  /** 开场：账按记进来的先后涌进账本，数字跟着往上滚 */
+  /** 开场：账按日子先后涌进账本，数字跟着往上滚 */
   pour() {
     const { tally, data, dots, landings } = this;
     const { bills, total } = data;
     const all = (tally.all ||= sum(bills.map((b) => b[2])) || 1);
-    while (tally.left < bills.length && dots[tally.left].birth <= this.time) {
-      const s = bills[tally.left++][0];
+    while (tally.left < bills.length && dots[this.departures[tally.left]].birth <= this.time) {
+      const s = bills[this.departures[tally.left++]][0];
       tally.sources[s] = Math.round((++tally.out[s] / this.perSource[s]) * data.sources[s].count);
       this.hit(SOURCES[s], 0.8);
     }
@@ -719,12 +754,15 @@ class Panorama {
 
   paint() {
     const { stage, map } = this;
-    if (!stage) return drawStill($("flow-canvas"), { map, dots: this.dots, strands: this.strands(), colors: this.shelves.map((s) => s.glow), ratio: this.ratio });
+    if (!stage) return drawStill($("flow-canvas"), {
+      map, dots: this.dots, strands: this.strands(), ratio: this.ratio,
+      colors: this.shelves.map((s) => s.glow), filled: this.shelves.map((_, c) => this.filled(c)),
+    });
     this.gates.forEach((key, i) => {
       const scan = (key === "read" && (this.data.working || this.reading)) || (key === "review" && (this.data.reviewing || this.reviewing)) ? 1 : 0;
       stage.gates.set(i, [Math.max(this.busy[key] || 0, scan * 0.9), this.hits[key] ?? -99, key === "held" ? -1 : scan, isOpen(key) ? 1 : 0.35], 4);
     });
-    const arcs = new Float32Array(map.arcs.flatMap(([a, b], c) => [a, b, c, this.heat[c]]));
+    const arcs = new Float32Array(map.arcs.flatMap(([a, b], c) => [a, b, c, this.filled(c) || this.heat[c] > 0.05 ? this.heat[c] : -1]));
     const { category, source, level } = this.focus;
     stage.draw({
       time: this.time, core: map.core, mouth: map.mouth, arcs, warm: this.warm, hover: this.hover,
@@ -780,6 +818,7 @@ class Panorama {
     this.reading = this.reviewing = false;
     this.riders.forEach((r) => r.el.remove());
     this.riders = [];
+    for (const key of [...this.says.keys()]) this.hush(key); // 演到一半停下的，那一站别还说着
     this.closeSlip();
     this.markReel(null);
   }
@@ -846,7 +885,7 @@ class Panorama {
     const read = isRead(kind);
     const pace = this.speed(185);
     const gap = Math.max(0.2, Math.min(0.75, 7 / rows.length));
-    const passed = { kept: 0, yuan: 0, dropped: 0, held: 0 };
+    const passed = { kept: 0, yuan: 0, dropped: 0, held: 0, outside: 0 };
     let last = start;
     // 开头这几句说到最后都留着
     const one = total === 1 ? `「${rows[0].name}」` : ` ${count(total)} 笔`;
@@ -891,7 +930,7 @@ class Panorama {
     });
     if (read) this.later(start + 0.25 + (rows.length - 1) * gap + 0.7, () => this.closeSlip(true), act);
 
-    this.finish(last, () => [...opening, ...outcome(passed)], live);
+    this.finish(last, () => [...opening, ...outcome(passed, SPAN[this.data.period])], live);
   }
 
   /** 演到 last 就完了：说一句结果，歇一会儿。刚发生的还要对一遍数 */
@@ -956,13 +995,13 @@ class Panorama {
     this.finish(last, () => [`${who}来复核`, saw, ...found], live);
   }
 
-  /** 那次复核还看过哪些没问题的：之前两天里记进来的。识别模型只看认出来的，手记的它不看 */
+  /** 那次复核还看过哪些没问题的：那两天里记进来的。识别模型只看认出来的，手记的它不看 */
   glanced({ at, looked, rows }) {
     const { bills, from } = this.data;
     const today = (new Date(at.slice(0, 10)) - new Date(from)) / DAY_MS;
     const most = looked === null ? GLANCED : Math.min(GLANCED, looked - rows.length);
-    const near = bills.flatMap(([s, , amount, day, name], i) => {
-      const its = day <= today && day >= today - 1 && (looked === null || isRead(SOURCES[s]));
+    const near = bills.flatMap(([s, , amount, , name, booked], i) => {
+      const its = booked <= today && booked >= today - 1 && (looked === null || isRead(SOURCES[s]));
       return its && !rows.some((r) => r.name === name && r.yuan === amount) ? [i] : [];
     });
     return most > 0 ? near.slice(-most) : [];
@@ -987,7 +1026,7 @@ class Panorama {
       this.warm = Math.min(1.6, this.warm + 0.35);
       this.stage?.ripple(this.time, to);
     }
-    if (!live) return;
+    if (!live || !this.counts(row)) return;
     const { tally } = this;
     if (from !== undefined) tally.shelves[from] -= row.yuan;
     if (to !== undefined) tally.shelves[to] += row.yuan;
@@ -1016,7 +1055,7 @@ class Panorama {
     this.later(at("sort"), () => {
       this.hit("sort", 0.8);
       this.tint(flag, shelf);
-      const { name } = this.shelves[shelf];
+      const name = categoryName(row.to);
       const shop = `认得\u200b${row.shop}`; // 店名太长时在“认得”后面换行（那里藏着一个零宽空格）
       this.say("sort", row.why ? `${row.name} → ${name}，打个问号` : row.shop ? `${shop} → ${name}` : `${row.name} → ${name}`);
     }, act);
@@ -1029,7 +1068,7 @@ class Panorama {
       if (live) {
         const { held, skipped } = this.data;
         if (row.to === "held") Object.assign(held, { count: held.count + 1, yuan: held.yuan + row.yuan });
-        else skipped.push([kind, row.to, 1]);
+        else if (this.counts(row)) skipped.push([kind, row.to, 1]);
         this.describe();
         this.numbers();
       }
@@ -1042,10 +1081,11 @@ class Panorama {
     this.heat[shelf] = 1;
     this.warm = Math.min(1.6, this.warm + 0.55);
     this.stage?.ripple(this.time, shelf);
+    if (!this.counts(row)) return void passed.outside++;
     if (live) {
       this.tally.count++;
       this.tally.yuan += row.yuan;
-      this.tally.shelves[shelf] += row.yuan;
+      if (this.shelfOf.has(row.to)) this.tally.shelves[shelf] += row.yuan; // 头一回用的分类，清单上还没有
       this.tally.sources[SOURCES.indexOf(kind)]++;
       this.numbers();
     }
@@ -1196,6 +1236,7 @@ class Panorama {
 
   /** 鼠标指着账本里的哪笔 */
   point(e) {
+    this.pointer = e;
     const tip = $("flow-tip");
     let found = -1;
     if (e && this.map && this.settled && e.pointerType !== "touch") {
@@ -1250,8 +1291,8 @@ class Panorama {
     this.showTools();
   }
 
-  showDays() {
-    this.root.querySelectorAll("[data-do=flow-days]").forEach((b) => b.setAttribute("aria-pressed", Number(b.dataset.id) === days));
+  showPeriod() {
+    this.root.querySelectorAll("[data-do=flow-period]").forEach((b) => b.setAttribute("aria-pressed", b.dataset.id === period));
   }
 
   showTools() {
@@ -1297,13 +1338,14 @@ function reviewFound() {
 
 /** 复核时这一笔怎么处理的。from、to、why 见 review.py 的 story() */
 function verdict({ from, to, why }) {
-  const name = (id) => state.categories.find((c) => c.id === id)?.name || "原来那类";
   if (why) return why === "duplicate" ? "像是记了两遍，先问" : "拿不准分类，先问";
   if (to === "gone") return "记重了或不该算，去掉";
   if (to === "held") return "先不计入，等你点头";
   if (from === "held") return "该算，计入";
-  return from === to ? "内容改好了" : `${name(from)} → ${name(to)}`;
+  return from === to ? "内容改好了" : `${categoryName(from)} → ${categoryName(to)}`;
 }
+
+const categoryName = (id) => state.categories.find((c) => c.id === id)?.name || "原来那类";
 
 /** 从某天起第几天，写成 2026年8月12日 */
 function dayText(from, offset) {
@@ -1312,11 +1354,12 @@ function dayText(from, offset) {
   return `${d.getUTCFullYear()}年${d.getUTCMonth() + 1}月${d.getUTCDate()}日`;
 }
 
-function outcome({ kept, yuan: total, dropped, held }) {
+function outcome({ kept, yuan: total, dropped, held, outside }, span) {
   return [
     dropped && `拦下 ${dropped} 行`,
     held && `${held} 笔等你点头`,
     kept ? `入账 ${kept} 笔 ${yuan(total)}` : "没有新的账",
+    outside && `${outside < kept ? `其中 ${outside} 笔` : ""}不是${span}花的，不算在内`,
   ].filter(Boolean);
 }
 
@@ -1514,7 +1557,7 @@ function factsOf(id) {
     check: [["等你点头", `${data.held.count} 笔`], ["打了问号的", `${data.asked} 笔`]],
     sort: [["记得的店", `${data.memory.shops} 家`], ["其中自己教的", `${data.memory.taught} 家`], ["认出过", `${count(data.memory.hits)} 次`]],
     held: state.toReview.filter((e) => e.status === "pending_confirm").slice(0, 6).map((e) => [e.note || e.merchant || e.category_name, yuan(e.amount_yuan)]),
-    core: [["笔数", count(data.total.count)], ["金额", yuan(data.total.yuan)], ["分类", `${shelves.filter((s) => s.count).length} 个`]],
+    core: [["看的是", PERIODS[data.period]], ["笔数", count(data.total.count)], ["金额", yuan(data.total.yuan)], ["分类", `${shelves.filter((s) => s.count).length} 个`]],
     backup: [["上一次", backup?.last_at ? when(backup.last_at) : "还没有"], ["留着", `${backup?.count ?? 0} 份`], ...(backup?.error ? [["没备份成", backup.error]] : [])],
     hints: [],
     review: reviewFacts(data.review),
@@ -1545,13 +1588,15 @@ const sheet = (title, facts, points, go) =>
 
 function openShelf(i) {
   const s = view.shelves[i];
-  if (!s.count) return;
+  if (!s.ids.length) return;
   const { links, bills, per_dot, total } = view.data;
+  const whole = PERIODS[view.data.period];
+  if (!s.count) return sheet(s.name, [[whole, "还没有账"]], [], ["/?tab=stats", "去看统计"]);
   const mine = (c) => view.place[c] === i;
   const from = SOURCES.map((key, n) => [NAMES[key], sum(links.filter(([src, c]) => src === n && mine(c)).map((l) => l[2]))]);
   const top = per_dot === 1 && bills.filter((b) => mine(b[1])).reduce((a, b) => (b[2] > a[2] ? b : a)); // 只取了一部分账时说不准哪笔最大
   sheet(s.name, [
-    ["一共", `${count(s.count)} 笔 ${yuan(s.yuan)}`],
+    [whole, `${count(s.count)} 笔 ${yuan(s.yuan)}`],
     ["占支出", `${Math.round((s.yuan / (total.yuan || 1)) * 100)}%`],
     ...(top ? [["最大的一笔", `${top[4] || s.name} ${yuan(top[2])}`]] : []),
     ...from.filter(([, n]) => n).map(([source, n]) => [source, `${count(n)} 笔`]),
@@ -1574,14 +1619,14 @@ export function closeFlow() {
 }
 
 export const FLOW_ACTIONS = {
-  async "flow-days"(id) {
-    const wanted = (days = Number(id));
+  async "flow-period"(key) {
+    const wanted = (period = key);
     const here = view;
     try {
       await here.load({ opening: true });
     } catch (err) {
-      if (days === wanted) {
-        days = latest?.days ?? 0; // 没换成，画面上还是原来那段。等的时候又点了别的，就听后点的
+      if (period === wanted) {
+        period = latest?.period ?? "month"; // 没换成，画面上还是原来那段。等的时候又点了别的，就听后点的
         if (here === view && !here.data) here.open(true); // 刚打开、什么都还没读到就点了：接着读，不能一直黑着
       }
       throw err;

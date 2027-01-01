@@ -130,7 +130,7 @@ function tallSpots(w, h) {
 function slices(shares) {
   const room = TAU - 2 * MOUTH;
   const least = Math.min(0.1, room / shares.length / 2);
-  const widths = shares.map((s) => Math.max(least, s * room));
+  const widths = shares.map((s) => (s ? Math.max(least, s * room) : least * 0.3)); // 没有账的只留一道缝，有账进来时好有地方落
   const fit = room / widths.reduce((a, b) => a + b, 0);
   let at = MOUTH;
   return widths.map((width) => {

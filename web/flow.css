@@ -127,6 +127,7 @@
 }
 .flow-spot:hover .flow-icon { color: #FFFFFF; transform: scale(1.12); }
 .is-still .flow-icon { background: #15110E; box-shadow: 0 0 0 1.5px rgba(255, 238, 217, 0.4); }
+.is-still .has-some .flow-icon { background: none; } /* 圈里是画出来的账，别盖住 */
 .admin-page .flow .flow-spot:focus-visible { outline: none; }
 .flow-spot:focus-visible .flow-icon { outline: 2px solid var(--ember); outline-offset: 5px; }
 .flow-text {
@@ -238,6 +239,9 @@
 .flow-shelf strong { font-size: calc(13px * var(--k)); font-weight: 640; }
 .flow-shelf-num { color: var(--cream-2); }
 .flow-shelf:hover strong { color: #FFFFFF; }
+/* 这段时间还没有账的 */
+.flow-shelf.is-empty { opacity: 0.45; }
+.flow-shelf.is-empty::before { box-shadow: none; }
 
 /* 正在识别的那张图：光扫过去，一行行认出来，再一行行撕下来 */
 .flow-slip { position: absolute; width: 0; height: 0; pointer-events: none; }

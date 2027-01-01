@@ -1,14 +1,14 @@
 """
 运转全景的数据：账从哪些入口进来、途中拦下了什么、归到哪些分类，以及最近几次记账各走了哪条路。
 
-一律按“什么时候记进来的”统计，不按消费日期：这里看的是账怎么流进账本，花了多少请看统计页。
+账按消费日期算在哪个月、哪一年，和统计页、手机首页一样，同一个“本月”不能有两个数。收过几份素材没有消费日期，按交上来的时间算。
 """
 from __future__ import annotations
 
 import json
 import sqlite3
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Any
 
 from app.db import CST
@@ -25,20 +25,29 @@ SKIPPED = {
     "unconfirmed": "overlap",  # 录音本人核对着记过了，重新识别时多听出来的不再记
 }
 
+PERIODS = {"month": 7, "year": 4, "all": 0}  # 看本月、全年还是全部：2026-12-31 这样的日期，前几位要和今天一样
+
 MAX_DOTS = 900  # 画面上最多这么多光点，再多就一个点代表好几笔
 MAX_STORY_ROWS = 60
 RECENT_STORIES = 8
 
 
-def snapshot(conn: sqlite3.Connection, days: int, review: dict[str, Any] | None = None) -> dict[str, Any]:
-    """整张图的数据。days 是最近几天（含今天），0 表示从头到现在。review 是上次每晚复核，见 Reviewer.story()。"""
+def snapshot(conn: sqlite3.Connection, period: str = "all", review: dict[str, Any] | None = None) -> dict[str, Any]:
+    """
+    整张图的数据。period 是 PERIODS 里的一个；返回的 dates 是这段时间的日期开头，"2026-12"、"2026" 或空的，
+    网页用它判断刚记的一笔在不在里面。review 是上次每晚复核，见 Reviewer.story()。
+    """
     conn.execute("BEGIN")  # 几次查询看的是同一刻的账本，数字才对得上，也不会漏掉夹在中间记进来的
-    since = (datetime.now(CST) - timedelta(days=days - 1)).strftime("%Y-%m-%d 00:00:00") if days else ""
+    today = _today()
+    dates = today[: PERIODS[period]]
+    stories = recent_stories(conn, dates) + ([review] if review and review["looked"] != 0 else [])
     return {
-        "days": days,
+        "period": period,
+        "dates": dates,
+        "today": today,
         "cursor": _cursor(conn),
-        **_recorded(conn, since),
-        **_recognized(conn, since),
+        **_recorded(conn, dates),
+        **_recognized(conn, dates),
         **_queue(conn),
         "held": dict(conn.execute(
             """
@@ -53,23 +62,34 @@ def snapshot(conn: sqlite3.Connection, days: int, review: dict[str, Any] | None 
             FROM merchant_rules
             """
         ).fetchone()),
-        "stories": sorted(recent_stories(conn) + ([review] if review and review["looked"] != 0 else []), key=lambda s: s["at"]),
+        "stories": sorted((s for s in stories if _within(s, dates)), key=lambda s: s["at"]),
         "review": review,
     }
 
 
-def _recorded(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
+def _today() -> str:
+    return datetime.now(CST).strftime("%Y-%m-%d")
+
+
+def _within(story: dict[str, Any], dates: str) -> bool:
+    """这次记账里有没有这段时间的账。复核没挑出错的没有账可看，看是哪天复核的。"""
+    return any(day.startswith(dates) for day in [r["day"] for r in story["rows"]] or [story["at"]])
+
+
+def _recorded(conn: sqlite3.Connection, dates: str) -> dict[str, Any]:
     """
-    记进账本的：总数、各入口、各分类、哪个入口进了哪一类各多少笔（links），以及按先后排好的每一笔 bills：
-    [入口下标, 分类下标, 金额, 从 from 那天起第几天, 叫什么]。笔数太多时每 per_dot 笔取一笔。
+    记进账本的：总数、各入口、各分类、哪个入口进了哪一类各多少笔（links），以及按记进来的先后排好的每一笔 bills：
+    [入口下标, 分类下标, 金额, 消费是从 from 那天起第几天, 叫什么, 记进来是第几天]。笔数太多时每 per_dot 笔取一笔。
+
+    账本里有过账的分类都列出来，这段时间没有的是 0 笔，排在最后：月初头几笔账进来时，要有地方可落。
     """
     bills = conn.execute(
         """
-        SELECT e.source, e.category_id, e.amount_cents, substr(e.created_at, 1, 10) AS day,
-               COALESCE(NULLIF(e.note, ''), e.merchant) AS name
-        FROM expenses e WHERE e.status = 'active' AND e.created_at >= ? ORDER BY e.created_at, e.id
+        SELECT e.source, e.category_id, e.amount_cents, substr(e.occurred_at, 1, 10) AS day,
+               substr(e.created_at, 1, 10) AS booked, COALESCE(NULLIF(e.note, ''), e.merchant) AS name
+        FROM expenses e WHERE e.status = 'active' AND e.occurred_at LIKE ? || '%' ORDER BY e.created_at, e.id
         """,
-        (since,),
+        (dates,),
     ).fetchall()
 
     def total(rows: list[sqlite3.Row]) -> dict[str, Any]:
@@ -77,11 +97,13 @@ def _recorded(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
 
     categories = [
         {"id": c["id"], "name": c["name"], "icon": c["icon"], **total([b for b in bills if b["category_id"] == c["id"]])}
-        for c in conn.execute("SELECT id, name, icon FROM categories")
+        for c in conn.execute(
+            "SELECT id, name, icon FROM categories WHERE id IN (SELECT category_id FROM expenses WHERE status = 'active')"
+        )
     ]
-    categories = sorted((c for c in categories if c["count"]), key=lambda c: (-c["yuan"], c["id"]))
+    categories.sort(key=lambda c: (not c["count"], -c["yuan"], c["id"]))
     place = {c["id"]: i for i, c in enumerate(categories)}
-    first = date.fromisoformat(bills[0]["day"]) if bills else datetime.now(CST).date()
+    first = date.fromisoformat(min((b["day"] for b in bills), default=_today()))
     per_dot = max(1, -(-len(bills) // MAX_DOTS))
     return {
         "total": total(bills),
@@ -95,31 +117,31 @@ def _recorded(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
         "per_dot": per_dot,
         "bills": [
             [SOURCES.index(b["source"]), place[b["category_id"]], b["amount_cents"] / 100,
-             (date.fromisoformat(b["day"]) - first).days, b["name"]]
+             (date.fromisoformat(b["day"]) - first).days, b["name"], (date.fromisoformat(b["booked"]) - first).days]
             for b in bills[::per_dot]
         ],
     }
 
 
-def _recognized(conn: sqlite3.Connection, since: str) -> dict[str, Any]:
+def _recognized(conn: sqlite3.Connection, dates: str) -> dict[str, Any]:
     """识别过多少素材、认出多少行，哪些行没有另记一笔：skipped 是 [入口, 原因, 行数]。"""
     jobs = conn.execute(
         """
         SELECT COUNT(*) AS jobs,
                COALESCE(SUM(CASE WHEN input_type = 'images' THEN json_array_length(files_json) ELSE 0 END), 0) AS images,
                COALESCE(SUM(input_type = 'voice'), 0) AS voices
-        FROM inbox_jobs WHERE status = 'done' AND created_at >= ?
+        FROM inbox_jobs WHERE status = 'done' AND created_at LIKE ? || '%'
         """,
-        (since,),
+        (dates,),
     ).fetchone()
     rows, skipped = 0, dict[tuple[str, str], int]()
     for r in conn.execute(
         """
         SELECT j.input_type, r.outcome, COUNT(*) AS n
         FROM inbox_rows r JOIN inbox_jobs j ON j.id = r.inbox_job_id
-        WHERE r.created_at >= ? GROUP BY j.input_type, r.outcome
+        WHERE json_extract(r.item_json, '$.occurred_at') LIKE ? || '%' GROUP BY j.input_type, r.outcome
         """,
-        (since,),
+        (dates,),
     ):
         rows += r["n"]
         if r["outcome"] in SKIPPED:
@@ -146,21 +168,32 @@ def _job_source(job: sqlite3.Row) -> str:
 # === 一次记账走过的路 ===
 #
 # 每次记账是一个 story：谁、什么时候、从哪个入口（kind），以及 rows 里每一行最后去了哪（to）——
-# 分类 ID 是进了账本，"held" 是等人点头，其余是没另记一笔的原因（SKIPPED 的值）。
+# 分类 ID 是进了账本，"held" 是等人点头，其余是没另记一笔的原因（SKIPPED 的值）。day 是哪天花的。
 # 每晚复核也是一个 story，kind 是 "review"，由 review.py 给出：它的每一行还有 from，从账本里的哪一类取出来的。
 
 
-def recent_stories(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """最近几次记账，旧的在前。截图和直接记的各占一半，免得手记得勤的人看不到截图是怎么走的。"""
-    jobs = conn.execute("SELECT id FROM inbox_jobs WHERE status = 'done' ORDER BY id DESC LIMIT ?", (RECENT_STORIES,))
+def recent_stories(conn: sqlite3.Connection, dates: str = "") -> list[dict[str, Any]]:
+    """
+    最近几次记账，旧的在前。给了 dates 就只要有这段时间的账的，免得刚补记了一批旧账，本月的一次也看不到。
+    截图和直接记的各占一半，免得手记得勤的人看不到截图是怎么走的。
+    """
+    jobs = conn.execute(
+        """
+        SELECT id FROM inbox_jobs WHERE status = 'done' AND id IN (
+            SELECT r.inbox_job_id FROM inbox_rows r LEFT JOIN expenses e ON e.id = r.expense_id
+            WHERE COALESCE(e.occurred_at, json_extract(r.item_json, '$.occurred_at')) LIKE ? || '%'
+        ) ORDER BY id DESC LIMIT ?
+        """,
+        (dates, RECENT_STORIES),
+    )
     batches = [s for r in jobs.fetchall() if (s := _batch(conn, r["id"]))][: RECENT_STORIES // 2]
     singles = conn.execute(
         """
         SELECT id FROM expenses WHERE status != 'deleted' AND source IN ('manual', 'assistant')
-          AND (split_of_id IS NULL OR split_of_id = id)
+          AND (split_of_id IS NULL OR split_of_id = id) AND occurred_at LIKE ? || '%'
         ORDER BY id DESC LIMIT ?
         """,
-        (RECENT_STORIES - len(batches),),
+        (dates, RECENT_STORIES - len(batches)),
     ).fetchall()
     newest_first = batches + [_direct(conn, [r["id"]]) for r in singles]
     return sorted(reversed(newest_first), key=lambda s: s["at"])  # 同一秒里的几次也要按先后排
@@ -201,6 +234,7 @@ def news(conn: sqlite3.Connection, cursor: str) -> dict[str, Any]:
             direct.setdefault((b["source"], b["user_id"] if b["source"] != "csv_import" else 0), []).append(b["id"])
     return {
         "cursor": _cursor(conn),
+        "today": _today(),
         "arrived": [
             {"job": j["id"], "kind": _job_source(j), "who": j["who"], "images": _images(j), "said": _said(j)}
             for j in arrived
@@ -257,7 +291,7 @@ def _found_rows(conn: sqlite3.Connection, row: sqlite3.Row) -> list[dict[str, An
     if row["outcome"] in SKIPPED:
         item = json.loads(row["item_json"])
         return [{"name": item["note"] or item["merchant"] or "一笔账", "yuan": item["amount_cents"] / 100,
-                 "to": SKIPPED[row["outcome"]]}]
+                 "day": item["occurred_at"][:10], "to": SKIPPED[row["outcome"]]}]
     if not row["expense_id"]:
         return []
     bill = conn.execute("SELECT * FROM expenses WHERE id = ?", (row["expense_id"],)).fetchone()
@@ -273,6 +307,7 @@ def _bill_row(conn: sqlite3.Connection, expense_id: int) -> dict[str, Any] | Non
     return {
         "name": b["note"] or b["merchant"] or "一笔账",
         "yuan": b["amount_cents"] / 100,
+        "day": b["occurred_at"][:10],
         "to": "held" if b["status"] == "pending_confirm" else b["category_id"],
         "shop": b["merchant"] if rule and rule["category_id"] == b["category_id"] else "",
         "why": b["review_kind"] if b["needs_review"] else "",

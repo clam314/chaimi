@@ -16,8 +16,8 @@ from app import flow
 from app.ai import AIUnavailableError, ParsedBillItem
 
 
-async def panorama(e: Env, days: int = 0) -> dict[str, Any]:
-    return await e.req("GET", f"/flow?days={days}", 200)
+async def panorama(e: Env, period: str = "all") -> dict[str, Any]:
+    return await e.req("GET", f"/flow?period={period}", 200)
 
 
 async def news(e: Env, cursor: str) -> dict[str, Any]:
@@ -73,17 +73,53 @@ async def test_numbers_match_the_ledger():
         assert f["skipped"] == [["ai_image", "family", 1], ["ai_image", "income", 1], ["ai_image", "repayment", 1]]
 
 
-async def test_days_count_from_when_it_was_recorded():
+async def test_month_and_year_go_by_the_day_it_was_spent():
     async with env() as e:
-        old = await e.manual(10, at(0, "10:00"), note="上周记的")
-        await e.manual(20, "2024-02-01 10:00:00", note="今天补记的旧账")
-        with e.db.session() as conn:
-            conn.execute("UPDATE expenses SET created_at = ? WHERE id = ?", (at(10, "10:00"), old["id"]))
-        week, month, every = [await panorama(e, days) for days in (7, 30, 0)]
-        assert [b[4] for b in week["bills"]] == ["今天补记的旧账"] and week["total"]["yuan"] == 20
-        assert month["total"] == every["total"] == {"count": 2, "yuan": 30}
-        assert every["from"] == at(10, "10:00")[:10] and [b[3] for b in every["bills"]] == [0, 10]
-        await e.req("GET", "/flow?days=x", 400)
+        await e.manual(10, "2025-12-31 20:00:00", note="去年的")
+        await e.manual(20, "2026-01-31 20:00:00", note="上个月的", category_name="孩子")
+        await e.manual(40, "2026-02-01 08:00:00", note="今天的")
+        await e.images([
+            bill("2026-01-31 21:00:00", 500, "转账给老婆", tx_type="transfer"),
+            bill("2026-02-01 07:00:00", 5, note="早饭"), bill("2026-02-01 07:10:00", 900, "公司", tx_type="income"),
+        ])
+        with e.db.session() as conn:  # 都是 2 月 1 日这天记的，晚一天记的也要算在花钱的那个月
+            for table in ("expenses", "inbox_jobs", "inbox_rows"):
+                conn.execute(f"UPDATE {table} SET created_at = '2026-02-01 09:00:00'")
+        with patch.object(flow, "_today", return_value="2026-02-01"):
+            month, year, every = [await panorama(e, period) for period in ("month", "year", "all")]
+            assert (await news(e, every["cursor"]))["today"] == "2026-02-01", "开着过了月底，网页要知道换月了"
+        assert [(f["dates"], f["total"]["count"], f["total"]["yuan"]) for f in (month, year, every)] == [
+            ("2026-02", 2, 45), ("2026", 3, 65), ("", 4, 75),
+        ]
+        stats = await e.req("GET", "/stats/monthly", 200, params={"month": "2026-02"})
+        assert stats["total_yuan"] == month["total"]["yuan"], "和手机首页的本月是同一个数"
+        assert [(c["name"], c["count"]) for c in month["categories"]] == [("日常吃喝", 2), ("孩子", 0)], "这个月还没有的也列着，排在最后"
+        assert month["skipped"] == [["ai_image", "income", 1]] and month["seen"]["rows"] == 2 and month["seen"]["jobs"] == 1
+        assert [s["kind"] for s in month["stories"]] == ["manual", "ai_image"] and len(every["stories"]) == 4, "没有这个月的账就不重演"
+        [shots] = [s for s in month["stories"] if s["job"]]
+        assert {r["name"]: r["day"] for r in shots["rows"]}["转账给老婆"] == "2026-01-31", "同一张图里上个月的那行，网页认得出来"
+        assert every["from"] == "2025-12-31" and [b[3] for b in every["bills"]] == [0, 31, 32, 32]
+        assert {b[5] for b in every["bills"]} == {32}, "哪天记进来的另外给"
+        assert month["today"] == "2026-02-01"
+        for bad in ("days", "", "2026"):
+            await e.req("GET", f"/flow?period={bad}", 400)
+
+
+async def test_catching_up_on_old_bills_does_not_disturb_this_month():
+    async with env() as e:
+        await e.manual(10, "2026-02-01 08:00:00", note="本月的")
+        await e.images([bill("2026-02-01 09:00:00", 20, note="本月的图")])
+        with patch.object(flow, "_today", return_value="2026-02-01"):
+            before = await panorama(e, "month")
+            for n in range(flow.RECENT_STORIES + 1):
+                await e.manual(5 + n, "2026-01-05 08:00:00", note=f"补记{n}")
+                await e.images([bill(f"2026-01-06 1{n}:00:00", 30 + n, note=f"补交{n}")])
+            month, every = await panorama(e, "month"), await panorama(e)
+        assert month["stories"] == before["stories"] and len(month["stories"]) == 2, "补记再多旧账，本月的也还看得到"
+        assert {r["day"][:7] for s in every["stories"] for r in s["rows"]} == {"2026-01"}
+        assert month["bills"] == before["bills"]
+        assert [b[4] for b in every["bills"]][:2] == ["本月的", "本月的图"], "后补的排在后面，原来的光点不用挪地方"
+        assert every["from"] == "2026-01-05"
 
 
 async def test_empty_ledger_and_too_many_bills():
@@ -264,6 +300,7 @@ async def test_the_nightly_review_is_a_story_too():
         f = await panorama(e)
         assert f["review"] == n["review"] and f["stories"][-1] == f["review"], "也排进最近几次里轮流演"
         assert (f["review"]["kind"], f["review"]["who"], f["review"]["looked"]) == ("review", "识别模型", 3)
+        assert {r["day"] for r in f["review"]["rows"]} == {at(0, "08:00")[:10]}
         assert moved(f["review"]) == {"奶粉": (food, kid, ""), "绘本": (food, food, "category")}, "打了问号的没改账，也要看得到"
 
         # 人回答过的、撤销了的，都不再是现在的样子

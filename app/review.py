@@ -234,7 +234,7 @@ class Reviewer:
             (who.kind, who.ref_id, who.name, at, until),
         ).fetchall()
         rows = [
-            {"name": after["note"] or after["merchant"] or "一笔账", "yuan": after["amount_cents"] / 100,
+            {"name": after["note"] or after["merchant"] or "一笔账", "yuan": after["amount_cents"] / 100, "day": after["occurred_at"][:10],
              "from": _place(before), "to": _place(after), "why": ""}
             for bill_id, (before, after) in bill_changes(changed).items()
             if after["status"] == "deleted" or conn.execute(  # 后来删掉的不再演
@@ -243,7 +243,7 @@ class Reviewer:
         ]
         if by_model:  # 只打了问号的没有改账，操作记录里没有，要看账单上还挂着的
             rows += [
-                {"name": b["note"] or b["merchant"] or "一笔账", "yuan": b["amount_cents"] / 100,
+                {"name": b["note"] or b["merchant"] or "一笔账", "yuan": b["amount_cents"] / 100, "day": b["occurred_at"][:10],
                  "from": _place(b), "to": _place(b), "why": b["review_kind"]}
                 for b in conn.execute(
                     """

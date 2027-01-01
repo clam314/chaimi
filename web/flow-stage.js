@@ -223,7 +223,7 @@ void main() {
   `${PIXEL}
 uniform vec4 uCore;
 uniform float uMouth; // 口子朝哪边
-uniform vec4 uArcs[${MAX_ARCS}]; // 从口子起顺时针：起点、终点、颜色、刚进了账有多亮
+uniform vec4 uArcs[${MAX_ARCS}]; // 从口子起顺时针：起点、终点、颜色、刚进了账有多亮（-1 是还没有账）
 uniform int uArcCount;
 uniform vec2 uWaves[${WAVES}]; // 漾开的光圈：什么时候、什么颜色
 uniform float uGrown;
@@ -241,8 +241,9 @@ void main() {
     float inside = smoothstep(-.4, 1.1, edge);
     float near = smoothstep(-16., 16., edge); // 光晕不能一刀切齐，和旁边的融在一起
     if (near <= 0.) continue;
-    float hot = arc.w;
+    float hot = max(arc.w, 0.);
     float dim = uFocus.x < 0. || uFocus.x == arc.z ? 1. + .4 * uFocus.z : 1. - .85 * uFocus.z;
+    if (arc.w < 0.) dim *= .16;
     float rim = smoothstep(2.6, 1.1, abs(r - R)) * (.8 + .9 * hot);
     float halo = exp(-abs(r - R) / (7. + 16. * hot)) * (.16 + .5 * hot);
     float bed = smoothstep(.57, .68, q) * smoothstep(1.01, .97, q) * (.045 + .16 * hot);
@@ -352,8 +353,12 @@ export function createStage(canvas) {
   let next = 0; // 下一个路过的光点放在哪一格
   let wave = 0;
 
+  const clear = () => {
+    for (let i = 0; i < COMETS; i++) comets.set(i, trip({ path: 0, birth: 1e9, lasts: 1, color: 0 }));
+    waves.fill(-99);
+  };
   comets.count = COMETS;
-  for (let i = 0; i < COMETS; i++) comets.set(i, trip({ path: 0, birth: 1e9, lasts: 1, color: 0 }));
+  clear();
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA); // 透明度给 0 就是相加，给 1 就是盖住
 
@@ -398,6 +403,9 @@ export function createStage(canvas) {
       comets.set(next, trip(comet));
       next = (next + 1) % COMETS;
     },
+
+    /** 路过的光点和荡开的圈都收掉 */
+    clear,
 
     flash: (i, time) => dots.set(i, [time], 10),
 
@@ -462,7 +470,7 @@ export function createStage(canvas) {
 }
 
 /** 没有 WebGL 时画一张不动的：线、每笔账、分类的圈 */
-export function drawStill(canvas, { map, dots, strands, colors, ratio }) {
+export function drawStill(canvas, { map, dots, strands, colors, filled, ratio }) {
   const { w, h, core, mouth, arcs } = map;
   Object.assign(canvas, { width: w * ratio, height: h * ratio });
   const ctx = canvas.getContext("2d");
@@ -484,11 +492,11 @@ export function drawStill(canvas, { map, dots, strands, colors, ratio }) {
     ctx.fillStyle = color(d.color);
     ctx.fill();
   }
-  ctx.globalAlpha = 1;
   ctx.lineWidth = 3;
   arcs.forEach(([from, to], i) => {
     ctx.beginPath();
     ctx.arc(core.x, core.y, core.r, mouth + from, mouth + to);
+    ctx.globalAlpha = filled[i] ? 1 : 0.2;
     ctx.strokeStyle = color(i);
     ctx.stroke();
   });
