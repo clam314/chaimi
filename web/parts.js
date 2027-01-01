@@ -1,6 +1,6 @@
 // 几个页面都要用的部分：时间和账单的说法、撤销、密码框、退出登录、服务器状况、设备列表、操作记录。
 
-import { $, api, escapeHtml, forgetLegacyToken, guarded, showToast, state, todayStr } from "./core.js";
+import { $, api, escapeHtml, forgetAccount, guarded, showToast, state, todayStr } from "./core.js";
 
 export const DAY_MS = 86400000;
 
@@ -97,7 +97,7 @@ export async function signOut() {
   }
   if (!window.confirm(ask)) return;
   await post("/auth/logout");
-  forgetLegacyToken();
+  forgetAccount();
   location.replace("/");
 }
 

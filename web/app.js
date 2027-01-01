@@ -8,7 +8,9 @@ import {
   closeModal,
   escapeHtml,
   guarded,
+  lastMeta,
   openModal,
+  rememberMeta,
   retireLegacyToken,
   showToast,
   state,
@@ -60,10 +62,18 @@ function newRequestId(prefix) {
 /* ================= 主界面初始化 ================= */
 
 let lastMetaSyncAt = 0;
+let offlineToast = null; // 打开时没连上的那条“重试”，连上了就收掉
 
 async function refreshMeta() {
   const meta = await api("/api/v1/meta");
   lastMetaSyncAt = Date.now();
+  offlineToast?.remove();
+  useMeta(meta);
+  rememberMeta(meta);
+}
+
+/** 按成员、分类、AI 和登录方式把页面上相应的地方画好 */
+function useMeta(meta) {
   state.actor = meta.actor;
   state.auth = meta.auth;
   state.users = meta.users;
@@ -96,7 +106,6 @@ async function refreshMeta() {
     : pwOn
       ? "通行密钥、密码、登录设备与操作记录"
       : "通行密钥、登录设备与操作记录";
-  return meta;
 }
 
 /** AI 是可选的：没有任何一方能识别时收起相关入口，只留手动记账，免得点了才发现用不了。 */
@@ -116,30 +125,48 @@ function updateBadgeCount(cnt) {
   }
 }
 
+const shellOpen = () => !$("app-shell").classList.contains("hidden");
+
+/** 手机上存着上次的成员和分类，就先把页面打开，能马上记账，再去问有没有变；第一次打开和刚登录时要等问到才有得画 */
 async function bootApp() {
   if (await openInviteLink()) return;
+  const meta = lastMeta();
+  if (meta) {
+    useMeta(meta);
+    openShell();
+  }
+  await connect();
+}
+
+async function connect() {
   try {
-    await refreshMeta();
+    if (shellOpen()) {
+      await syncAfterReturn();
+    } else {
+      await refreshMeta();
+      openShell();
+      loadRecordPulse();
+      showStartupTips();
+    }
   } catch (err) {
     // 地铁里断网不等于退出登录：等网络恢复后重试。真的没登录时，登录页已经显示出来了
-    if (!(err instanceof AuthError)) {
-      showToast(err.message, "重试", bootApp, 24 * 3600 * 1000);
-    }
+    if (!(err instanceof AuthError)) offlineToast = showToast(err.message, "重试", connect, 24 * 3600 * 1000);
     return;
   }
+  retireLegacyToken();
+}
+
+function openShell() {
   $("auth-screen").classList.add("hidden");
   $("app-shell").classList.remove("hidden");
-  retireLegacyToken();
   resetManualDate();
   renderRecordCategories();
   populateFilterSelects();
-  loadRecordPulse();
-  showStartupTips();
   // 管理后台里点“去核对”“去看统计”过来的，直接打开那一页
   const tab = new URLSearchParams(location.search).get("tab");
   if (["list", "stats", "settings"].includes(tab)) {
     history.replaceState(null, "", "/");
-    await guarded(() => switchTab(`tab-${tab}`))();
+    guarded(() => switchTab(`tab-${tab}`))();
   }
 }
 
@@ -317,15 +344,16 @@ document.addEventListener("visibilitychange", () => {
     resetManualDate();
   }
   // 停在登录页时不同步：去别处复制密码或口令再回来，不能把填到一半的清掉
-  const signedIn = state.actor && !$("app-shell").classList.contains("hidden");
-  if (signedIn && Date.now() - lastMetaSyncAt > 30000) syncAfterReturn().catch(() => {}); // 没网就下次再说
+  if (state.actor && shellOpen() && Date.now() - lastMetaSyncAt > 30000) syncAfterReturn().catch(() => {}); // 没网就下次再说
 });
 
 /** 主屏幕 WebApp 常驻后台不重载：切回前台时同步一次。后台刚关了密码登录的，要收起密码入口并提醒补绑通行密钥。 */
 async function syncAfterReturn() {
+  const shown = JSON.stringify(state.categories);
+  if (document.querySelector("#tab-record.active")) loadRecordPulse(); // 家人可能记了新的，也可能已经过了一天
   await refreshMeta();
-  // 分类可能在后台被停用或改名了：选中的换了，格子上高亮的也得跟着换，否则会悄悄记到另一类
-  if (document.querySelector("#tab-record.active")) renderRecordCategories();
+  // 分类可能在后台被停用或改名了：选中的换了，格子上高亮的也得跟着换，否则会悄悄记到另一类。没变就不重画，免得正点着的那一下落空
+  if (document.querySelector("#tab-record.active") && JSON.stringify(state.categories) !== shown) renderRecordCategories();
   populateFilterSelects();
   if (document.querySelector("#tab-settings.active")) await renderAccountCards();
   if (!document.querySelector("#modal-backdrop:not(.hidden)")) showStartupTips();
@@ -374,10 +402,13 @@ $("pulse-trigger-btn")?.addEventListener("click", () => {
 });
 $("pulse-backdrop")?.addEventListener("click", () => setPulsePopover(false));
 
+let pulseTurn = 0; // 刚打开就记了一笔时，先问的可能后到，只认最后一次问的
+
 async function loadRecordPulse({ highlightId = 0 } = {}) {
   const box = $("record-pulse-box");
   const summaryEl = $("record-pulse-summary");
   if (!box || !summaryEl) return;
+  const turn = ++pulseTurn;
   try {
     const today = todayStr();
     const curYm = today.slice(0, 7);
@@ -390,6 +421,7 @@ async function loadRecordPulse({ highlightId = 0 } = {}) {
       const latestAll = await api("/api/v1/expenses?limit=3");
       recent = latestAll.expenses || recent;
     }
+    if (turn !== pulseTurn) return;
 
     const fmtCompact = (n) =>
       `¥${Number(n || 0).toLocaleString("zh-CN", {
@@ -1721,5 +1753,17 @@ async function loadSettingsPage() {
 
 $("records-btn").onclick = guarded(openRecords);
 
+/**
+ * 把网页存在手机上，下次打开不等网络，见 sw.js。服务器更新后，第一次打开的还是旧版，新版在后台存好了就问一声。
+ * 本机开发时不存，改了文件一刷新就要看到。只有 HTTPS 才有这个功能。
+ */
+function keepPageOnDevice() {
+  if (!navigator.serviceWorker || ["localhost", "127.0.0.1"].includes(location.hostname)) return;
+  navigator.serviceWorker.addEventListener("controllerchange", () =>
+    showToast("柴米有新版了", "刷新", () => location.reload(), 10000)
+  );
+  navigator.serviceWorker.register("/sw.js").catch(() => {}); // 存不了就照旧每次从网络打开
+}
+
 /* 启动 */
-bootApp();
+bootApp().finally(keepPageOnDevice);

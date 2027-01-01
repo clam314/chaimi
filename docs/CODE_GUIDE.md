@@ -47,7 +47,8 @@ jizhang/
 │   ├── api_inbox.py            # 收件箱与识别记录接口：提交、重试、助理代识别、逐行处理、重新识别
 │   ├── api_tidy.py             # 整理账单的接口：漏记提示、批量改分类和删除、合并分类
 │   ├── manage.py               # 服务器命令行：生成通行密钥绑定链接 (login-link)、重设密码 (reset-password)、打包备份到标准输出 (backup)
-│   └── main.py                 # Starlette ASGI 应用工厂、其余 /api/v1/* 路由处理器与静态 Web 资源挂载
+│   ├── web.py                  # 网页文件怎么发给浏览器：带版本号的网址、缓存多久、给 sw.js 填上要存的文件
+│   └── main.py                 # Starlette ASGI 应用工厂、其余 /api/v1/* 路由处理器
 ├── web/                        # 前端（原生 ES Modules，无打包构建步骤）：手机记账页 index.html 与管理后台 admin.html
 │   ├── index.html              # 记账页骨架（登录页 + 记账/流水/统计/设置 4 个 Tab 页 + 通用底部弹窗）
 │   ├── styles.css              # 暖曜石手账视觉系统、iOS 安全区适配、立体计算器按键与毛玻璃导航样式
@@ -58,6 +59,7 @@ jizhang/
 │   ├── passkey.js              # 浏览器原生 WebAuthn 调用与 Base64URL 编解码封装（零外部依赖）
 │   ├── account.js              # 登录、通行密钥与密码管理，设置页里的个人安全、设备、最近操作和后台入口
 │   ├── app.js                  # 记账页主逻辑（加减法计算器、收件箱上传轮询、待核对裁决、统计钻取）
+│   ├── sw.js                   # 把记账页存在手机上，打开时不等网络
 │   ├── voice.js                # 记账页语音录制与双模式入账（直接异步进收件箱 / 先预览确认再入账）
 │   ├── bill.js                 # 一笔账单的弹窗：编辑、核对、看原图
 │   ├── records.js              # 识别记录：每一批认出了哪些行、怎么处理的，指明退款，重新识别
@@ -70,7 +72,7 @@ jizhang/
 │   ├── flow.js / flow.css      # 运转全景：什么时候流什么、每一站正在做什么、上面的文字和小票
 │   ├── flow-map.js             # 运转全景的地图：站点摆在哪、线怎么走、每笔账落在账本的什么位置。只算位置
 │   ├── flow-stage.js           # 运转全景的画布：用 WebGL 2 画线、光点和账本；画不了的画一张不动的图
-│   └── manifest.json           # PWA / 主屏幕独立全屏窗口配置（图标由 scripts/generate_icons.py 生成）
+│   └── manifest.json           # PWA / 主屏幕独立全屏窗口配置（图标和 iPhone 启动图 launch-*.png 由 scripts/generate_icons.py 生成）
 ├── scripts/
 │   ├── generate_icons.py       # 纯标准库 (zlib/struct) 生成 iOS apple-touch-icon.png 与 PWA 图标，无需 Pillow
 │   └── import_qianji.py        # 在命令行里导入 CSV，规则都在 app/importer.py，和管理后台是同一套
@@ -332,7 +334,13 @@ jizhang/
 - 拼进 HTML 的名字、备注等一律经过 `escapeHtml()`。
 - **管理后台**：每一栏是一个返回 HTML 的函数，只读 `state`；按钮和下拉框用 `data-do` / `data-change` 写明动作名，在 `ACTIONS` 里找到对应的处理函数。新增按钮要同时加动作，`test_accounts.py` 会核对两边是否一致。改动之后一律 `refresh()`，重新取数据、重画当前栏目，不在页面上局部修补。
 - **后台各栏共用一个外框**：宽度只在 `admin.css` 的 `--frame` 里定，顶栏也用它；标题一律用 `pageHead()`，并排的卡片用 `sideBySide()`，滚动条一直占着位置。不要给某一栏单独设宽度、边距或另一种标题，否则点左栏时整页会左右跳。后台按电脑屏幕设计，窄屏只求能用，不专门调。
-- **记账页各模块互不引用 `app.js`**：它是入口，带着版本号加载，再被 `import` 一次就会执行两遍。别的模块改了账单，用 `parts.js` 的 `ledgerChanged()` 发一个 `ledger-changed` 事件，`app.js` 和正开着的弹窗各自刷新。
+- **打开时不等网络**：慢的是一趟趟来回问服务器，所以分三层省掉：
+  1. `web.py` 把 `/` 和 `/admin` 里引用的脚本、样式改成 `/s/<版本号>/app.js`。版本号是全部网页文件的指纹，现算的，不用手改；内容变了网址就变，所以浏览器可以一直留着，新旧版本也不会混用。网页本身每次都确认有没有新版。
+  2. `sw.js` 把 `/` 和它用到的文件存在手机上，打开时直接用。它只管这些，接口、登录、管理后台一概不碰。更新后第一次打开的还是旧版，新版在后台存好后提示“柴米有新版了”，点刷新或下次打开就是新的。只在 HTTPS 下有效；`localhost` 和 `127.0.0.1` 上特意不启用，免得改了文件刷新看不到。以后要是不想要这个功能，不能只删掉 `sw.js`：手机上存着的那份会一直用下去，要换成一个会注销自己、清掉 `page-` 缓存的 `sw.js`。
+  3. 上次 `/meta` 的结果记在 `localStorage`（`core.js` 的 `rememberMeta()`），先拿来画页面，再问有没有变。里面没有账目和登录凭证；退出、换人、登录失效时由 `forgetAccount()` 清掉。别把金额放进去，先显示一个过时的数字会误导人。
+- **记账页加了新模块**，要在 `index.html` 里加一行 `modulepreload`，存到手机上的名单就是从那里来的，漏了 `test_accounts.py` 会报出来。不要用 `import()` 临时下载模块。
+- **出了新尺寸的 iPhone**，在 `generate_icons.py` 的 `LAUNCH_SCREENS` 和 `index.html` 里各加一行启动图，尺寸要一个像素不差，否则打开时是白屏或黑屏。
+- **记账页各模块互不引用 `app.js`**：它是入口，事件都在那里绑。别的模块改了账单，用 `parts.js` 的 `ledgerChanged()` 发一个 `ledger-changed` 事件，`app.js` 和正开着的弹窗各自刷新。
 - **弹窗**用 `openModal(html, { name })`。会原地重画的弹窗（往下翻、处理完一行）要起名字，同名的重画时停在原来滚到的位置。
 - **改完能撤销的操作**用 `offerUndo(说明, batch)`，屏幕上方会出现带“撤销”的提示。
 - **只能跑自家的脚本文件**：`main.py` 的 `SafetyHeaders` 给每个响应加了内容安全策略，混进页面的脚本执行不了。代价是自己也不能写内联 `<script>`、`onclick=` 和 `javascript:`，写了没有任何反应，只在控制台里报一行；事件用 `addEventListener` 或 `data-do`。

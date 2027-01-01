@@ -34,7 +34,7 @@ export function isStandalone() {
   return Boolean(navigator.standalone) || matchMedia("(display-mode: standalone)").matches;
 }
 
-/** duration 不给就按字数算，长的报错多留一会儿才读得完 */
+/** duration 不给就按字数算，长的报错多留一会儿才读得完。返回这条提示，事情过去了可以提前 remove() */
 export function showToast(msg, actionText = "", onAction = null, duration = Math.max(3200, msg.length * 110)) {
   const box = $("toast-container");
   const el = document.createElement("div");
@@ -54,6 +54,7 @@ export function showToast(msg, actionText = "", onAction = null, duration = Math
   }
   box.appendChild(el);
   setTimeout(() => el.remove(), duration);
+  return el;
 }
 
 /** 给按钮事件统一兜底：任何接口失败都要让人看到原因，而不是点了没反应。 */
@@ -76,7 +77,7 @@ export class AuthError extends Error {}
 const LEGACY_TOKEN_KEY = "jz_auth_token";
 let legacyToken = localStorage.getItem(LEGACY_TOKEN_KEY) || "";
 
-export function forgetLegacyToken() {
+function forgetLegacyToken() {
   legacyToken = "";
   localStorage.removeItem(LEGACY_TOKEN_KEY);
 }
@@ -85,6 +86,33 @@ export async function retireLegacyToken() {
   if (!legacyToken) return;
   const resp = await fetch("/api/v1/meta").catch(() => null);
   if (resp?.ok) forgetLegacyToken();
+}
+
+// 上次看到的成员、分类这些，下次打开先拿来把页面画出来，不用等网络。没有账目，也没有登录凭证。
+// 换了新版网页就不用旧的（网址里有版本号），免得内容对不上。
+const LAST_META_KEY = "jz_last_meta";
+
+export function rememberMeta(meta) {
+  try {
+    localStorage.setItem(LAST_META_KEY, JSON.stringify({ by: import.meta.url, meta }));
+  } catch {
+    // 存不下就算了，下次打开照旧等网络
+  }
+}
+
+export function lastMeta() {
+  try {
+    const { by, meta } = JSON.parse(localStorage.getItem(LAST_META_KEY));
+    return by === import.meta.url ? meta : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 这台设备上换人、退出或登录失效了：和上一个人有关的都不留 */
+export function forgetAccount() {
+  forgetLegacyToken();
+  localStorage.removeItem(LAST_META_KEY);
 }
 
 async function request(path, options = {}) {
@@ -97,7 +125,7 @@ async function request(path, options = {}) {
     throw new Error("网络不通，请稍后重试");
   }
   if (resp.status === 401) {
-    forgetLegacyToken();
+    forgetAccount();
     document.dispatchEvent(new Event("signed-out")); // 记账页显示登录框，管理后台跳去登录
     throw new AuthError("请重新登录");
   }

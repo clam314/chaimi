@@ -8,7 +8,6 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
@@ -18,8 +17,7 @@ from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
-from starlette.routing import Mount, Route
-from starlette.staticfiles import StaticFiles
+from starlette.routing import Route
 
 from app import activity, admin_prefs, ai_settings, api_accounts, api_admin, api_inbox, api_tidy, mcp, oauth
 from app.ai import AIUnavailableError, reclassify_expenses_with_ai
@@ -64,10 +62,9 @@ from app.ledger import (
 )
 from app.pipeline import InboxProcessor
 from app.review import Reviewer
+from app.web import ALWAYS_CHECK, WebFiles
 
 logger = logging.getLogger("jizhang")
-
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
 def _source_text(val: Any) -> str:
@@ -1280,24 +1277,6 @@ async def disconnect_handler(request: Request, exc: ClientDisconnect) -> Respons
     return Response(status_code=400)
 
 
-# 每次都来确认有没有新版。只写 no-cache 不够：Cloudflare 会把网页脚本的缓存时间改成自己默认的 4 小时，标了 private 它才不插手
-ALWAYS_CHECK = "private, no-cache"
-
-
-async def admin_page(request: Request) -> FileResponse:
-    """管理后台的空壳，数据都由接口给；不是管理员的人打开了也看不到东西。"""
-    return FileResponse(WEB_DIR / "admin.html", headers={"Cache-Control": ALWAYS_CHECK})
-
-
-class WebFiles(StaticFiles):
-    """网页文件每次打开都向服务器确认有没有新版（没变只回一个 304），免得升级后新旧脚本混用，打不开。"""
-
-    def file_response(self, *args: Any, **kwargs: Any) -> Response:
-        resp = super().file_response(*args, **kwargs)
-        resp.headers["Cache-Control"] = ALWAYS_CHECK
-        return resp
-
-
 class SafetyHeaders:
     """
     第二道保险：万一哪里漏了转义，混进页面的脚本也执行不了，只有自家的脚本文件能跑。
@@ -1408,9 +1387,7 @@ def create_app(settings: Settings | None = None) -> Starlette:
         *oauth.ROUTES,
     ]
 
-    WEB_DIR.mkdir(parents=True, exist_ok=True)
-    routes += [Route(path, admin_page, methods=["GET"]) for path in ("/admin", "/admin/")]
-    routes.append(Mount("/", app=WebFiles(directory=str(WEB_DIR), html=True), name="web"))
+    routes += WebFiles().routes()
 
     app = Starlette(
         debug=False,

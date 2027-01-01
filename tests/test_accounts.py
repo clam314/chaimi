@@ -11,7 +11,9 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,7 @@ from app.auth import check_new_password, client_source, describe_device, hash_to
 from app.backup import BackupError, BackupKeeper, open_database
 from app.config import Settings
 from app.db import CST, Database
+from app.web import WebFiles
 from app.webauthn import b64u_decode, b64u_encode
 
 BOB = "another-pass-9"  # Env.join() 设的密码
@@ -589,16 +592,82 @@ async def test_password_can_be_reset_from_the_server():
 
 
 async def test_phones_always_check_for_a_new_version_of_the_page():
+    """网页每次都确认有没有新版；脚本和样式的网址跟着内容变，存下来就不用再问。"""
     async with env() as e:
-        assert (await e.client.get("/admin/")).content == (WEB / "admin.html").read_bytes(), "多打一个斜杠也能打开"
-        pages = {p: (await e.client.get(p)).text for p in ("/", "/admin")}
-        linked = {f for html in pages.values() for f in re.findall(r'(?:src|href)="(/[\w./-]+\.\w+)', html)}
-        assert {"/app.js", "/admin.js", "/admin.css"} <= linked
-        for path in (*pages, *linked, "/core.js", "/parts.js", "/account.js"):
+        pages = {p: await e.client.get(p) for p in ("/", "/admin", "/admin/")}
+        assert pages["/admin/"].text == pages["/admin"].text, "多打一个斜杠也能打开"
+        linked = set()
+        for path, r in pages.items():
+            assert r.status_code == 200 and r.headers["cache-control"] == "private, no-cache", path
+            for etag in (r.headers["etag"], f"W/{r.headers['etag']}"):  # Cloudflare 压缩以后会加上 W/
+                again = await e.client.get(path, headers={"If-None-Match": etag})
+                assert again.status_code == 304 and again.headers["cache-control"] == "private, no-cache", "没变就不重复下载"
+            linked |= set(re.findall(r'(?:src|href)="(/[\w./-]+\.\w+)', r.text))
+        scripts = {f for f in linked if f.endswith((".js", ".css"))}
+        version = pages["/"].headers["x-web-version"]
+        assert {f"/s/{version}/{name}" for name in ("app.js", "core.js", "admin.js", "admin.css", "styles.css")} <= scripts
+        for path in scripts:
+            r = await e.client.get(path)
+            assert r.status_code == 200 and "immutable" in r.headers["cache-control"] and "private" in r.headers["cache-control"], path
+            assert r.content == (WEB / path.rsplit("/", 1)[1]).read_bytes() and r.headers["x-web-version"] == version, path
+        for path in (*(linked - scripts), "/app.js", "/core.js", "/styles.css", "/sw.js"):  # 网址不会变的，每次都确认
             r = await e.client.get(path)
             assert r.status_code == 200 and r.headers["cache-control"] == "private, no-cache", path
-            again = await e.client.get(path, headers={"If-None-Match": r.headers["etag"]})
-            assert again.status_code == 304 or path == "/admin", "没变就不重复下载"
+
+        # 正好在更新的当口打开：拿着上一版的网址来，给现在的，但不许留下，否则以后一直是错的
+        late = await e.client.get("/s/0123456789abcdef/app.js")
+        assert late.status_code == 200 and late.headers["cache-control"] == "private, no-cache"
+        assert late.headers["x-web-version"] == version
+        for path in ("没有.js", "index.html", "icon-192.png", "..%2Fapp%2Fmain.py", "%2e%2e/app/main.py", "%2Fetc%2Fhosts"):
+            assert (await e.client.get(f"/s/{version}/{path}")).status_code == 404, path
+
+
+async def test_a_changed_file_is_a_new_version():
+    """版本号不用手改：哪个文件动了都算新版，没动就不变。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "web"
+        shutil.copytree(WEB, folder)
+        site = WebFiles(folder)
+        before = site.version()
+        assert before == site.version() == WebFiles(folder).version()
+        for name in ("core.js", "index.html", "styles.css", "sw.js"):
+            with (folder / name).open("a") as f:
+                f.write("\n")
+            assert site.version() != before, name
+            before = site.version()
+
+
+async def test_the_page_kept_on_the_phone_is_complete():
+    """存在手机上的那一份少了哪个文件，打开时就又要等网络；混进别的版本，就可能打不开。"""
+    async with env() as e:
+        r = await e.client.get("/sw.js")
+        assert r.headers["content-type"].startswith("text/javascript")
+        version = re.match(r'const VERSION = "(\w+)";\nconst FILES = (\[.*\]);\n', r.text)
+        files = json.loads(version[2])
+        for path in files:
+            got = await e.client.get(path)
+            assert got.status_code == 200 and got.headers["x-web-version"] == version[1], path
+        used = page_sources("index.html")
+        used.pop("index.html")
+        assert sorted(files) == sorted(["/", *(f"/s/{version[1]}/{name}" for name in ("styles.css", *used))]), (
+            "index.html 里的 modulepreload 要和实际用到的模块一致"
+        )
+        assert not any("import(" in text for text in used.values()), "用到时才下载的模块，换了新版以后会对不上"
+
+
+def test_iphone_launch_images_fit_their_screens():
+    """尺寸差一个像素，iPhone 就不用这张图，打开时还是白屏。"""
+    media = re.compile(
+        r'<link rel="apple-touch-startup-image" media="screen and \(device-width: (\d+)px\) and \(device-height: (\d+)px\) '
+        r'and \(-webkit-device-pixel-ratio: (\d)\) and \(orientation: portrait\)" href="/([\w.-]+)" />'
+    )
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    links = media.findall(html)
+    assert len(links) == html.count("apple-touch-startup-image") == len({link[:3] for link in links}) > 10
+    for w, h, scale, name in links:
+        png = (WEB / name).read_bytes()
+        assert struct.unpack("!II", png[16:24]) == (int(w) * int(scale), int(h) * int(scale)), name
+    assert {link[3] for link in links} == {p.name for p in WEB.glob("launch-*.png")}
 
 
 IMPORT = re.compile(r'import \{([^}]+)\} from "\./([\w.-]+)"')

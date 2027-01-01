@@ -13,7 +13,32 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=18" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=18" />
   <title>柴米 · 家里小账本</title>
-  <link rel="stylesheet" href="/styles.css?v=18" />
+  <!-- iPhone 从主屏幕打开、网页还没出来时显示的图，要和屏幕尺寸正好对上；没有对上的就是白屏或黑屏。由 scripts/generate_icons.py 生成 -->
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 375px) and (device-height: 667px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" href="/launch-750x1334.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 414px) and (device-height: 736px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1242x2208.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 375px) and (device-height: 812px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1125x2436.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 2) and (orientation: portrait)" href="/launch-828x1792.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 414px) and (device-height: 896px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1242x2688.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 390px) and (device-height: 844px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1170x2532.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 393px) and (device-height: 852px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1179x2556.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 402px) and (device-height: 874px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1206x2622.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 420px) and (device-height: 912px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1260x2736.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 428px) and (device-height: 926px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1284x2778.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 430px) and (device-height: 932px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1290x2796.png" />
+  <link rel="apple-touch-startup-image" media="screen and (device-width: 440px) and (device-height: 956px) and (-webkit-device-pixel-ratio: 3) and (orientation: portrait)" href="/launch-1320x2868.png" />
+  <link rel="stylesheet" href="/styles.css" />
+  <!-- app.js 用到的模块都列在这里：一起下载，不用等读完一个才知道还要下一个；存到手机上的也是这份名单（见 sw.js） -->
+  <link rel="modulepreload" href="/core.js" />
+  <link rel="modulepreload" href="/parts.js" />
+  <link rel="modulepreload" href="/icons.js" />
+  <link rel="modulepreload" href="/account.js" />
+  <link rel="modulepreload" href="/passkey.js" />
+  <link rel="modulepreload" href="/bill.js" />
+  <link rel="modulepreload" href="/records.js" />
+  <link rel="modulepreload" href="/tidy.js" />
+  <link rel="modulepreload" href="/hints.js" />
+  <link rel="modulepreload" href="/voice.js" />
+  <link rel="modulepreload" href="/compress.js" />
 </head>
 <body>
   <!-- 登录 / 首次设置 / 打开一次性链接，密码与通行密钥模式共用，见 account.js -->
@@ -439,6 +464,34 @@
     </div>
   </div>
 
+  <!-- 还在等网络时的样子，和 iPhone 的启动图一样。登录页或记账页一出来它就不见了，见 styles.css -->
+  <div class="opening">
+    <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="opening-bg" x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#1C1917" />
+          <stop offset="1" stop-color="#2C2520" />
+        </linearGradient>
+        <radialGradient id="opening-glow" cx="52" cy="9" r="36" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#E07A38" stop-opacity="0.28" />
+          <stop offset="1" stop-color="#E07A38" stop-opacity="0" />
+        </radialGradient>
+        <linearGradient id="opening-coin" x1="32" y1="11.5" x2="32" y2="40.8" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="#E8823E" />
+          <stop offset="1" stop-color="#CC5C18" />
+        </linearGradient>
+      </defs>
+      <rect width="64" height="64" rx="15.4" fill="url(#opening-bg)" />
+      <rect width="64" height="64" rx="15.4" fill="url(#opening-glow)" />
+      <rect x="0.5" y="0.5" width="63" height="63" rx="14.9" stroke="#FFF5EB" stroke-opacity="0.14" />
+      <circle cx="32" cy="26.2" r="14.4" fill="url(#opening-coin)" />
+      <path d="M27.2 20.2 32 25.9l4.8-5.7M32 25.3V33M27.8 27.6h8.4M27.8 30.3h8.4" stroke="#FFFAF4" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" />
+      <line x1="19.8" y1="46.1" x2="44.2" y2="46.1" stroke="#F6F4EF" stroke-opacity="0.85" stroke-width="3.1" stroke-linecap="round" />
+      <line x1="23.7" y1="51.8" x2="40.3" y2="51.8" stroke="#F6F4EF" stroke-opacity="0.52" stroke-width="2.8" stroke-linecap="round" />
+    </svg>
+    <p>网络有点慢，还在连接…</p>
+  </div>
+
   <!-- 通用底部抽屉弹窗 -->
   <div id="modal-backdrop" class="modal-backdrop hidden">
     <div id="modal-sheet" class="modal-sheet"></div>
@@ -447,6 +500,6 @@
   <!-- 轻提示 Toast -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/app.js?v=18"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

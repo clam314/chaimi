@@ -6,7 +6,7 @@ import {
   closeModal,
   copyText,
   escapeHtml,
-  forgetLegacyToken,
+  forgetAccount,
   guarded,
   isStandalone,
   openModal,
@@ -58,7 +58,7 @@ function passkeyUnavailableReason(webauthn, forInvite = false) {
 }
 
 function finishSignInRedirect(welcomeKind = "") {
-  forgetLegacyToken();
+  forgetAccount();
   if (welcomeKind && !isStandalone()) sessionStorage.setItem("jz_welcome", welcomeKind);
   const next = new URLSearchParams(location.search).get("next") || "";
   // 只回这两处，都是自己的页面。别的一律不认，免得有人拿登录页把人带去别的网站
@@ -169,7 +169,8 @@ async function showSignIn(error = "") {
   else renderLogin(error);
 }
 
-document.addEventListener("signed-out", () => showSignIn());
+// 几个请求会同时发现登录失效，只认第一次：再画一遍会把刚填的密码清掉。登录成功后整页会重新打开
+document.addEventListener("signed-out", () => showSignIn(), { once: true });
 $("auth-switch-btn").onclick = () => (authMode === "setup" ? renderLogin() : renderSetup());
 
 /** 地址里带着一次性邀请/绑定链接时接管页面。返回是否已接管。 */
